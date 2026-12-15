@@ -1,0 +1,18 @@
+[package]
+name = "junos-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "LiteJunosLab"
+path = "src/main.rs"
+
+[dependencies]
+junos-core = { path = "../junos-core" }
+eframe = "0.31"
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["svg"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

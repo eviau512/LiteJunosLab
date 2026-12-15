@@ -1,0 +1,391 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::Ipv4Addr;
+
+use crate::model::{Device, DeviceId, Ipv4Cidr, RouteNextHop, Topology};
+use crate::protocols::ospf::discover_l2_peers_v4;
+use crate::protocols::types::{
+    DynamicRoute, InstanceType, MplsAction, MplsLfibEntry, RoutingProtocol,
+};
+
+pub fn recompute_vrrp(topo: &mut Topology) {
+    // Collect all interface VRRP groups per (device, interface)
+    let mut all_groups: Vec<(DeviceId, String, u8, Ipv4Addr, u8, Ipv4Addr)> = Vec::new();
+    for (&did, dev) in &topo.devices {
+        for v in &dev.vrrp_groups {
+            let local_ip = dev
+                .interfaces
+                .get(&v.interface)
+                .filter(|i| i.is_up())
+                .and_then(|i| i.ipv4.first())
+                .map(|c| c.addr)
+                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+            if local_ip != Ipv4Addr::UNSPECIFIED {
+                all_groups.push((
+                    did,
+                    v.interface.clone(),
+                    v.group_id,
+                    v.virtual_ip,
+                    v.priority,
+                    local_ip,
+                ));
+            }
+        }
+    }
+    if all_groups.is_empty() {
+        return;
+    }
+
+    // For each group instance, check reachable L2 peers sharing (group_id, virtual_ip)
+    let mut updates: Vec<(DeviceId, String, u8, bool, Ipv4Addr)> = Vec::new();
+    for &(did, ref ifn, gid, vip, prio, local_ip) in &all_groups {
+        let peers = discover_l2_peers_v4(topo, did, ifn);
+        let mut best = (prio, local_ip, did);
+        for (pid, pif, pip) in peers {
+            if let Some(pv) = topo.devices[&pid]
+                .vrrp_groups
+                .iter()
+                .find(|g| g.interface == pif && g.group_id == gid && g.virtual_ip == vip)
+            {
+                let cand = (pv.priority, pip, pid);
+                if (cand.0, cand.1) > (best.0, best.1) {
+                    best = cand;
+                }
+            }
+        }
+        updates.push((did, ifn.clone(), gid, best.2 == did, best.1));
+    }
+
+    for (did, ifn, gid, is_master, master_ip) in updates {
+        if let Some(dev) = topo.devices.get_mut(&did) {
+            if let Some(v) = dev
+                .vrrp_groups
+                .iter_mut()
+                .find(|g| g.interface == ifn && g.group_id == gid)
+            {
+                v.is_master = is_master;
+                v.master_ip = master_ip;
+            }
+        }
+    }
+}
+
+fn mpls_ldp_enabled(dev: &Device) -> bool {
+    let Some(j) = &dev.junos else {
+        return false;
+    };
+    let has_mpls = j
+        .active
+        .get_path(&["protocols".into(), "mpls".into()])
+        .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active));
+    let has_ldp = j
+        .active
+        .get_path(&["protocols".into(), "ldp".into()])
+        .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active));
+    has_mpls && has_ldp
+}
+
+fn resolve_igp_for_fec(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
+    for (ifn, cidr) in dev.primary_l3_ips() {
+        if cidr.contains(target_ip) {
+            return Some((ifn, target_ip));
+        }
+    }
+    let mut best: Option<(u8, u32, String, Ipv4Addr)> = None;
+    for dr in &dev.dynamic_routes {
+        if dr.vrf.is_none()
+            && !matches!(dr.protocol, RoutingProtocol::Ldp | RoutingProtocol::L3Vpn)
+            && dr.prefix.contains(target_ip)
+        {
+            let replace = best.as_ref().is_none_or(|(pl, pr, _, _)| {
+                dr.prefix.prefix_len > *pl || (dr.prefix.prefix_len == *pl && dr.preference < *pr)
+            });
+            if replace {
+                best = Some((
+                    dr.prefix.prefix_len,
+                    dr.preference,
+                    dr.egress_if.clone(),
+                    dr.next_hop_ip,
+                ));
+            }
+        }
+    }
+    for sr in &dev.static_routes {
+        if sr.prefix.contains(target_ip) {
+            if let RouteNextHop::Ip(nh) = sr.next_hop {
+                for (ifn, cidr) in dev.primary_l3_ips() {
+                    if cidr.contains(nh) {
+                        let replace = best.as_ref().is_none_or(|(pl, pr, _, _)| {
+                            sr.prefix.prefix_len > *pl
+                                || (sr.prefix.prefix_len == *pl && sr.preference < *pr)
+                        });
+                        if replace {
+                            best = Some((sr.prefix.prefix_len, sr.preference, ifn, nh));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, _, ifn, nh)| (ifn, nh))
+}
+
+pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
+    let ldp_nodes: BTreeSet<DeviceId> = topo
+        .devices
+        .iter()
+        .filter_map(|(&id, d)| mpls_ldp_enabled(d).then_some(id))
+        .collect();
+    if ldp_nodes.is_empty() {
+        return;
+    }
+
+    // Build MPLS/LDP adjacency graph across up interfaces
+    let mut adj: BTreeMap<DeviceId, Vec<(String, DeviceId, Ipv4Addr)>> = BTreeMap::new();
+    for &uid in &ldp_nodes {
+        let dev = &topo.devices[&uid];
+        for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.is_up()) {
+            for (vid, _, pip) in discover_l2_peers_v4(topo, uid, &iface.name) {
+                if ldp_nodes.contains(&vid) {
+                    adj.entry(uid).or_default().push((iface.name.clone(), vid, pip));
+                }
+            }
+        }
+    }
+
+    // Allocate unique transport label for each router's loopback (/32) FEC: node `d` gets `100_000 + hop_offset`
+    let loopback_of = |dev: &Device| -> Option<Ipv4Addr> {
+        dev.interfaces
+            .get("lo0")
+            .and_then(|i| i.ipv4.first())
+            .map(|c| c.addr)
+    };
+
+    // For each egress router `eg` with a loopback IP, compute shortest-path tree towards `eg`
+    // and populate LFIB + inet.3 (`RoutingProtocol::Ldp`) routes on all reachable LDP nodes!
+    let mut lfib_map: BTreeMap<DeviceId, BTreeMap<u32, MplsLfibEntry>> = BTreeMap::new();
+    let mut ldp_routes: BTreeMap<DeviceId, Vec<DynamicRoute>> = BTreeMap::new();
+    let mut transport_label_to_pe: BTreeMap<(DeviceId, DeviceId), u32> = BTreeMap::new();
+
+    for &eg in &ldp_nodes {
+        let Some(eg_lo) = loopback_of(&topo.devices[&eg]) else {
+            continue;
+        };
+        let eg_fec = Ipv4Cidr {
+            addr: eg_lo,
+            prefix_len: 32,
+        };
+
+        // BFS backwards/forwards (symmetric links) from `eg` to compute path from each `u` -> `eg`
+        let mut dist: BTreeMap<DeviceId, usize> = BTreeMap::new();
+        let mut next_toward_eg: BTreeMap<DeviceId, (DeviceId, String, Ipv4Addr)> = BTreeMap::new();
+        dist.insert(eg, 0);
+        let mut q = VecDeque::from([eg]);
+
+        while let Some(v) = q.pop_front() {
+            let d = dist[&v];
+            if let Some(edges) = adj.get(&v) {
+                for (_, u, _) in edges {
+                    if dist.contains_key(u) {
+                        continue;
+                    }
+                    // Find forward edge from u -> v
+                    if let Some((u_if, _, v_pip)) =
+                        adj.get(u).and_then(|es| es.iter().find(|(_, t, _)| *t == v))
+                    {
+                        dist.insert(*u, d + 1);
+                        next_toward_eg.insert(*u, (v, u_if.clone(), *v_pip));
+                        q.push_back(*u);
+                    }
+                }
+            }
+        }
+
+        // Assign per-(router, eg) label = 100_000 + router_id * 100 + eg_id
+        for &u in &ldp_nodes {
+            if u == eg {
+                continue;
+            }
+            let Some((nh_dev, egress_if, nh_ip)) = next_toward_eg.get(&u) else {
+                continue;
+            };
+            let my_hop_dist = dist[&u];
+            let out_label = if *nh_dev == eg {
+                3 // Implicit Null (PHP) on penultimate hop!
+            } else {
+                100_000 + (nh_dev.0 as u32) * 100 + (eg.0 as u32)
+            };
+
+            if my_hop_dist >= 1 {
+                let in_label = 100_000 + (u.0 as u32) * 100 + (eg.0 as u32);
+                let action = if out_label == 3 {
+                    MplsAction::Pop {
+                        next_hop_ip: *nh_ip,
+                        egress_if: egress_if.clone(),
+                    }
+                } else {
+                    MplsAction::Swap {
+                        out_label,
+                        next_hop_ip: *nh_ip,
+                        egress_if: egress_if.clone(),
+                    }
+                };
+                lfib_map.entry(u).or_default().insert(
+                    in_label,
+                    MplsLfibEntry {
+                        in_label,
+                        prefix: eg_fec,
+                        action,
+                    },
+                );
+            }
+
+            let push_vec = if out_label == 3 {
+                Vec::new()
+            } else {
+                vec![out_label]
+            };
+            if let Some(&l) = push_vec.first() {
+                transport_label_to_pe.insert((u, eg), l);
+            }
+            ldp_routes.entry(u).or_default().push(DynamicRoute {
+                protocol: RoutingProtocol::Ldp,
+                prefix: eg_fec,
+                next_hop_ip: *nh_ip,
+                egress_if: egress_if.clone(),
+                preference: 9,
+                metric: my_hop_dist as u32,
+                vrf: None,
+                mpls_push_labels: push_vec,
+                as_path: Vec::new(),
+                local_pref: 100,
+                med: 0,
+            });
+        }
+    }
+
+    // MP-BGP L3VPN: exchange VRF routes between PEs with matching vrf-target (RT)
+    // Assign service label 200_000 + pe_id * 100 + idx on egress PE
+    let pe_ids: Vec<DeviceId> = ldp_nodes
+        .iter()
+        .copied()
+        .filter(|id| {
+            topo.devices[id]
+                .routing_instances
+                .values()
+                .any(|ri| ri.instance_type == InstanceType::Vrf)
+        })
+        .collect();
+
+    let mut svc_counter: BTreeMap<DeviceId, u32> = BTreeMap::new();
+    let mut vpn_routes: BTreeMap<DeviceId, Vec<DynamicRoute>> = BTreeMap::new();
+
+    for &eg_pe in &pe_ids {
+        let eg_dev = &topo.devices[&eg_pe];
+        let Some(eg_lo) = loopback_of(eg_dev) else {
+            continue;
+        };
+
+        for (eg_vrf_name, eg_ri) in &eg_dev.routing_instances {
+            if eg_ri.instance_type != InstanceType::Vrf || eg_ri.vrf_export_targets.is_empty() {
+                continue;
+            }
+            // Collect CE-facing networks & static routes inside this VRF on egress PE
+            let mut exported_nets: Vec<Ipv4Cidr> = Vec::new();
+            for ifn in &eg_ri.interfaces {
+                if let Some(iface) = eg_dev.interfaces.get(ifn) {
+                    if iface.is_up() {
+                        for c in &iface.ipv4 {
+                            exported_nets.push(c.network_cidr());
+                        }
+                    }
+                }
+            }
+            for sr in &eg_ri.static_routes {
+                exported_nets.push(sr.prefix);
+            }
+
+            for prefix in exported_nets {
+                let idx = svc_counter.entry(eg_pe).or_insert(0);
+                *idx += 1;
+                let svc_label = 200_000 + (eg_pe.0 as u32) * 100 + *idx;
+
+                lfib_map.entry(eg_pe).or_default().insert(
+                    svc_label,
+                    MplsLfibEntry {
+                        in_label: svc_label,
+                        prefix,
+                        action: MplsAction::PopVrf {
+                            vrf_name: eg_vrf_name.clone(),
+                            dst_prefix: prefix,
+                        },
+                    },
+                );
+
+                // Export to any remote PE whose VRF imports a matching RT and has an LDP LSP to eg_pe
+                for &in_pe in &pe_ids {
+                    if in_pe == eg_pe {
+                        continue;
+                    }
+                    let in_dev = &topo.devices[&in_pe];
+                    let Some((egress_if, nh_ip)) = resolve_igp_for_fec(in_dev, eg_lo) else {
+                        continue;
+                    };
+                    let lsp_transport = ldp_routes
+                        .get(&in_pe)
+                        .and_then(|rs| rs.iter().find(|r| r.prefix.addr == eg_lo))
+                        .map(|r| (r.egress_if.clone(), r.next_hop_ip, r.mpls_push_labels.clone()));
+
+                    let (out_if, out_nh, mut stack) = match lsp_transport {
+                        Some((i, n, mut s)) => {
+                            s.push(svc_label);
+                            (i, n, s)
+                        }
+                        None => (egress_if, nh_ip, vec![svc_label]),
+                    };
+
+                    for (in_vrf_name, in_ri) in &in_dev.routing_instances {
+                        if in_ri.instance_type != InstanceType::Vrf {
+                            continue;
+                        }
+                        let rt_match = eg_ri
+                            .vrf_export_targets
+                            .iter()
+                            .any(|t| in_ri.vrf_import_targets.contains(t));
+                        if rt_match {
+                            vpn_routes.entry(in_pe).or_default().push(DynamicRoute {
+                                protocol: RoutingProtocol::L3Vpn,
+                                prefix,
+                                next_hop_ip: out_nh,
+                                egress_if: out_if.clone(),
+                                preference: 170,
+                                metric: 1,
+                                vrf: Some(in_vrf_name.clone()),
+                                mpls_push_labels: stack.clone(),
+                                as_path: Vec::new(),
+                                local_pref: 100,
+                                med: 0,
+                            });
+                        }
+                    }
+                    let _ = &mut stack;
+                }
+            }
+        }
+    }
+
+    for (did, lfib) in lfib_map {
+        if let Some(mdev) = topo.devices.get_mut(&did) {
+            mdev.mpls_lfib = lfib;
+        }
+    }
+    for (did, rs) in ldp_routes {
+        if let Some(mdev) = topo.devices.get_mut(&did) {
+            mdev.dynamic_routes.extend(rs);
+        }
+    }
+    for (did, rs) in vpn_routes {
+        if let Some(mdev) = topo.devices.get_mut(&did) {
+            mdev.dynamic_routes.extend(rs);
+        }
+    }
+}
