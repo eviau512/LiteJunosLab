@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -31,6 +31,8 @@ pub struct StaticRouteV6 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RoutingProtocol {
+    Direct,
+    Static,
     Ospf,
     Isis,
     Rip,
@@ -42,6 +44,8 @@ pub enum RoutingProtocol {
 impl RoutingProtocol {
     pub fn junos_name(self) -> &'static str {
         match self {
+            Self::Direct => "Direct",
+            Self::Static => "Static",
             Self::Ospf => "OSPF",
             Self::Isis => "IS-IS",
             Self::Rip => "RIP",
@@ -190,6 +194,7 @@ pub struct VrrpGroupState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NatKind {
     SourcePat,
+    InterfacePat,
     StaticOneToOne,
 }
 
@@ -200,6 +205,10 @@ pub struct NatRule {
     pub src_match: Ipv4Cidr,
     pub translated_ip: Ipv4Addr,
     pub dst_match: Option<Ipv4Cidr>,
+    #[serde(default)]
+    pub from_zone: Option<String>,
+    #[serde(default)]
+    pub to_zone: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +303,8 @@ pub struct PortSecurityConfig {
     pub mac_limit: usize,
     pub shutdown_on_violation: bool,
     pub static_macs: BTreeMap<MacAddr, u16>,
+    #[serde(default)]
+    pub allowed_macs: BTreeSet<MacAddr>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

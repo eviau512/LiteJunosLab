@@ -51,7 +51,8 @@ pub fn draw_properties_panel(ui: &mut egui::Ui, app: &mut LabApp) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(&dev.name).size(16.0).strong());
         ui.label(
-            RichText::new(format!("({})", dev.kind.sku_name())).color(Color32::from_rgb(56, 189, 248)),
+            RichText::new(format!("({})", dev.kind.sku_name()))
+                .color(crate::theme::accent_primary(ui.visuals().dark_mode)),
         );
     });
 

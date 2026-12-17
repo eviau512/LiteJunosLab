@@ -9,9 +9,13 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
     let rect = response.rect;
     app.last_canvas_size = rect.size();
 
+    let dark_mode = ui.visuals().dark_mode;
+    let accent = crate::theme::accent_primary(dark_mode);
+    let accent_soft = crate::theme::accent_fill(dark_mode);
+
     // Background & subtle dot grid
     painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-    draw_dot_grid(&painter, rect, app.pan, app.zoom);
+    draw_dot_grid(&painter, rect, app.pan, app.zoom, dark_mode);
 
     // Handle pan (middle-drag or background drag in Select mode) & zoom
     if response.hovered() {
@@ -87,9 +91,13 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
         let is_selected = app.selected_link == Some(lid);
 
         let line_color = if is_selected {
-            Color32::from_rgb(56, 189, 248)
+            accent
         } else if link.up {
-            Color32::from_rgb(100, 116, 139)
+            if dark_mode {
+                Color32::from_rgb(78, 118, 128)
+            } else {
+                Color32::from_rgb(96, 136, 144)
+            }
         } else {
             Color32::from_rgb(239, 68, 68)
         };
@@ -235,7 +243,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
             if let Some(pointer) = ui.ctx().pointer_latest_pos() {
                 painter.line_segment(
                     [to_screen(src_dev.pos), pointer],
-                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                    Stroke::new(2.0, accent),
                 );
             }
         }
@@ -260,8 +268,8 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
             painter.rect(
                 node_rect.expand(4.0),
                 12.0,
-                Color32::from_rgba_unmultiplied(56, 189, 248, 28),
-                Stroke::new(1.8, Color32::from_rgb(56, 189, 248)),
+                accent_soft,
+                Stroke::new(1.8, accent),
                 StrokeKind::Outside,
             );
         } else if dev_resp.hovered() {
@@ -269,7 +277,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
                 node_rect.expand(3.0),
                 12.0,
                 Color32::from_rgba_unmultiplied(148, 163, 184, 20),
-                Stroke::new(1.0, Color32::from_rgb(100, 116, 139)),
+                Stroke::new(1.0, Color32::from_rgb(78, 118, 128)),
                 StrokeKind::Outside,
             );
         }
@@ -304,7 +312,11 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
             egui::Align2::CENTER_CENTER,
             subtitle,
             egui::FontId::proportional(10.0),
-            Color32::from_rgb(148, 163, 184),
+            if dark_mode {
+                Color32::from_rgb(138, 174, 180)
+            } else {
+                Color32::from_rgb(71, 104, 110)
+            },
         );
 
         // Dragging in Select mode
@@ -413,7 +425,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
         215,
     );
     let label_font = egui::FontId::monospace(10.0);
-    let label_color = Color32::from_rgb(203, 213, 225);
+    let label_color = ui.visuals().text_color();
     for (pos, align, text) in port_labels {
         let galley = ui.fonts(|f| f.layout_no_wrap(text, label_font.clone(), label_color));
         let rect = align.anchor_size(pos, galley.size());
@@ -598,11 +610,15 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
     }
 }
 
-fn draw_dot_grid(painter: &egui::Painter, rect: Rect, pan: Vec2, zoom: f32) {
+fn draw_dot_grid(painter: &egui::Painter, rect: Rect, pan: Vec2, zoom: f32, dark_mode: bool) {
     let step = (28.0 * zoom).max(12.0);
     let ox = pan.x.rem_euclid(step);
     let oy = pan.y.rem_euclid(step);
-    let col = Color32::from_rgba_unmultiplied(148, 163, 184, 28);
+    let col = if dark_mode {
+        Color32::from_rgba_unmultiplied(45, 212, 191, 28)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 118, 110, 34)
+    };
     let mut x = rect.left() + ox;
     while x < rect.right() {
         let mut y = rect.top() + oy;

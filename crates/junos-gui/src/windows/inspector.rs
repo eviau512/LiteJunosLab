@@ -147,7 +147,11 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
                     ))
                     .strong(),
                 );
-                ui.label(RichText::new("Inbound Frame:").strong().color(Color32::from_rgb(56, 189, 248)));
+                ui.label(
+                    RichText::new("Inbound Frame:")
+                        .strong()
+                        .color(crate::theme::accent_primary(ui.visuals().dark_mode)),
+                );
                 render_frame_details(ui, &rec.inbound_frame);
 
                 if !rec.decisions.is_empty() {

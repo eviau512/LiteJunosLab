@@ -355,7 +355,19 @@ pub struct Interface {
     #[serde(default)]
     pub filter_output: Option<String>,
     #[serde(default)]
+    pub filter_input_v6: Option<String>,
+    #[serde(default)]
+    pub filter_output_v6: Option<String>,
+    #[serde(default)]
     pub routing_instance: Option<String>,
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    #[serde(default)]
+    pub speed: Option<String>,
+    #[serde(default)]
+    pub link_mode: Option<String>,
+    #[serde(default)]
+    pub poe_disabled: bool,
 }
 
 impl Interface {
@@ -375,7 +387,13 @@ impl Interface {
             unit_description: String::new(),
             filter_input: None,
             filter_output: None,
+            filter_input_v6: None,
+            filter_output_v6: None,
             routing_instance: None,
+            mtu: None,
+            speed: None,
+            link_mode: None,
+            poe_disabled: false,
         }
     }
 
@@ -395,7 +413,13 @@ impl Interface {
             unit_description: String::new(),
             filter_input: None,
             filter_output: None,
+            filter_input_v6: None,
+            filter_output_v6: None,
             routing_instance: None,
+            mtu: None,
+            speed: None,
+            link_mode: None,
+            poe_disabled: false,
         }
     }
 
@@ -411,6 +435,8 @@ pub struct VlanConfig {
     pub l3_interface: Option<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub no_mac_learning: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,7 +514,7 @@ pub struct Device {
     #[serde(skip)]
     pub nat_rules: Vec<NatRule>,
     #[serde(skip)]
-    pub nat_sessions: BTreeMap<(Ipv4Addr, u16), Ipv4Addr>,
+    pub nat_sessions: BTreeMap<(Ipv4Addr, Ipv4Addr), Ipv4Addr>,
     #[serde(skip)]
     pub routing_instances: BTreeMap<String, RoutingInstance>,
     #[serde(skip)]
@@ -549,6 +575,7 @@ impl Device {
                         vlan_id: 1,
                         l3_interface: None,
                         description: String::new(),
+                        no_mac_learning: false,
                     },
                 );
             }
@@ -565,6 +592,7 @@ impl Device {
                         vlan_id: 1,
                         l3_interface: None,
                         description: String::new(),
+                        no_mac_learning: false,
                     },
                 );
             }

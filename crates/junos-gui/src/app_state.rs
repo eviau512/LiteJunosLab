@@ -139,7 +139,7 @@ impl LabApp {
             current_file: None,
             topology: Topology::starter_els_legacy_lab(),
             engine: SimEngine::new(),
-            theme: ThemeMode::SlateDark,
+            theme: ThemeMode::EmeraldDark,
             icons: IconSet::load(ctx),
             pan: egui::vec2(40.0, 40.0),
             zoom: 1.0,

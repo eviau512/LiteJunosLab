@@ -1,20 +1,28 @@
-use crate::engine::format_routing_table_for;
-use crate::junos::cli::{syntax_caret, CliOutput, CliSession};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use crate::engine::{format_routing_table_filtered, format_routing_table_for};
+use crate::junos::cli::{syntax_caret, CliOutput, CliSession, PipeStage};
 use crate::junos::cli_help::matches_prefix;
 use crate::junos::config_tree::{diff_configs, ConfigNode};
-use crate::model::{Device, DeviceId, DeviceKind, Interface, SwitchOsMode, SwitchPortMode, Topology};
-use crate::protocols::types::{MplsAction, RoutingProtocol, StpState};
+use crate::model::{
+    Device, DeviceId, DeviceKind, Interface, Ipv4Cidr, Ipv6Cidr, SwitchOsMode, SwitchPortMode,
+    Topology,
+};
+use crate::protocols::stp_lag::parse_bridge_priority;
+use crate::protocols::types::{MplsAction, NatKind, RoutingProtocol, StpState};
 
-pub fn execute_show(
+pub(super) fn execute_show(
     topo: &Topology,
     dev_id: DeviceId,
     session: &CliSession,
-    args: &[String],
-    pipe_part: Option<&str>,
+    tokens: &[String],
+    arg_start: usize,
+    stages: Option<&[PipeStage]>,
 ) -> CliOutput {
     let Some(dev) = topo.devices.get(&dev_id) else {
         return CliOutput::err("error: device not found");
     };
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     if args.is_empty() {
         return CliOutput::err("error: incomplete 'show' command. Try 'show ?' for options.");
     }
@@ -24,34 +32,43 @@ pub fn execute_show(
         return show_version(dev);
     }
     if matches_prefix(&sub, "cli") {
+        let prompt_line = session
+            .custom_prompt
+            .as_deref()
+            .map(|p| format!("\nCLI prompt set to '{p}'"))
+            .unwrap_or_default();
         return CliOutput::ok(format!(
-            "CLI complete-on-space set to {}\nCLI screen-length set to 24\nCLI screen-width set to 80",
-            "on"
+            "CLI complete-on-space set to {}\nCLI screen-length set to {}\nCLI screen-width set to {}\nCLI idle-timeout set to {} minutes\nCLI timestamp set to {}{prompt_line}",
+            if session.complete_on_space { "on" } else { "off" },
+            session.screen_length,
+            session.screen_width,
+            session.idle_timeout,
+            if session.timestamp { "on" } else { "off" },
         ));
     }
     if matches_prefix(&sub, "configuration") {
-        return show_configuration(dev, &args[1..], pipe_part);
+        return show_configuration(dev, &args[1..], stages);
     }
     if matches_prefix(&sub, "interfaces") {
-        return show_interfaces(dev, &args[1..]);
+        return show_interfaces(dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "vlans") {
         return show_vlans(dev, &args[1..]);
     }
     if matches_prefix(&sub, "ethernet-switching") {
-        return show_ethernet_switching(dev, &args[1..]);
+        return show_ethernet_switching(dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "spanning-tree") {
-        return show_spanning_tree(dev, &args[1..]);
+        return show_spanning_tree(dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "lldp") {
-        return show_lldp(topo, dev, &args[1..]);
+        return show_lldp(topo, dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "chassis") {
-        return show_chassis(dev, &args[1..]);
+        return show_chassis(dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "poe") {
-        return show_poe(dev, &args[1..]);
+        return show_poe(dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "arp") {
         return show_arp(dev);
@@ -60,13 +77,13 @@ pub fn execute_show(
         return show_route(dev, &args[1..]);
     }
     if matches_prefix(&sub, "ospf") {
-        return show_ospf(dev, &args[1..]);
+        return show_ospf(dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "bgp") {
-        return show_bgp(dev, &args[1..]);
+        return show_bgp(dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "isis") {
-        return show_isis(dev, &args[1..]);
+        return show_isis(dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "rip") {
         return show_rip(dev);
@@ -84,7 +101,7 @@ pub fn execute_show(
         return show_ldp(dev, &args[1..]);
     }
     if matches_prefix(&sub, "mpls") {
-        return show_mpls(dev);
+        return show_mpls(dev, tokens, arg_start + 1);
     }
     if matches_prefix(&sub, "security") {
         return show_security_nat(dev);
@@ -93,10 +110,10 @@ pub fn execute_show(
         return show_dhcp_server(dev);
     }
     if matches_prefix(&sub, "system") {
-        return show_system(dev, session, &args[1..], pipe_part);
+        return show_system(dev, session, tokens, arg_start + 1, stages);
     }
 
-    CliOutput::err(syntax_caret(args, 0, "unknown 'show' argument"))
+    CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show' argument"))
 }
 
 fn show_version(dev: &Device) -> CliOutput {
@@ -137,25 +154,61 @@ fn show_version(dev: &Device) -> CliOutput {
     ))
 }
 
-fn show_configuration(dev: &Device, path: &[String], pipe_part: Option<&str>) -> CliOutput {
+fn show_configuration(dev: &Device, path: &[String], stages: Option<&[PipeStage]>) -> CliOutput {
     let Some(j) = &dev.junos else {
         return CliOutput::err("error: no Junos configuration on this device");
     };
-    if pipe_part.is_some_and(|p| p.contains("display set")) {
-        let lines = if path.is_empty() {
-            j.active.render_set(&[])
-        } else if let Some(sub_node) = j.active.get_path(path) {
-            sub_node.render_set(path)
-        } else {
-            Vec::new()
-        };
-        return CliOutput::ok(lines.join("\n"));
+    if let Some(st) = stages {
+        for stage in st {
+            if let PipeStage::Compare(rb_idx) = stage {
+                let d = match rb_idx {
+                    None => {
+                        let empty = ConfigNode::default();
+                        let a = if path.is_empty() {
+                            &j.active
+                        } else {
+                            j.active.get_path(path).unwrap_or(&empty)
+                        };
+                        let c = if path.is_empty() {
+                            &j.candidate
+                        } else {
+                            j.candidate.get_path(path).unwrap_or(&empty)
+                        };
+                        diff_configs(a, c)
+                    }
+                    Some(0) => String::new(),
+                    Some(n) => {
+                        let Some(entry) = j.rollbacks.get(*n - 1) else {
+                            return CliOutput::err(format!("error: rollback {n} not found"));
+                        };
+                        diff_configs(&entry.config, &j.active)
+                    }
+                };
+                return CliOutput::ok(if d.is_empty() {
+                    "No uncommitted differences".into()
+                } else {
+                    d
+                });
+            }
+        }
+        if st.iter().any(|s| matches!(s, PipeStage::DisplaySet)) {
+            let lines = if path.is_empty() {
+                j.active.render_set(&[])
+            } else if let Some(sub_node) = j.active.get_path(path) {
+                sub_node.render_set(path)
+            } else {
+                Vec::new()
+            };
+            return CliOutput::ok(lines.join("\n"));
+        }
     }
     let text = j.active.render_hierarchical(path);
     if text.is_empty() {
         return CliOutput::ok("## Empty configuration");
     }
-    if pipe_part.is_some_and(|p| p.contains("display inheritance")) && path.is_empty() {
+    if stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplayInheritance)))
+        && path.is_empty()
+    {
         let ver = if dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy {
             "12.3R6.6"
         } else {
@@ -166,11 +219,12 @@ fn show_configuration(dev: &Device, path: &[String], pipe_part: Option<&str>) ->
     CliOutput::ok(text)
 }
 
-fn show_interfaces(dev: &Device, args: &[String]) -> CliOutput {
+fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let mut mode = "default";
     let mut filter_if: Option<&str> = None;
 
-    for arg in args {
+    for (idx, arg) in args.iter().enumerate() {
         let low = arg.to_ascii_lowercase();
         if matches_prefix(&low, "terse") {
             mode = "terse";
@@ -186,13 +240,28 @@ fn show_interfaces(dev: &Device, args: &[String]) -> CliOutput {
             mode = "media";
         } else if matches_prefix(&low, "statistics") {
             mode = "detail";
-        } else {
+        } else if filter_if.is_none() {
             filter_if = Some(arg.as_str());
+        } else {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + idx,
+                "unknown 'show interfaces' argument",
+            ));
         }
     }
 
-    let is_legacy_sw = dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy;
     let normalized_filter = filter_if.map(|f| f.split('.').next().unwrap_or(f));
+    let has_matching_if = |iface: &Interface| -> bool {
+        if let Some(target) = normalized_filter {
+            iface.name == target || Some(iface.name.as_str()) == filter_if
+        } else {
+            true
+        }
+    };
+    if filter_if.is_some() && !dev.interfaces.values().any(has_matching_if) {
+        return CliOutput::err("error: interface not found");
+    }
 
     match mode {
         "terse" => {
@@ -201,14 +270,21 @@ fn show_interfaces(dev: &Device, args: &[String]) -> CliOutput {
                 "Interface", "Admin", "Link", "Proto", "Local", "Remote"
             );
             for iface in dev.interfaces.values() {
-                if let Some(target) = normalized_filter {
-                    if iface.name != target && Some(iface.name.as_str()) != filter_if {
-                        continue;
-                    }
+                if !has_matching_if(iface) {
+                    continue;
                 }
                 let admin = if iface.admin_up { "up" } else { "down" };
                 let link = if iface.link_up { "up" } else { "down" };
-                if is_legacy_sw && !iface.is_logical {
+                let has_explicit_subifs = !iface.is_logical
+                    && dev
+                        .interfaces
+                        .keys()
+                        .any(|k| k.starts_with(&format!("{}.", iface.name)));
+                let emit_unit_zero = !iface.is_logical
+                    && !has_explicit_subifs
+                    && !iface.name.starts_with("irb")
+                    && !iface.name.starts_with("vlan");
+                if emit_unit_zero {
                     out.push_str(&format!(
                         "{:<23} {:<5} {:<4}\n",
                         iface.name, admin, link
@@ -235,10 +311,8 @@ fn show_interfaces(dev: &Device, args: &[String]) -> CliOutput {
         "descriptions" => {
             let mut out = String::new();
             for iface in dev.interfaces.values() {
-                if let Some(target) = normalized_filter {
-                    if iface.name != target && Some(iface.name.as_str()) != filter_if {
-                        continue;
-                    }
+                if !has_matching_if(iface) {
+                    continue;
                 }
                 let admin = if iface.admin_up { "up" } else { "down" };
                 let link = if iface.link_up { "up" } else { "down" };
@@ -269,10 +343,8 @@ fn show_interfaces(dev: &Device, args: &[String]) -> CliOutput {
         "brief" | "detail" | "extensive" | "media" | "default" => {
             let mut out = String::new();
             for (idx, iface) in dev.interfaces.values().enumerate() {
-                if let Some(target) = normalized_filter {
-                    if iface.name != target && Some(iface.name.as_str()) != filter_if {
-                        continue;
-                    }
+                if !has_matching_if(iface) {
+                    continue;
                 }
                 let admin = if iface.admin_up { "Enabled" } else { "Disabled" };
                 let link = if iface.link_up { "Up" } else { "Down" };
@@ -295,6 +367,11 @@ fn show_interfaces(dev: &Device, args: &[String]) -> CliOutput {
                 } else {
                     let if_index = 130 + idx;
                     let snmp_index = 500 + idx;
+                    let speed = iface.speed.as_deref().unwrap_or("1000mbps");
+                    let duplex = match iface.link_mode.as_deref() {
+                        Some(m) if m.eq_ignore_ascii_case("half-duplex") => "Half-Duplex",
+                        _ => "Full-Duplex",
+                    };
                     out.push_str(&format!(
                         "Physical interface: {}, {admin}, Physical link is {link}\n",
                         iface.name
@@ -304,11 +381,11 @@ fn show_interfaces(dev: &Device, args: &[String]) -> CliOutput {
                     }
                     out.push_str(&format!(
                         "  Interface index: {if_index}, SNMP ifIndex: {snmp_index}\n\
-                         \x20 Link-level type: Ethernet, MTU: 1514, Speed: 1000mbps, Duplex: Full-Duplex,\n\
+                         \x20 Link-level type: Ethernet, MTU: {}, Speed: {speed}, Duplex: {duplex},\n\
                          \x20 BPDU Error: None, Loopback: Disabled, Flow control: Enabled, Auto-negotiation: Enabled,\n\
                          \x20 Media type: Copper\n\
                          \x20 Current address: {}, Hardware address: {}\n",
-                        iface.mac, iface.mac
+                        iface.mtu.unwrap_or(1514), iface.mac, iface.mac
                     ));
                     if mode == "media" || mode == "extensive" || mode == "detail" {
                         out.push_str(&format!(
@@ -397,7 +474,18 @@ fn format_port_mode(mode: &SwitchPortMode) -> String {
         SwitchPortMode::Trunk {
             allowed_vlans,
             native_vlan,
-        } => format!("Trunk (VLANs {:?}, native {:?})", allowed_vlans, native_vlan),
+        } => {
+            let vlans: Vec<String> = allowed_vlans.iter().map(|v| v.to_string()).collect();
+            let vlist = if vlans.is_empty() {
+                "none".to_string()
+            } else {
+                vlans.join(", ")
+            };
+            match native_vlan {
+                Some(nat) => format!("Trunk (VLANs {vlist}, native {nat})"),
+                None => format!("Trunk (VLANs {vlist})"),
+            }
+        }
     }
 }
 
@@ -546,7 +634,8 @@ fn show_vlans(dev: &Device, args: &[String]) -> CliOutput {
     ))
 }
 
-fn show_ethernet_switching(dev: &Device, args: &[String]) -> CliOutput {
+fn show_ethernet_switching(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     if args.is_empty() {
         return CliOutput::err("error: incomplete 'show ethernet-switching' command");
     }
@@ -591,7 +680,11 @@ fn show_ethernet_switching(dev: &Device, args: &[String]) -> CliOutput {
         ));
     }
 
-    CliOutput::err(syntax_caret(args, 0, "unknown 'show ethernet-switching' argument"))
+    CliOutput::err(syntax_caret(
+        tokens,
+        arg_start,
+        "unknown 'show ethernet-switching' argument",
+    ))
 }
 
 fn show_eth_sw_interfaces(dev: &Device, args: &[String]) -> CliOutput {
@@ -700,6 +793,72 @@ fn show_eth_sw_interfaces(dev: &Device, args: &[String]) -> CliOutput {
             out.push_str(&format!("Number of MACs learned on IFL: {mac_count}\n\n"));
         }
         return CliOutput::ok(out.trim_end().to_string());
+    }
+
+    // ELS (EX3400 / EX4300) vs Legacy (EX2200 Non-ELS) brief format
+    if dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Els {
+        let mut out = format!(
+            "Routing Instance Name : default-switch\n{:<19} {:<10} {:<17} {:<5} {:<9} {}\n",
+            "Logical Interface", "Switching", "VLAN members", "Tag", "Tagging", "Blocking"
+        );
+        for (_, iface) in sw_ifs {
+            let switching = if iface.is_up() { "Enabled" } else { "Disabled" };
+            let stp_blk = dev
+                .stp_ports
+                .get(&iface.name)
+                .is_some_and(|s| s.state == StpState::Blocking);
+            let blocking = if !iface.admin_up {
+                "disabled"
+            } else if stp_blk || !iface.is_up() {
+                "blocked by STP"
+            } else {
+                "unblocked"
+            };
+            let unit_name = format!("{}.0", iface.name);
+            match &iface.port_mode {
+                SwitchPortMode::Access { vlan_id } => {
+                    let vname = dev
+                        .vlans
+                        .get(vlan_id)
+                        .map(|v| v.name.as_str())
+                        .unwrap_or("default");
+                    let tag_col = if *vlan_id == 1 && vname == "default" {
+                        String::new()
+                    } else {
+                        vlan_id.to_string()
+                    };
+                    out.push_str(&format!(
+                        "{:<19} {:<10} {:<17} {:<5} {:<9} {}\n",
+                        unit_name, switching, vname, tag_col, "untagged", blocking
+                    ));
+                }
+                SwitchPortMode::Trunk {
+                    allowed_vlans,
+                    native_vlan,
+                } => {
+                    for (i, vid) in allowed_vlans.iter().enumerate() {
+                        let vname = dev
+                            .vlans
+                            .get(vid)
+                            .map(|v| v.name.as_str())
+                            .unwrap_or("unknown");
+                        let tagging = if *native_vlan == Some(*vid) {
+                            "untagged"
+                        } else {
+                            "tagged"
+                        };
+                        let if_col = if i == 0 { unit_name.as_str() } else { "" };
+                        let sw_col = if i == 0 { switching } else { "" };
+                        out.push_str(&format!(
+                            "{:<19} {:<10} {:<17} {:<5} {:<9} {}\n",
+                            if_col, sw_col, vname, vid, tagging, blocking
+                        ));
+                    }
+                }
+                SwitchPortMode::Routed => {}
+            }
+        }
+        return CliOutput::ok(out);
     }
 
     // Default / brief (EX2200 Non-ELS format)
@@ -820,7 +979,7 @@ fn show_eth_sw_table(dev: &Device, args: &[String]) -> CliOutput {
         let flood_cnt = dev.vlans.len();
         return CliOutput::ok(format!(
             "    Total                               : {}\n\
-             \x20   L3 recieve route entries            : {svi_cnt}\n\
+             \x20   L3 receive route entries            : {svi_cnt}\n\
              \x20   Dynamic entries                     : {learned_cnt}\n\
              \x20   Flood entries                       : {flood_cnt}",
             entries.len() + svi_cnt + flood_cnt
@@ -843,6 +1002,32 @@ fn show_eth_sw_table(dev: &Device, args: &[String]) -> CliOutput {
                 e.vlan_id,
                 e.mac,
                 if e.dynamic { "Learn" } else { "Static" },
+                e.interface
+            ));
+        }
+        return CliOutput::ok(out);
+    }
+
+    // ELS MAC table format vs EX2200 Non-ELS format
+    if dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Els {
+        let mut out = format!(
+            "MAC flags (S - static MAC, D - dynamic MAC, L - locally learned, P - Persistent MAC)\n\
+             Routing instance : default-switch\n\
+             \x20  {:<17} {:<19} {:<10} {}\n",
+            "VLAN", "MAC address", "MAC flags", "Logical interface"
+        );
+        for e in entries {
+            let vname = dev
+                .vlans
+                .get(&e.vlan_id)
+                .map(|v| v.name.as_str())
+                .unwrap_or("unknown");
+            let flags = if e.dynamic { "D,L" } else { "S" };
+            out.push_str(&format!(
+                "   {:<17} {:<19} {:<10} {}.0\n",
+                vname,
+                e.mac.to_string(),
+                flags,
                 e.interface
             ));
         }
@@ -877,7 +1062,8 @@ fn show_eth_sw_table(dev: &Device, args: &[String]) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_spanning_tree(dev: &Device, args: &[String]) -> CliOutput {
+fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "bridge".into());
     let base_mac = dev
         .interfaces
@@ -971,7 +1157,11 @@ fn show_spanning_tree(dev: &Device, args: &[String]) -> CliOutput {
         return CliOutput::ok(out);
     }
 
-    CliOutput::err(syntax_caret(args, 0, "unknown 'show spanning-tree' argument"))
+    CliOutput::err(syntax_caret(
+        tokens,
+        arg_start,
+        "unknown 'show spanning-tree' argument",
+    ))
 }
 
 fn detect_stp_params(dev: &Device) -> (&'static str, String, String, String, String) {
@@ -996,7 +1186,9 @@ fn detect_stp_params(dev: &Device) -> (&'static str, String, String, String, Str
                         proto = name;
                     }
                     if let Some(v) = first_leaf(s, "bridge-priority") {
-                        prio = v.replace('k', "000");
+                        prio = parse_bridge_priority(&v)
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| v.replace('k', "000"));
                     }
                     if let Some(v) = first_leaf(s, "hello-time") {
                         hello = v;
@@ -1015,7 +1207,8 @@ fn detect_stp_params(dev: &Device) -> (&'static str, String, String, String, Str
     (proto, prio, hello, max_age, fwd)
 }
 
-fn show_lldp(topo: &Topology, dev: &Device, args: &[String]) -> CliOutput {
+fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     let lldp_disabled = dev
         .junos
@@ -1037,8 +1230,9 @@ fn show_lldp(topo: &Topology, dev: &Device, args: &[String]) -> CliOutput {
                 j.active
                     .get_path(&["protocols".into(), "lldp".into(), "advertisement-interval".into()])
             })
-            .and_then(|n| n.children.keys().next())
-            .map(String::as_str)
+            .filter(|n| n.active)
+            .and_then(|n| n.children.iter().find(|(_, c)| c.active))
+            .map(|(k, _)| k.as_str())
             .unwrap_or("30");
         let status = if lldp_disabled { "Disabled" } else { "Enabled" };
         return CliOutput::ok(format!(
@@ -1132,15 +1326,17 @@ fn show_lldp(topo: &Topology, dev: &Device, args: &[String]) -> CliOutput {
         return CliOutput::ok(out);
     }
 
-    CliOutput::err(syntax_caret(args, 0, "unknown 'show lldp' argument"))
+    CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show lldp' argument"))
 }
 
 fn show_system(
     dev: &Device,
     session: &CliSession,
-    args: &[String],
-    pipe_part: Option<&str>,
+    tokens: &[String],
+    arg_start: usize,
+    stages: Option<&[PipeStage]>,
 ) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     if args.is_empty() {
         return CliOutput::err("error: incomplete 'show system' command");
     }
@@ -1150,7 +1346,7 @@ fn show_system(
         let last_commit = dev
             .junos
             .as_ref()
-            .and_then(|j| j.rollbacks.first())
+            .and_then(|j| j.active_commit.as_ref().or_else(|| j.rollbacks.first()))
             .map(|r| format!("{} by {}", r.timestamp, r.user))
             .unwrap_or_else(|| "factory-default by lab".to_string());
         return CliOutput::ok(format!(
@@ -1187,17 +1383,36 @@ fn show_system(
         let Some(j) = &dev.junos else {
             return CliOutput::ok("No commit history.");
         };
-        if j.rollbacks.is_empty() {
-            return CliOutput::ok("0   initial boot by lab via cli");
-        }
         let mut lines = Vec::new();
+        let pending_note = j
+            .commit_confirmed_remaining
+            .map(|rem| format!(" [commit confirmed: {rem}s remaining]"))
+            .unwrap_or_default();
+        if let Some(ac) = &j.active_commit {
+            let comment = ac
+                .comment
+                .as_deref()
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "0   {} by {} via cli{pending_note}{comment}",
+                ac.timestamp, ac.user
+            ));
+        } else {
+            lines.push(format!("0   initial boot by lab via cli{pending_note}"));
+        }
         for (idx, r) in j.rollbacks.iter().enumerate() {
             let comment = r
                 .comment
                 .as_deref()
                 .map(|c| format!(" ({c})"))
                 .unwrap_or_default();
-            lines.push(format!("{:<3} {} by {} via cli{comment}", idx, r.timestamp, r.user));
+            lines.push(format!(
+                "{:<3} {} by {} via cli{comment}",
+                idx + 1,
+                r.timestamp,
+                r.user
+            ));
         }
         return CliOutput::ok(lines.join("\n"));
     }
@@ -1205,7 +1420,7 @@ fn show_system(
         return CliOutput::ok("No alarms currently active");
     }
     if matches_prefix(&sub, "configuration") {
-        return show_configuration(dev, &args[1..], pipe_part);
+        return show_configuration(dev, &args[1..], stages);
     }
     if matches_prefix(&sub, "rollback") {
         let Some(j) = &dev.junos else {
@@ -1240,10 +1455,11 @@ fn show_system(
         };
     }
 
-    CliOutput::err(syntax_caret(args, 0, "unknown 'show system' argument"))
+    CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show system' argument"))
 }
 
-fn show_chassis(dev: &Device, args: &[String]) -> CliOutput {
+fn show_chassis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     if args.is_empty() {
         return CliOutput::err("error: incomplete 'show chassis' command");
     }
@@ -1256,6 +1472,11 @@ fn show_chassis(dev: &Device, args: &[String]) -> CliOutput {
     let serial = format!("LJLAB{:07}", dev.id.0);
 
     if matches_prefix(&sub, "hardware") {
+        let psu_line = if dev.kind.is_switch() {
+            "Power Supply 0                                           PS 30W AC"
+        } else {
+            "PEM 0            REV 05   740-027736   BUILTIN           DC Power Entry Module"
+        };
         return CliOutput::ok(format!(
             "Hardware inventory:\n\
              Item             Version  Part number  Serial number     Description\n\
@@ -1264,7 +1485,7 @@ fn show_chassis(dev: &Device, args: &[String]) -> CliOutput {
              FPC 0            REV 11   650-036546   {serial:<17} {model}\n\
              \x20 CPU                     BUILTIN      BUILTIN           FPC CPU\n\
              \x20 PIC 0                   BUILTIN      BUILTIN           {}x 10/100/1000 Base-T\n\
-             Power Supply 0                                           PS 30W AC",
+             {psu_line}",
             dev.interfaces.values().filter(|i| !i.is_logical).count()
         ));
     }
@@ -1300,10 +1521,11 @@ fn show_chassis(dev: &Device, args: &[String]) -> CliOutput {
         );
     }
 
-    CliOutput::err(syntax_caret(args, 0, "unknown 'show chassis' argument"))
+    CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show chassis' argument"))
 }
 
-fn show_poe(dev: &Device, args: &[String]) -> CliOutput {
+fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "controller".into());
     if matches_prefix(&sub, "controller") {
         return CliOutput::ok(
@@ -1318,14 +1540,19 @@ fn show_poe(dev: &Device, args: &[String]) -> CliOutput {
              \x20            status      status  power                     consumption\n",
         );
         for iface in dev.interfaces.values().filter(|i| !i.is_logical) {
+            let adm = if iface.poe_disabled {
+                "Disabled"
+            } else {
+                "Enabled"
+            };
             out.push_str(&format!(
-                "{:<12} Enabled     OFF     15.4W      Low            0.0W           not-applicable\n",
-                iface.name
+                "{:<12} {:<11} OFF     15.4W      Low            0.0W           not-applicable\n",
+                iface.name, adm
             ));
         }
         return CliOutput::ok(out);
     }
-    CliOutput::err(syntax_caret(args, 0, "unknown 'show poe' argument"))
+    CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show poe' argument"))
 }
 
 fn show_arp(dev: &Device) -> CliOutput {
@@ -1362,7 +1589,8 @@ fn show_route(dev: &Device, args: &[String]) -> CliOutput {
     let sub = args[0].to_ascii_lowercase();
     if matches_prefix(&sub, "table") {
         let tbl = args.get(1).map(String::as_str).unwrap_or("inet.0");
-        return CliOutput::ok(format_routing_table_for(dev, Some(tbl)));
+        let filter = args.get(2).map(String::as_str);
+        return CliOutput::ok(format_routing_table_filtered(dev, Some(tbl), filter));
     }
     if matches_prefix(&sub, "instance") {
         let Some(inst) = args.get(1) else {
@@ -1384,10 +1612,18 @@ fn show_route(dev: &Device, args: &[String]) -> CliOutput {
         }
         return CliOutput::ok(out);
     }
+    if args[0].parse::<Ipv4Cidr>().is_ok()
+        || args[0].parse::<Ipv4Addr>().is_ok()
+        || args[0].parse::<Ipv6Cidr>().is_ok()
+        || args[0].parse::<Ipv6Addr>().is_ok()
+    {
+        return CliOutput::ok(format_routing_table_filtered(dev, None, Some(&args[0])));
+    }
     CliOutput::ok(format_routing_table_for(dev, Some(&args[0])))
 }
 
-fn show_ospf(dev: &Device, args: &[String]) -> CliOutput {
+fn show_ospf(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "neighbor".into());
     if matches_prefix(&sub, "route") {
         let ospf_routes: Vec<_> = dev
@@ -1433,6 +1669,9 @@ fn show_ospf(dev: &Device, args: &[String]) -> CliOutput {
         }
         return CliOutput::ok(out);
     }
+    if !matches_prefix(&sub, "neighbor") {
+        return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show ospf' argument"));
+    }
     if dev.ospf_neighbors.is_empty() {
         return CliOutput::ok("Address          Interface              State           ID               Pri  Dead");
     }
@@ -1446,14 +1685,35 @@ fn show_ospf(dev: &Device, args: &[String]) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_bgp(dev: &Device, args: &[String]) -> CliOutput {
+fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "summary".into());
+    if !matches_prefix(&sub, "neighbor") && !matches_prefix(&sub, "summary") {
+        return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show bgp' argument"));
+    }
     if dev.bgp_peers.is_empty() {
         return CliOutput::ok("BGP is not running (no peers configured)");
     }
     if matches_prefix(&sub, "neighbor") {
+        let filter_ip: Option<IpAddr> = if let Some(ip_s) = args.get(1) {
+            match ip_s.parse::<IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + 1,
+                        "invalid BGP neighbor address",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let mut out = String::new();
         for p in &dev.bgp_peers {
+            if filter_ip.is_some_and(|ip| IpAddr::V4(p.peer_ip) != ip) {
+                continue;
+            }
             let st = if p.established { "Established" } else { "Active" };
             let typ = if p.is_ibgp { "Internal" } else { "External" };
             out.push_str(&format!(
@@ -1467,6 +1727,9 @@ fn show_bgp(dev: &Device, args: &[String]) -> CliOutput {
                 p.received_prefixes,
                 p.cluster_id.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
             ));
+        }
+        if out.is_empty() {
+            return CliOutput::err("error: BGP peer not found");
         }
         return CliOutput::ok(out);
     }
@@ -1491,7 +1754,8 @@ fn show_bgp(dev: &Device, args: &[String]) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_isis(dev: &Device, args: &[String]) -> CliOutput {
+fn show_isis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "adjacency".into());
     if matches_prefix(&sub, "database") {
         let mut out = String::from("IS-IS level 2 link-state database:\nLSP ID                      Metric   Interface\n");
@@ -1499,6 +1763,9 @@ fn show_isis(dev: &Device, args: &[String]) -> CliOutput {
             out.push_str(&format!("{:<27} {:<8} {}\n", a.system_name, a.metric, a.interface));
         }
         return CliOutput::ok(out);
+    }
+    if !matches_prefix(&sub, "adjacency") {
+        return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show isis' argument"));
     }
     let mut out = String::from("Interface             System         L State        Hold (secs)\n");
     for a in &dev.isis_adjacencies {
@@ -1584,7 +1851,17 @@ fn show_ldp(dev: &Device, args: &[String]) -> CliOutput {
     CliOutput::ok(format_routing_table_for(dev, Some("mpls.0")))
 }
 
-fn show_mpls(dev: &Device) -> CliOutput {
+fn show_mpls(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if let Some(sub) = args.first() {
+        let low = sub.to_ascii_lowercase();
+        if !matches_prefix(&low, "lsp")
+            && !matches_prefix(&low, "interface")
+            && !matches_prefix(&low, "database")
+        {
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show mpls' argument"));
+        }
+    }
     if dev.mpls_lfib.is_empty() {
         return CliOutput::ok("MPLS LFIB is empty.");
     }
@@ -1619,11 +1896,30 @@ fn show_security_nat(dev: &Device) -> CliOutput {
     if dev.nat_rules.is_empty() {
         return CliOutput::ok("No NAT rules configured.");
     }
-    let mut out = format!("Total NAT rules: {}, active sessions: {}\n", dev.nat_rules.len(), dev.nat_sessions.len());
+    let mut out = format!(
+        "Total NAT rules: {}, active sessions: {}\n",
+        dev.nat_rules.len(),
+        dev.nat_sessions.len()
+    );
     for r in &dev.nat_rules {
+        let kind_str = match r.kind {
+            NatKind::SourcePat => "source pool",
+            NatKind::InterfacePat => "source interface",
+            NatKind::StaticOneToOne => "static",
+        };
+        let target_str = match r.kind {
+            NatKind::InterfacePat => "egress-interface".to_string(),
+            _ => r.translated_ip.to_string(),
+        };
+        let zone_note = match (&r.from_zone, &r.to_zone) {
+            (Some(fz), Some(tz)) => format!(" [{fz} -> {tz}]"),
+            (Some(fz), None) => format!(" [from {fz}]"),
+            (None, Some(tz)) => format!(" [to {tz}]"),
+            (None, None) => String::new(),
+        };
         out.push_str(&format!(
-            "  Rule: {:<14} {:?} match {} -> {}\n",
-            r.name, r.kind, r.src_match, r.translated_ip
+            "  Rule: {:<14} {:<16} match {} -> {target_str}{zone_note}\n",
+            r.name, kind_str, r.src_match
         ));
     }
     CliOutput::ok(out)
@@ -1635,9 +1931,13 @@ fn show_dhcp_server(dev: &Device) -> CliOutput {
     }
     let mut out = String::new();
     for p in &dev.junos_dhcp_pools {
+        let router_str = p
+            .router
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "none".to_string());
         out.push_str(&format!(
-            "Pool: {} ({}), Range: {} - {}, Router: {:?}\n",
-            p.name, p.network, p.low, p.high, p.router
+            "Pool: {} ({}), Range: {} - {}, Router: {router_str}\n",
+            p.name, p.network, p.low, p.high
         ));
     }
     CliOutput::ok(out)

@@ -75,13 +75,13 @@ pub fn show_cli_window(
                     ui.label(
                         RichText::new(banner)
                             .monospace()
-                            .color(Color32::from_rgb(56, 189, 248)),
+                            .color(crate::theme::accent_primary(ui.visuals().dark_mode)),
                     );
                 } else {
                     ui.label(
                         RichText::new("[operational]")
                             .monospace()
-                            .color(Color32::from_rgb(16, 185, 129)),
+                            .color(Color32::from_rgb(45, 212, 191)),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -122,8 +122,8 @@ pub fn show_cli_window(
 
             // Single unified black terminal box (Packet Tracer style)
             let term_frame = egui::Frame::new()
-                .fill(Color32::from_rgb(10, 14, 20))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(45, 55, 72)))
+                .fill(Color32::from_rgb(5, 15, 19))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(27, 63, 74)))
                 .corner_radius(6)
                 .inner_margin(10.0)
                 .show(ui, |ui| {

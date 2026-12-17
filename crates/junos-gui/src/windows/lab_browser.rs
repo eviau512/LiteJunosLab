@@ -42,7 +42,7 @@ pub fn show_lab_browser_window(ctx: &egui::Context, app: &mut LabApp) {
                     cols[1].label(
                         RichText::new(format!("Track: {} · Level: {}", spec.track, spec.difficulty))
                             .small()
-                            .color(Color32::from_rgb(56, 189, 248)),
+                            .color(crate::theme::accent_primary(cols[1].visuals().dark_mode)),
                     );
                     cols[1].add_space(6.0);
                     cols[1].label(spec.summary);

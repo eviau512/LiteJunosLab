@@ -189,7 +189,7 @@ fn test_ex2200_legacy_operational_shows_and_lldp_neighbors() {
         "show spanning-tree bridge",
     );
     assert!(stp_br.text.contains("Enabled protocol                    : RSTP"));
-    assert!(stp_br.text.contains("4000."));
+    assert!(stp_br.text.contains("4096."));
     let stp_if = execute_cli_line(
         &mut topo,
         &mut engine,

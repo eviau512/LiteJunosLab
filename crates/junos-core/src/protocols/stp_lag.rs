@@ -1,7 +1,25 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
+use crate::junos::config_tree::ConfigNode;
 use crate::model::{Device, DeviceId, SwitchPortMode, Topology};
 use crate::protocols::types::{LldpNeighbor, StpPortState, StpRole, StpState};
+
+fn first_active_key(node: &ConfigNode) -> Option<&String> {
+    node.children
+        .iter()
+        .find(|(_, c)| c.active)
+        .map(|(k, _)| k)
+}
+
+pub fn parse_bridge_priority(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if let Some(num_s) = trimmed.strip_suffix('k').or_else(|| trimmed.strip_suffix('K')) {
+        num_s.parse::<u32>().ok().map(|n| n * 1024)
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
 
 pub fn recompute_lags(topo: &mut Topology) {
     let updates: Vec<(DeviceId, Vec<(String, bool)>)> = topo
@@ -62,6 +80,22 @@ pub fn sync_lldp_tables(topo: &mut Topology) {
 
         let mut neighs = BTreeMap::new();
         for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.is_up()) {
+            let iface_lldp_disabled = dev
+                .junos
+                .as_ref()
+                .and_then(|j| {
+                    j.active.get_path(&[
+                        "protocols".into(),
+                        "lldp".into(),
+                        "interface".into(),
+                        iface.name.clone(),
+                        "disable".into(),
+                    ])
+                })
+                .is_some_and(|n| n.active);
+            if iface_lldp_disabled {
+                continue;
+            }
             if let Some((_, peer_id, peer_if)) = topo.peer_of(did, &iface.name) {
                 if let Some(peer) = topo.devices.get(&peer_id) {
                     let peer_disabled = peer
@@ -106,7 +140,24 @@ pub fn sync_lldp_tables(topo: &mut Topology) {
     }
 }
 
-fn stp_enabled_and_bridge_id(dev: &Device) -> (bool, u32, String) {
+#[derive(Clone)]
+struct StpPortCfg {
+    cost: u32,
+    priority: u8,
+    no_root_port: bool,
+}
+
+impl Default for StpPortCfg {
+    fn default() -> Self {
+        Self {
+            cost: 20_000,
+            priority: 128,
+            no_root_port: false,
+        }
+    }
+}
+
+fn stp_enabled_and_bridge_id(dev: &Device) -> (bool, u32, String, BTreeMap<String, StpPortCfg>) {
     let base_mac = dev
         .interfaces
         .values()
@@ -116,6 +167,7 @@ fn stp_enabled_and_bridge_id(dev: &Device) -> (bool, u32, String) {
 
     let mut enabled = true;
     let mut prio = 32768u32;
+    let mut port_cfgs: BTreeMap<String, StpPortCfg> = BTreeMap::new();
 
     if let Some(j) = &dev.junos {
         if let Some(pnode) = j.active.children.get("protocols").filter(|n| n.active) {
@@ -128,11 +180,42 @@ fn stp_enabled_and_bridge_id(dev: &Device) -> (bool, u32, String) {
                         .children
                         .get("bridge-priority")
                         .filter(|n| n.active)
-                        .and_then(|n| n.children.keys().next())
+                        .and_then(first_active_key)
                     {
-                        let normalized = p.replace('k', "000");
-                        if let Ok(v) = normalized.parse::<u32>() {
+                        if let Some(v) = parse_bridge_priority(p) {
                             prio = v;
+                        }
+                    }
+                    if let Some(ifs) = s.children.get("interface").filter(|n| n.active) {
+                        for (if_spec, inode) in &ifs.children {
+                            if !inode.active {
+                                continue;
+                            }
+                            let phys = if_spec.split('.').next().unwrap_or(if_spec).to_string();
+                            let cost = inode
+                                .children
+                                .get("cost")
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .unwrap_or(20_000);
+                            let port_prio = inode
+                                .children
+                                .get("priority")
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                                .and_then(|v| v.parse::<u8>().ok())
+                                .unwrap_or(128);
+                            let no_root_port =
+                                inode.children.get("no-root-port").is_some_and(|n| n.active);
+                            port_cfgs.insert(
+                                phys,
+                                StpPortCfg {
+                                    cost,
+                                    priority: port_prio,
+                                    no_root_port,
+                                },
+                            );
                         }
                     }
                     break;
@@ -142,7 +225,7 @@ fn stp_enabled_and_bridge_id(dev: &Device) -> (bool, u32, String) {
     }
 
     let bridge_id = format!("{prio}.{base_mac}");
-    (enabled, prio, bridge_id)
+    (enabled, prio, bridge_id, port_cfgs)
 }
 
 #[derive(Clone)]
@@ -150,10 +233,24 @@ struct BridgeInfo {
     id: DeviceId,
     prio: u32,
     bridge_id: String,
+    port_cfgs: BTreeMap<String, StpPortCfg>,
+}
+
+impl BridgeInfo {
+    fn port_cfg(&self, if_name: &str) -> StpPortCfg {
+        self.port_cfgs
+            .get(if_name)
+            .or_else(|| self.port_cfgs.get("all"))
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 /// Logical switch-to-switch edges deduplicated by LAG (`aeX`) when grouped.
-fn switch_adjacencies(topo: &Topology, enabled_set: &BTreeSet<DeviceId>) -> BTreeMap<DeviceId, Vec<(String, DeviceId, String)>> {
+fn switch_adjacencies(
+    topo: &Topology,
+    enabled_set: &BTreeSet<DeviceId>,
+) -> BTreeMap<DeviceId, Vec<(String, DeviceId, String)>> {
     let mut adj: BTreeMap<DeviceId, Vec<(String, DeviceId, String)>> = BTreeMap::new();
     for &did in enabled_set {
         let Some(dev) = topo.devices.get(&did) else {
@@ -164,7 +261,9 @@ fn switch_adjacencies(topo: &Topology, enabled_set: &BTreeSet<DeviceId>) -> BTre
             if iface.is_logical || !iface.is_up() {
                 continue;
             }
-            if matches!(iface.port_mode, SwitchPortMode::Routed) && !dev.lag_members.contains_key(&iface.name) {
+            if matches!(iface.port_mode, SwitchPortMode::Routed)
+                && !dev.lag_members.contains_key(&iface.name)
+            {
                 continue;
             }
             let Some((_, peer_id, peer_if)) = topo.peer_of(did, &iface.name) else {
@@ -178,7 +277,6 @@ fn switch_adjacencies(topo: &Topology, enabled_set: &BTreeSet<DeviceId>) -> BTre
                 .get(&iface.name)
                 .cloned()
                 .unwrap_or_else(|| iface.name.clone());
-            // Collapse multiple physical links in same LAG bundle into one STP adjacency
             if !seen_peers.insert((peer_id, local_logical.clone())) {
                 continue;
             }
@@ -187,7 +285,9 @@ fn switch_adjacencies(topo: &Topology, enabled_set: &BTreeSet<DeviceId>) -> BTre
                 .get(&peer_if)
                 .cloned()
                 .unwrap_or(peer_if);
-            adj.entry(did).or_default().push((local_logical, peer_id, peer_logical));
+            adj.entry(did)
+                .or_default()
+                .push((local_logical, peer_id, peer_logical));
         }
     }
     adj
@@ -200,7 +300,7 @@ pub fn recompute_stp(topo: &mut Topology) {
         if !dev.kind.is_switch() {
             continue;
         }
-        let (enabled, prio, bridge_id) = stp_enabled_and_bridge_id(dev);
+        let (enabled, prio, bridge_id, port_cfgs) = stp_enabled_and_bridge_id(dev);
         if enabled {
             enabled_set.insert(did);
             bridges.insert(
@@ -209,6 +309,7 @@ pub fn recompute_stp(topo: &mut Topology) {
                     id: did,
                     prio,
                     bridge_id,
+                    port_cfgs,
                 },
             );
         }
@@ -219,7 +320,6 @@ pub fn recompute_stp(topo: &mut Topology) {
 
     let adj = switch_adjacencies(topo, &enabled_set);
 
-    // Find connected components of STP switches; elect root per component
     let mut visited = BTreeSet::new();
     let mut result_ports: BTreeMap<DeviceId, BTreeMap<String, StpPortState>> = BTreeMap::new();
 
@@ -240,7 +340,6 @@ pub fn recompute_stp(topo: &mut Topology) {
             }
         }
 
-        // Elect lowest (prio, bridge_id, id) as Root Bridge
         let root_id = comp
             .iter()
             .copied()
@@ -255,25 +354,41 @@ pub fn recompute_stp(topo: &mut Topology) {
             .unwrap_or(start);
         let root_bridge_str = bridges[&root_id].bridge_id.clone();
 
-        // BFS from root_id (uniform 20000 port cost per hop) to find root cost & root port
+        // Weighted Dijkstra from root_id using receiving port's configured STP cost
         let mut root_cost: BTreeMap<DeviceId, u32> = BTreeMap::new();
         let mut root_port: BTreeMap<DeviceId, String> = BTreeMap::new();
         let mut parent_bridge: BTreeMap<DeviceId, DeviceId> = BTreeMap::new();
+        let mut heap: BinaryHeap<(Reverse<u32>, u64)> = BinaryHeap::new();
         root_cost.insert(root_id, 0);
+        heap.push((Reverse(0), root_id.0));
 
-        let mut bfs = VecDeque::from([root_id]);
-        while let Some(u) = bfs.pop_front() {
-            let u_cost = root_cost[&u];
+        while let Some((Reverse(u_cost), u_raw)) = heap.pop() {
+            let u = DeviceId(u_raw);
+            if u_cost > root_cost.get(&u).copied().unwrap_or(u32::MAX) {
+                continue;
+            }
             if let Some(edges) = adj.get(&u) {
                 for (u_if, v, v_if) in edges {
-                    let cand_cost = u_cost + 20_000;
+                    let v_cfg = bridges[v].port_cfg(v_if);
+                    if v_cfg.no_root_port {
+                        continue;
+                    }
+                    let u_cfg = bridges[&u].port_cfg(u_if);
+                    let cand_cost = u_cost.saturating_add(v_cfg.cost);
                     let better = match root_cost.get(v) {
                         None => true,
                         Some(&cur) if cand_cost < cur => true,
                         Some(&cur) if cand_cost == cur => {
                             let cur_p = parent_bridge[v];
-                            (bridges[&u].prio, &bridges[&u].bridge_id, u_if)
-                                < (bridges[&cur_p].prio, &bridges[&cur_p].bridge_id, &root_port[v])
+                            let cur_p_if = &root_port[v];
+                            let cur_u_cfg = bridges[&cur_p].port_cfg(cur_p_if);
+                            (bridges[&u].prio, &bridges[&u].bridge_id, u_cfg.priority, u_if)
+                                < (
+                                    bridges[&cur_p].prio,
+                                    &bridges[&cur_p].bridge_id,
+                                    cur_u_cfg.priority,
+                                    cur_p_if,
+                                )
                         }
                         _ => false,
                     };
@@ -281,7 +396,7 @@ pub fn recompute_stp(topo: &mut Topology) {
                         root_cost.insert(*v, cand_cost);
                         root_port.insert(*v, v_if.clone());
                         parent_bridge.insert(*v, u);
-                        bfs.push_back(*v);
+                        heap.push((Reverse(cand_cost), v.0));
                     }
                 }
             }
@@ -314,18 +429,24 @@ pub fn recompute_stp(topo: &mut Topology) {
                     .get(&iface.name)
                     .cloned()
                     .unwrap_or_else(|| iface.name.clone());
+                let port_cost = bridges[&u]
+                    .port_cfgs
+                    .get(&iface.name)
+                    .or_else(|| bridges[&u].port_cfgs.get(&logical_if))
+                    .or_else(|| bridges[&u].port_cfgs.get("all"))
+                    .map(|c| c.cost)
+                    .unwrap_or(20_000);
 
                 let Some((_, peer_id, peer_if)) = topo.peer_of(u, &iface.name) else {
                     continue;
                 };
                 if !enabled_set.contains(&peer_id) {
-                    // Edge / host / router link -> Designated Forwarding
                     port_states.insert(
                         iface.name.clone(),
                         StpPortState {
                             role: StpRole::Designated,
                             state: StpState::Forwarding,
-                            cost: 20_000,
+                            cost: port_cost,
                             root_id: root_bridge_str.clone(),
                             designated_bridge_id: my_bridge.clone(),
                         },
@@ -333,7 +454,6 @@ pub fn recompute_stp(topo: &mut Topology) {
                     continue;
                 }
 
-                // Switch-to-switch port
                 if root_port.get(&u) == Some(&logical_if) {
                     let p_bridge = parent_bridge
                         .get(&u)
@@ -344,7 +464,7 @@ pub fn recompute_stp(topo: &mut Topology) {
                         StpPortState {
                             role: StpRole::Root,
                             state: StpState::Forwarding,
-                            cost: 20_000,
+                            cost: port_cost,
                             root_id: root_bridge_str.clone(),
                             designated_bridge_id: p_bridge,
                         },
@@ -352,7 +472,6 @@ pub fn recompute_stp(topo: &mut Topology) {
                     continue;
                 }
 
-                // Compare my (my_cost, prio, bridge_id, logical_if) vs peer to elect Designated vs Alternate
                 let peer_cost = root_cost.get(&peer_id).copied().unwrap_or(u32::MAX);
                 let peer_logical = topo.devices[&peer_id]
                     .lag_members
@@ -379,7 +498,7 @@ pub fn recompute_stp(topo: &mut Topology) {
                         StpPortState {
                             role: StpRole::Designated,
                             state: StpState::Forwarding,
-                            cost: 20_000,
+                            cost: port_cost,
                             root_id: root_bridge_str.clone(),
                             designated_bridge_id: my_bridge.clone(),
                         },
@@ -390,7 +509,7 @@ pub fn recompute_stp(topo: &mut Topology) {
                         StpPortState {
                             role: StpRole::Alternate,
                             state: StpState::Blocking,
-                            cost: 20_000,
+                            cost: port_cost,
                             root_id: root_bridge_str.clone(),
                             designated_bridge_id: bridges[&peer_id].bridge_id.clone(),
                         },

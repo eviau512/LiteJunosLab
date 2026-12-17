@@ -8,6 +8,13 @@ use crate::protocols::types::{
     PolicyStatement, PolicyTerm, RoutingProtocol,
 };
 
+fn first_active_key(node: &ConfigNode) -> Option<&String> {
+    node.children
+        .iter()
+        .find(|(_, child)| child.active)
+        .map(|(k, _)| k)
+}
+
 pub fn parse_policy_options(active: &ConfigNode) -> PolicyOptions {
     let mut opts = PolicyOptions::default();
     let Some(po) = active.children.get("policy-options").filter(|n| n.active) else {
@@ -44,7 +51,9 @@ pub fn parse_policy_options(active: &ConfigNode) -> PolicyOptions {
                 }
             }
             // Also support direct unnamed top-level from/then inside policy-statement
-            if snode.children.contains_key("from") || snode.children.contains_key("then") {
+            if snode.children.get("from").is_some_and(|n| n.active)
+                || snode.children.get("then").is_some_and(|n| n.active)
+            {
                 terms.push(parse_policy_term("default", snode));
             }
             opts.statements.insert(
@@ -68,8 +77,10 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
 
     if let Some(from) = node.children.get("from").filter(|n| n.active) {
         if let Some(proto_n) = from.children.get("protocol").filter(|n| n.active) {
-            if let Some(p) = proto_n.children.keys().next() {
+            if let Some(p) = first_active_key(proto_n) {
                 term.from_protocol = match p.as_str() {
+                    "direct" => Some(RoutingProtocol::Direct),
+                    "static" => Some(RoutingProtocol::Static),
                     "ospf" => Some(RoutingProtocol::Ospf),
                     "isis" => Some(RoutingProtocol::Isis),
                     "rip" => Some(RoutingProtocol::Rip),
@@ -79,12 +90,15 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
             }
         }
         if let Some(pl_n) = from.children.get("prefix-list").filter(|n| n.active) {
-            term.from_prefix_list = pl_n.children.keys().next().cloned();
+            term.from_prefix_list = first_active_key(pl_n).cloned();
         }
         if let Some(rf_n) = from.children.get("route-filter").filter(|n| n.active) {
-            for k in rf_n.children.keys() {
-                if let Ok(c) = k.parse::<Ipv4Cidr>() {
-                    term.from_route_filters.push(c);
+            for (k, c) in &rf_n.children {
+                if !c.active {
+                    continue;
+                }
+                if let Ok(cidr) = k.parse::<Ipv4Cidr>() {
+                    term.from_route_filters.push(cidr);
                 }
             }
         }
@@ -95,7 +109,7 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
             .children
             .get("local-preference")
             .filter(|n| n.active)
-            .and_then(|n| n.children.keys().next())
+            .and_then(first_active_key)
             .and_then(|s| s.parse::<u32>().ok())
         {
             term.local_pref = Some(lp);
@@ -104,7 +118,7 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
             .children
             .get("metric")
             .filter(|n| n.active)
-            .and_then(|n| n.children.keys().next())
+            .and_then(first_active_key)
             .and_then(|s| s.parse::<u32>().ok())
         {
             term.metric = Some(m);
@@ -113,7 +127,7 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
             .children
             .get("next-hop")
             .filter(|n| n.active)
-            .is_some_and(|n| n.children.contains_key("self"))
+            .is_some_and(|n| n.children.get("self").is_some_and(|s| s.active))
         {
             term.next_hop_self = true;
         }
@@ -142,7 +156,7 @@ pub fn evaluate_export_policy(
 ) -> PolicyEvalOutcome {
     let Some(stmt) = opts.statements.get(policy_name) else {
         return PolicyEvalOutcome {
-            accepted: true,
+            accepted: false,
             local_pref: None,
             metric: None,
             next_hop_self: false,
@@ -152,6 +166,7 @@ pub fn evaluate_export_policy(
     let mut local_pref = None;
     let mut metric = None;
     let mut next_hop_self = false;
+    let mut matched_any = false;
 
     for term in &stmt.terms {
         if let Some(req_proto) = term.from_protocol {
@@ -177,6 +192,7 @@ pub fn evaluate_export_policy(
             continue;
         }
 
+        matched_any = true;
         if term.local_pref.is_some() {
             local_pref = term.local_pref;
         }
@@ -197,7 +213,7 @@ pub fn evaluate_export_policy(
     }
 
     PolicyEvalOutcome {
-        accepted: true,
+        accepted: matched_any,
         local_pref,
         metric,
         next_hop_self,
@@ -262,7 +278,7 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
             .children
             .get("source-address")
             .filter(|n| n.active)
-            .and_then(|n| n.children.keys().next())
+            .and_then(first_active_key)
         {
             if is_v6 {
                 source_address_v6 = sa.parse::<Ipv6Cidr>().ok();
@@ -274,7 +290,7 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
             .children
             .get("destination-address")
             .filter(|n| n.active)
-            .and_then(|n| n.children.keys().next())
+            .and_then(first_active_key)
         {
             if is_v6 {
                 destination_address_v6 = da.parse::<Ipv6Cidr>().ok();
@@ -286,7 +302,7 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
             .children
             .get("protocol")
             .filter(|n| n.active)
-            .and_then(|n| n.children.keys().next())
+            .and_then(first_active_key)
         {
             protocol = match p.as_str() {
                 "icmp" | "icmpv6" => FirewallMatchProto::Icmp,
@@ -299,7 +315,7 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
             .children
             .get("destination-port")
             .filter(|n| n.active)
-            .and_then(|n| n.children.keys().next())
+            .and_then(first_active_key)
         {
             destination_port = parse_port_keyword(dp);
         }
@@ -307,7 +323,7 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
             .children
             .get("source-port")
             .filter(|n| n.active)
-            .and_then(|n| n.children.keys().next())
+            .and_then(first_active_key)
         {
             source_port = parse_port_keyword(sp);
         }
@@ -318,7 +334,7 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
             .children
             .get("count")
             .filter(|n| n.active)
-            .and_then(|n| n.children.keys().next())
+            .and_then(first_active_key)
         {
             count_name = Some(c.clone());
         }
@@ -398,7 +414,6 @@ pub fn evaluate_junos_firewall_v4(
         }
         return term.action;
     }
-    // Junos firewall filters have an implicit discard at the end unless a catch-all accept term is present
     FirewallActionKind::Discard
 }
 

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::Ipv4Addr;
 
 use crate::model::{Device, DeviceId, Ipv4Cidr, RouteNextHop, Topology};
@@ -69,19 +70,77 @@ pub fn recompute_vrrp(topo: &mut Topology) {
     }
 }
 
-fn mpls_ldp_enabled(dev: &Device) -> bool {
-    let Some(j) = &dev.junos else {
-        return false;
-    };
-    let has_mpls = j
+fn mpls_ldp_interfaces(dev: &Device) -> Option<(bool, BTreeSet<String>)> {
+    let j = dev.junos.as_ref()?;
+    let mpls = j
         .active
         .get_path(&["protocols".into(), "mpls".into()])
-        .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active));
-    let has_ldp = j
+        .filter(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))?;
+    let ldp = j
         .active
         .get_path(&["protocols".into(), "ldp".into()])
-        .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active));
-    has_mpls && has_ldp
+        .filter(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))?;
+
+    let collect_ifs = |node: &crate::junos::config_tree::ConfigNode| -> (bool, BTreeSet<String>) {
+        let mut all = false;
+        let mut set = BTreeSet::new();
+        if let Some(ifn) = node.children.get("interface").filter(|n| n.active) {
+            for (k, c) in &ifn.children {
+                if !c.active || c.children.get("disable").is_some_and(|d| d.active) {
+                    continue;
+                }
+                if k == "all" {
+                    all = true;
+                } else {
+                    set.insert(k.strip_suffix(".0").unwrap_or(k).to_string());
+                }
+            }
+        }
+        (all, set)
+    };
+
+    let (mpls_all, mpls_ifs) = collect_ifs(mpls);
+    let (ldp_all, ldp_ifs) = collect_ifs(ldp);
+    if !mpls_all && !ldp_all {
+        let inter: BTreeSet<String> = mpls_ifs.intersection(&ldp_ifs).cloned().collect();
+        return (!inter.is_empty()).then_some((false, inter));
+    }
+    if mpls_all && ldp_all {
+        return Some((true, BTreeSet::new()));
+    }
+    let chosen = if mpls_all { ldp_ifs } else { mpls_ifs };
+    (!chosen.is_empty()).then_some((false, chosen))
+}
+
+fn igp_link_metric(dev: &Device, if_name: &str) -> u32 {
+    let Some(j) = &dev.junos else {
+        return 10;
+    };
+    if let Some(areas) = j
+        .active
+        .get_path(&["protocols".into(), "ospf".into(), "area".into()])
+        .filter(|n| n.active)
+    {
+        for anode in areas.children.values().filter(|n| n.active) {
+            if let Some(ifn) = anode.children.get("interface").filter(|n| n.active) {
+                for (k, c) in &ifn.children {
+                    if c.active && k.split('.').next().unwrap_or(k) == if_name {
+                        if let Some(m) = c
+                            .children
+                            .get("metric")
+                            .filter(|n| n.active)
+                            .and_then(|n| n.children.iter().find(|(_, mc)| mc.active))
+                            .and_then(|(ms, _)| ms.parse::<u32>().ok())
+                        {
+                            return m;
+                        }
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    10
 }
 
 fn resolve_igp_for_fec(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
@@ -130,29 +189,36 @@ fn resolve_igp_for_fec(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv
 }
 
 pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
-    let ldp_nodes: BTreeSet<DeviceId> = topo
+    let ldp_cfgs: BTreeMap<DeviceId, (bool, BTreeSet<String>)> = topo
         .devices
         .iter()
-        .filter_map(|(&id, d)| mpls_ldp_enabled(d).then_some(id))
+        .filter_map(|(&id, d)| mpls_ldp_interfaces(d).map(|cfg| (id, cfg)))
         .collect();
-    if ldp_nodes.is_empty() {
+    if ldp_cfgs.is_empty() {
         return;
     }
+    let ldp_nodes: BTreeSet<DeviceId> = ldp_cfgs.keys().copied().collect();
 
-    // Build MPLS/LDP adjacency graph across up interfaces
-    let mut adj: BTreeMap<DeviceId, Vec<(String, DeviceId, Ipv4Addr)>> = BTreeMap::new();
+    // Build MPLS/LDP adjacency graph only across interfaces enabled under both MPLS & LDP
+    let mut adj: BTreeMap<DeviceId, Vec<(String, DeviceId, Ipv4Addr, u32)>> = BTreeMap::new();
     for &uid in &ldp_nodes {
         let dev = &topo.devices[&uid];
+        let (u_all, u_ifs) = &ldp_cfgs[&uid];
         for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.is_up()) {
-            for (vid, _, pip) in discover_l2_peers_v4(topo, uid, &iface.name) {
-                if ldp_nodes.contains(&vid) {
-                    adj.entry(uid).or_default().push((iface.name.clone(), vid, pip));
+            if !*u_all && !u_ifs.contains(&iface.name) {
+                continue;
+            }
+            let metric = igp_link_metric(dev, &iface.name);
+            for (vid, v_if, pip) in discover_l2_peers_v4(topo, uid, &iface.name) {
+                if let Some((v_all, v_ifs)) = ldp_cfgs.get(&vid) {
+                    if *v_all || v_ifs.contains(&v_if) {
+                        adj.entry(uid).or_default().push((iface.name.clone(), vid, pip, metric));
+                    }
                 }
             }
         }
     }
 
-    // Allocate unique transport label for each router's loopback (/32) FEC: node `d` gets `100_000 + hop_offset`
     let loopback_of = |dev: &Device| -> Option<Ipv4Addr> {
         dev.interfaces
             .get("lo0")
@@ -160,8 +226,6 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             .map(|c| c.addr)
     };
 
-    // For each egress router `eg` with a loopback IP, compute shortest-path tree towards `eg`
-    // and populate LFIB + inet.3 (`RoutingProtocol::Ldp`) routes on all reachable LDP nodes!
     let mut lfib_map: BTreeMap<DeviceId, BTreeMap<u32, MplsLfibEntry>> = BTreeMap::new();
     let mut ldp_routes: BTreeMap<DeviceId, Vec<DynamicRoute>> = BTreeMap::new();
     let mut transport_label_to_pe: BTreeMap<(DeviceId, DeviceId), u32> = BTreeMap::new();
@@ -175,26 +239,29 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             prefix_len: 32,
         };
 
-        // BFS backwards/forwards (symmetric links) from `eg` to compute path from each `u` -> `eg`
-        let mut dist: BTreeMap<DeviceId, usize> = BTreeMap::new();
+        // Weighted shortest-path tree towards `eg` using IGP metrics
+        let mut dist: BTreeMap<DeviceId, u32> = BTreeMap::new();
         let mut next_toward_eg: BTreeMap<DeviceId, (DeviceId, String, Ipv4Addr)> = BTreeMap::new();
         dist.insert(eg, 0);
-        let mut q = VecDeque::from([eg]);
+        let mut heap: BinaryHeap<(Reverse<u32>, u64)> = BinaryHeap::new();
+        heap.push((Reverse(0), eg.0));
 
-        while let Some(v) = q.pop_front() {
-            let d = dist[&v];
+        while let Some((Reverse(d), v_raw)) = heap.pop() {
+            let v = DeviceId(v_raw);
+            if d > dist.get(&v).copied().unwrap_or(u32::MAX) {
+                continue;
+            }
             if let Some(edges) = adj.get(&v) {
-                for (_, u, _) in edges {
-                    if dist.contains_key(u) {
-                        continue;
-                    }
-                    // Find forward edge from u -> v
-                    if let Some((u_if, _, v_pip)) =
-                        adj.get(u).and_then(|es| es.iter().find(|(_, t, _)| *t == v))
+                for &(_, u, _, _) in edges {
+                    if let Some((u_if, _, v_pip, u_metric)) =
+                        adj.get(&u).and_then(|es| es.iter().find(|(_, t, _, _)| *t == v))
                     {
-                        dist.insert(*u, d + 1);
-                        next_toward_eg.insert(*u, (v, u_if.clone(), *v_pip));
-                        q.push_back(*u);
+                        let nd = d.saturating_add(*u_metric);
+                        if nd < dist.get(&u).copied().unwrap_or(u32::MAX) {
+                            dist.insert(u, nd);
+                            next_toward_eg.insert(u, (v, u_if.clone(), *v_pip));
+                            heap.push((Reverse(nd), u.0));
+                        }
                     }
                 }
             }
@@ -253,7 +320,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                 next_hop_ip: *nh_ip,
                 egress_if: egress_if.clone(),
                 preference: 9,
-                metric: my_hop_dist as u32,
+                metric: my_hop_dist,
                 vrf: None,
                 mpls_push_labels: push_vec,
                 as_path: Vec::new(),

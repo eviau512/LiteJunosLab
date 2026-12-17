@@ -1745,6 +1745,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "image",
  "junos-core",
  "rfd",
  "serde",

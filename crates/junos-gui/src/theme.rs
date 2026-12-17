@@ -2,39 +2,67 @@ use egui::{Color32, CornerRadius, Stroke, Style, Visuals};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
-    SlateDark,
+    EmeraldDark,
     CrispLight,
+}
+
+/// Primary brand accent matching the Concept C Enterprise Emerald Hex identity.
+pub fn accent_primary(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(45, 212, 191) // #2DD4BF
+    } else {
+        Color32::from_rgb(15, 118, 110) // #0F766E
+    }
+}
+
+/// Soft translucent accent fill for selection boxes and highlights.
+pub fn accent_fill(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgba_unmultiplied(20, 184, 166, 36)
+    } else {
+        Color32::from_rgba_unmultiplied(13, 148, 136, 30)
+    }
 }
 
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     let mut style = Style::default();
     let mut visuals = match mode {
-        ThemeMode::SlateDark => {
+        ThemeMode::EmeraldDark => {
             let mut v = Visuals::dark();
-            v.panel_fill = Color32::from_rgb(15, 23, 42); // Slate 900
-            v.window_fill = Color32::from_rgb(30, 41, 59); // Slate 800
-            v.extreme_bg_color = Color32::from_rgb(10, 15, 28);
-            v.faint_bg_color = Color32::from_rgb(24, 33, 50);
-            v.widgets.noninteractive.bg_fill = Color32::from_rgb(30, 41, 59);
+            v.panel_fill = Color32::from_rgb(10, 26, 33); // #0A1A21 Carbon-Teal
+            v.window_fill = Color32::from_rgb(15, 36, 45); // #0F242D Deep Teal Slate
+            v.extreme_bg_color = Color32::from_rgb(6, 17, 22); // #061116 Canvas Deep
+            v.faint_bg_color = Color32::from_rgb(12, 31, 39);
+            v.widgets.noninteractive.bg_fill = Color32::from_rgb(15, 36, 45);
             v.widgets.noninteractive.bg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
-            v.widgets.inactive.bg_fill = Color32::from_rgb(38, 50, 70);
-            v.widgets.hovered.bg_fill = Color32::from_rgb(51, 65, 85);
-            v.widgets.active.bg_fill = Color32::from_rgb(14, 165, 233);
-            v.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 70);
-            v.selection.stroke = Stroke::new(1.5, Color32::from_rgb(56, 189, 248));
+                Stroke::new(1.0, Color32::from_rgb(27, 63, 74)); // #1B3F4A Metallic Teal
+            v.widgets.inactive.bg_fill = Color32::from_rgb(20, 47, 58);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(27, 63, 74));
+            v.widgets.hovered.bg_fill = Color32::from_rgb(27, 63, 74);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(45, 212, 191));
+            v.widgets.active.bg_fill = Color32::from_rgb(13, 148, 136); // #0D9488 Teal 600
+            v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::from_rgb(248, 250, 252));
+            v.selection.bg_fill = Color32::from_rgba_unmultiplied(20, 184, 166, 64);
+            v.selection.stroke = Stroke::new(1.5, Color32::from_rgb(45, 212, 191));
+            v.hyperlink_color = Color32::from_rgb(45, 212, 191);
             v
         }
         ThemeMode::CrispLight => {
             let mut v = Visuals::light();
-            v.panel_fill = Color32::from_rgb(248, 250, 252);
+            v.panel_fill = Color32::from_rgb(242, 248, 248); // #F2F8F8 Mint-Neutral
             v.window_fill = Color32::WHITE;
-            v.extreme_bg_color = Color32::from_rgb(241, 245, 249);
-            v.faint_bg_color = Color32::from_rgb(241, 245, 249);
+            v.extreme_bg_color = Color32::from_rgb(233, 243, 243); // #E9F3F3
+            v.faint_bg_color = Color32::from_rgb(233, 243, 243);
             v.widgets.noninteractive.bg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(203, 213, 225));
-            v.selection.bg_fill = Color32::from_rgba_unmultiplied(14, 165, 233, 45);
-            v.selection.stroke = Stroke::new(1.5, Color32::from_rgb(2, 132, 199));
+                Stroke::new(1.0, Color32::from_rgb(186, 214, 214)); // #BAD6D6
+            v.widgets.inactive.bg_fill = Color32::from_rgb(225, 239, 239);
+            v.widgets.hovered.bg_fill = Color32::from_rgb(209, 233, 232);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(13, 148, 136));
+            v.widgets.active.bg_fill = Color32::from_rgb(13, 148, 136);
+            v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+            v.selection.bg_fill = Color32::from_rgba_unmultiplied(13, 148, 136, 42);
+            v.selection.stroke = Stroke::new(1.5, Color32::from_rgb(15, 118, 110));
+            v.hyperlink_color = Color32::from_rgb(15, 118, 110);
             v
         }
     };

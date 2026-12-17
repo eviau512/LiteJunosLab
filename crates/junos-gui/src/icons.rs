@@ -8,7 +8,7 @@ const SVG_WLC_CLASSIC: &[u8] = include_bytes!("../../../assets/icons/wlc_classic
 const SVG_MIST_AC: &[u8] = include_bytes!("../../../assets/icons/mist_ac.svg");
 const SVG_AP: &[u8] = include_bytes!("../../../assets/icons/ap.svg");
 const SVG_PC: &[u8] = include_bytes!("../../../assets/icons/pc.svg");
-const SVG_LOGO: &[u8] = include_bytes!("../../../assets/icons/logo.svg");
+const PNG_LOGO: &[u8] = include_bytes!("../../../assets/icons/logo.png");
 
 pub struct IconSet {
     pub router: TextureHandle,
@@ -31,7 +31,7 @@ impl IconSet {
             mist_ac: load_svg_texture(ctx, "icon_mist_ac", SVG_MIST_AC),
             ap: load_svg_texture(ctx, "icon_ap", SVG_AP),
             pc: load_svg_texture(ctx, "icon_pc", SVG_PC),
-            logo: load_svg_texture(ctx, "icon_logo", SVG_LOGO),
+            logo: load_png_texture(ctx, "icon_logo", PNG_LOGO),
         }
     }
 
@@ -53,16 +53,26 @@ impl IconSet {
 }
 
 pub fn load_app_icon() -> Option<egui::IconData> {
-    let image = egui_extras::image::load_svg_bytes_with_size(
-        SVG_LOGO,
-        Some(SizeHint::Size(64, 64)),
-    )
-    .ok()?;
+    let img = image::load_from_memory_with_format(PNG_LOGO, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
     Some(egui::IconData {
-        rgba: image.as_raw().to_vec(),
-        width: image.size[0] as u32,
-        height: image.size[1] as u32,
+        rgba: rgba.into_raw(),
+        width,
+        height,
     })
+}
+
+fn load_png_texture(ctx: &Context, name: &str, bytes: &[u8]) -> TextureHandle {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+        })
+        .unwrap_or_else(|_| ColorImage::example());
+    let opts = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
+    ctx.load_texture(name, image, opts)
 }
 
 fn load_svg_texture(ctx: &Context, name: &str, bytes: &[u8]) -> TextureHandle {
@@ -70,4 +80,17 @@ fn load_svg_texture(ctx: &Context, name: &str, bytes: &[u8]) -> TextureHandle {
         .unwrap_or_else(|_| ColorImage::example());
     let opts = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
     ctx.load_texture(name, image, opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_app_icon;
+
+    #[test]
+    fn test_load_app_icon_returns_valid_rgba() {
+        let icon = load_app_icon().expect("logo.png should decode to egui::IconData");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 }

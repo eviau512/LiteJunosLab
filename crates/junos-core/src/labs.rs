@@ -413,8 +413,11 @@ fn build_jncis_bgp_policy() -> Topology {
             "set routing-options autonomous-system 65002",
             "set interfaces ge-0/0/0 unit 0 family inet address 172.16.34.2/30",
             "set interfaces lo0 unit 0 family inet address 198.51.100.1/24",
+            "set policy-options policy-statement exp-direct from protocol direct",
+            "set policy-options policy-statement exp-direct then accept",
             "set protocols bgp group ebgp type external",
             "set protocols bgp group ebgp peer-as 65001",
+            "set protocols bgp group ebgp export exp-direct",
             "set protocols bgp group ebgp neighbor 172.16.34.1",
         ],
     );
@@ -449,7 +452,7 @@ fn build_jncis_vrrp_nat() -> Topology {
             "set interfaces ge-0/0/0 unit 0 family inet address 192.168.10.2/24 vrrp-group 10 priority 200",
             "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
             "set security nat source rule-set lan-out rule pat match source-address 192.168.10.0/24",
-            "set security nat source rule-set lan-out rule pat then source-nat interface 203.0.113.1",
+            "set security nat source rule-set lan-out rule pat then source-nat interface",
         ],
     );
     configure_junos(

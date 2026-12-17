@@ -225,13 +225,13 @@ impl eframe::App for LabApp {
                         self.show_about = true;
                     }
                     let theme_lbl = match self.theme {
-                        ThemeMode::SlateDark => "Light Theme",
-                        ThemeMode::CrispLight => "Dark Theme",
+                        ThemeMode::EmeraldDark => "Light Theme",
+                        ThemeMode::CrispLight => "Emerald Dark",
                     };
                     if ui.button(theme_lbl).clicked() {
                         self.theme = match self.theme {
-                            ThemeMode::SlateDark => ThemeMode::CrispLight,
-                            ThemeMode::CrispLight => ThemeMode::SlateDark,
+                            ThemeMode::EmeraldDark => ThemeMode::CrispLight,
+                            ThemeMode::CrispLight => ThemeMode::EmeraldDark,
                         };
                         apply_theme(ctx, self.theme);
                     }
