@@ -138,11 +138,10 @@ pub fn browser_fetch(
                 if let Some(h) = &dev.host {
                     let fname = path_part.trim_start_matches('/');
                     let key = if fname.is_empty() { "index.html" } else { fname };
-                    let body = h
-                        .files
-                        .get(key)
-                        .cloned()
-                        .unwrap_or_else(|| format!("404 Not Found: {path_part}"));
+                    let (status_code, body) = match h.files.get(key) {
+                        Some(content) => (status_code, content.clone()),
+                        None => (404, format!("404 Not Found: {path_part}")),
+                    };
                     return BrowserFetchResult::WebPage {
                         server_name: dev.name.clone(),
                         title: h.services.http_title.clone(),

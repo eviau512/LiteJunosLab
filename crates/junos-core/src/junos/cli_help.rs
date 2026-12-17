@@ -75,6 +75,7 @@ pub fn operational_candidates(
             opt("clear", "Clear information in the system"),
             opt("configure", "Manipulate software configuration information"),
             opt("edit", "Manipulate software configuration information"),
+            opt("exit", "Exit this session"),
             opt("help", "Provide help information"),
             opt("ping", "Ping remote target"),
             opt("quit", "Exit the management session"),
@@ -483,7 +484,11 @@ fn show_candidates(
         ];
     }
     if matches_prefix(&sub, "mpls") && is_l3 && depth == 2 {
-        return vec![opt("lsp", "Show MPLS label switched paths")];
+        return vec![
+            opt("database", "Show MPLS label forwarding database"),
+            opt("interface", "Show MPLS interfaces"),
+            opt("lsp", "Show MPLS label switched paths"),
+        ];
     }
     if matches_prefix(&sub, "lacp") && depth == 2 {
         return vec![opt("interfaces", "Show LACP member interfaces")];
@@ -1190,7 +1195,6 @@ fn interfaces_candidates(
             if is_els {
                 ifs.push(opt("irb", "Integrated Routing and Bridging (ELS)"));
             } else {
-                ifs.push(opt("me0", "Management Ethernet interface"));
                 ifs.push(opt("vlan", "Routed VLAN Interface (Legacy Non-ELS)"));
             }
         }
@@ -1278,14 +1282,15 @@ fn interfaces_candidates(
 
     if rel.last().is_some_and(|s| s == "family") {
         let mut fams = Vec::new();
-        if is_l3 || is_svi || if_name == "me0" {
+        if is_l3 || is_svi {
             fams.push(opt("inet", "IPv4 protocol parameters"));
             fams.push(opt("inet6", "IPv6 protocol parameters"));
             if is_l3 && !is_svi {
                 fams.push(opt("iso", "OSI / IS-IS protocol parameters"));
+                fams.push(opt("mpls", "MPLS protocol parameters"));
             }
         }
-        if is_switch && !is_svi && if_name != "lo0" && if_name != "me0" {
+        if is_switch && !is_svi && if_name != "lo0" {
             fams.push(opt("ethernet-switching", "Ethernet switching parameters"));
         }
         return fams;
@@ -1676,6 +1681,18 @@ fn protocols_candidates(
                     opt("internal", "IBGP group"),
                 ];
             }
+            if rel.len() == 5 && rel[2] == "group" && rel[4] == "neighbor" {
+                return vec![opt("<ip>", "BGP neighbor IPv4 address")];
+            }
+            if rel.len() == 6 && rel[2] == "group" && rel[4] == "neighbor" {
+                return vec![
+                    opt("description", "Neighbor description"),
+                    opt("export", "Export policy"),
+                    opt("import", "Import policy"),
+                    opt("local-address", "Local source address"),
+                    opt("peer-as", "Peer autonomous system"),
+                ];
+            }
         }
         "isis" if is_l3 => {
             if rel.len() == 2 {
@@ -1756,6 +1773,32 @@ fn firewall_candidates(rel: &[String]) -> Vec<(String, String)> {
     if rel.len() == 5 && rel[1] == "family" && rel[3] == "filter" {
         return vec![opt("term", "Firewall filter term")];
     }
+    if rel.len() == 6 && rel[1] == "family" && rel[3] == "filter" && rel[5] == "term" {
+        return vec![opt("<term-name>", "Filter term name")];
+    }
+    if rel.len() == 7 && rel[1] == "family" && rel[3] == "filter" && rel[5] == "term" {
+        return vec![
+            opt("from", "Match criteria"),
+            opt("then", "Action to take"),
+        ];
+    }
+    if rel.len() == 8 && rel[7] == "from" {
+        return vec![
+            opt("destination-address", "Match destination CIDR"),
+            opt("destination-port", "Match TCP/UDP destination port"),
+            opt("protocol", "Match IP protocol (icmp | tcp | udp)"),
+            opt("source-address", "Match source CIDR"),
+            opt("source-port", "Match TCP/UDP source port"),
+        ];
+    }
+    if rel.len() == 8 && rel[7] == "then" {
+        return vec![
+            opt("accept", "Accept matching packets"),
+            opt("count", "Increment named counter"),
+            opt("discard", "Discard matching packets silently"),
+            opt("reject", "Reject matching packets with ICMP unreachable"),
+        ];
+    }
     Vec::new()
 }
 
@@ -1769,8 +1812,40 @@ fn policy_options_candidates(rel: &[String]) -> Vec<(String, String)> {
     if rel.len() == 2 {
         return vec![opt("<name>", "Policy or prefix-list name")];
     }
+    if rel.len() == 3 && rel[1] == "prefix-list" {
+        return vec![opt("<cidr>", "IPv4 prefix/mask (e.g. 10.0.0.0/24)")];
+    }
     if rel.len() == 3 && rel[1] == "policy-statement" {
-        return vec![opt("term", "Policy evaluation term")];
+        return vec![
+            opt("from", "Default term match criteria"),
+            opt("term", "Named policy evaluation term"),
+            opt("then", "Default term action"),
+        ];
+    }
+    if rel.len() == 4 && rel[1] == "policy-statement" && rel[3] == "term" {
+        return vec![opt("<term-name>", "Policy term name")];
+    }
+    if rel[1] == "policy-statement" && (rel.len() == 4 || (rel.len() == 5 && rel[3] == "term")) {
+        return vec![
+            opt("from", "Match conditions"),
+            opt("then", "Action parameters"),
+        ];
+    }
+    if rel.last().is_some_and(|s| s == "from") {
+        return vec![
+            opt("prefix-list", "Match named prefix-list"),
+            opt("protocol", "Match source protocol (direct | static | ospf | isis | rip | bgp)"),
+            opt("route-filter", "Match prefix range"),
+        ];
+    }
+    if rel.last().is_some_and(|s| s == "then") {
+        return vec![
+            opt("accept", "Accept matching route"),
+            opt("local-preference", "Set BGP local preference"),
+            opt("metric", "Set IGP/MED metric"),
+            opt("next-hop", "Override next-hop (self)"),
+            opt("reject", "Reject matching route"),
+        ];
     }
     Vec::new()
 }
@@ -1806,7 +1881,19 @@ fn routing_instances_candidates(dev: &Device, rel: &[String]) -> Vec<(String, St
 
 fn security_candidates(rel: &[String]) -> Vec<(String, String)> {
     if rel.len() == 1 {
-        return vec![opt("nat", "Network Address Translation")];
+        return vec![
+            opt("nat", "Network Address Translation"),
+            opt("zones", "Security zone assignments"),
+        ];
+    }
+    if rel.len() == 2 && rel[1] == "zones" {
+        return vec![opt("security-zone", "Named security zone")];
+    }
+    if rel.len() == 3 && rel[1] == "zones" && rel[2] == "security-zone" {
+        return vec![opt("<zone-name>", "Zone name (e.g. trust | untrust)")];
+    }
+    if rel.len() == 4 && rel[1] == "zones" && rel[2] == "security-zone" {
+        return vec![opt("interfaces", "Bind interface to security zone")];
     }
     if rel.len() == 2 && rel[1] == "nat" {
         return vec![
@@ -1820,6 +1907,45 @@ fn security_candidates(rel: &[String]) -> Vec<(String, String)> {
             opt("rule-set", "NAT rule-set"),
         ];
     }
+    if rel.len() == 4 && rel[1] == "nat" && rel[3] == "pool" {
+        return vec![opt("<pool-name>", "NAT pool name")];
+    }
+    if rel.len() == 5 && rel[1] == "nat" && rel[3] == "pool" {
+        return vec![opt("address", "Translated IP/CIDR")];
+    }
+    if rel.len() == 4 && rel[1] == "nat" && rel[3] == "rule-set" {
+        return vec![opt("<rule-set-name>", "NAT rule-set name")];
+    }
+    if rel.len() == 5 && rel[1] == "nat" && rel[3] == "rule-set" {
+        return vec![
+            opt("from", "Source zone"),
+            opt("rule", "NAT rule"),
+            opt("to", "Destination zone"),
+        ];
+    }
+    if rel.len() >= 6 && rel[1] == "nat" && rel[3] == "rule-set" && rel[5] == "rule" {
+        if rel.len() == 6 {
+            return vec![opt("<rule-name>", "NAT rule name")];
+        }
+        if rel.len() == 7 {
+            return vec![
+                opt("match", "Match packet criteria"),
+                opt("then", "NAT translation action"),
+            ];
+        }
+        if rel.len() == 8 && rel[7] == "match" {
+            return vec![
+                opt("destination-address", "Match destination CIDR"),
+                opt("source-address", "Match source CIDR"),
+            ];
+        }
+        if rel.len() == 8 && rel[7] == "then" {
+            return vec![
+                opt("source-nat", "Source NAT action"),
+                opt("static-nat", "Static NAT action"),
+            ];
+        }
+    }
     Vec::new()
 }
 
@@ -1829,6 +1955,22 @@ fn access_candidates(rel: &[String]) -> Vec<(String, String)> {
     }
     if rel.len() == 2 && rel[1] == "address-assignment" {
         return vec![opt("pool", "Address assignment pool")];
+    }
+    if rel.len() == 3 && rel[1] == "address-assignment" && rel[2] == "pool" {
+        return vec![opt("<pool-name>", "Pool name")];
+    }
+    if rel.len() == 4 && rel[1] == "address-assignment" && rel[2] == "pool" {
+        return vec![opt("family", "Protocol family")];
+    }
+    if rel.len() == 5 && rel[4] == "family" {
+        return vec![opt("inet", "IPv4 pool attributes")];
+    }
+    if rel.len() == 6 && rel[4] == "family" {
+        return vec![
+            opt("dhcp-attributes", "DHCP options (router, name-server)"),
+            opt("network", "Pool subnet CIDR"),
+            opt("range", "Address allocation range"),
+        ];
     }
     Vec::new()
 }

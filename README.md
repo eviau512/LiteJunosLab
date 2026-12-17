@@ -36,7 +36,7 @@ cargo test --workspace
 # Run GUI in development
 cargo run -p junos-gui
 
-# Build single-file portable .exe + All-Users installer (if Inno Setup 6 is installed)
+# Build single-file portable .exe + All-Users installer (if Inno Setup 7/6 is installed)
 powershell -ExecutionPolicy Bypass -File installer\build-release.ps1
 ```
 

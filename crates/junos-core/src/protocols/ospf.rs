@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::Ipv4Addr;
 
 use crate::junos::config_tree::ConfigNode;
-use crate::model::{Device, DeviceId, Ipv4Cidr, RouteNextHop, Topology};
+use crate::model::{Device, DeviceId, Ipv4Cidr, RouteNextHop, StaticRoute, SwitchPortMode, Topology};
 use crate::protocols::firewall_policy::evaluate_export_policy;
-use crate::protocols::types::{DynamicRoute, OspfNeighbor, RoutingProtocol};
+use crate::protocols::types::{DynamicRoute, OspfNeighbor, RoutingProtocol, StpState};
 
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
     node.children
@@ -257,7 +257,7 @@ fn recompute_ospf_scope(topo: &mut Topology, vrf: Option<&str>) {
                 let iface_cost = dest_cfg.areas.values().find_map(|ifs| {
                     ifs.iter().find_map(|(oi, _, c)| (oi == phys).then_some(*c))
                 });
-                let Some(_stub_cost) = iface_cost else {
+                let Some(stub_cost) = iface_cost else {
                     continue;
                 };
                 for cidr in &iface.ipv4 {
@@ -265,7 +265,7 @@ fn recompute_ospf_scope(topo: &mut Topology, vrf: Option<&str>) {
                     if local_nets.contains(&net) {
                         continue;
                     }
-                    let metric = total_cost;
+                    let metric = total_cost + stub_cost;
                     let replace = routes.get(&net).is_none_or(|cur| metric < cur.metric);
                     if replace {
                         routes.insert(
@@ -290,7 +290,16 @@ fn recompute_ospf_scope(topo: &mut Topology, vrf: Option<&str>) {
 
             // OSPF External routes from `protocols ospf export <policy>` on dest_dev
             if !dest_cfg.export_policies.is_empty() {
-                for sr in &dest_dev.static_routes {
+                let dest_statics: &[StaticRoute] = if let Some(vname) = vrf {
+                    dest_dev
+                        .routing_instances
+                        .get(vname)
+                        .map(|ri| ri.static_routes.as_slice())
+                        .unwrap_or(&[])
+                } else {
+                    dest_dev.static_routes.as_slice()
+                };
+                for sr in dest_statics {
                     let RouteNextHop::Ip(_) = sr.next_hop else {
                         continue;
                     };
@@ -338,50 +347,212 @@ fn recompute_ospf_scope(topo: &mut Topology, vrf: Option<&str>) {
     }
 }
 
-/// Discovers L3 peers reachable across a point-to-point link OR across up L2 switches.
+fn effective_l2_port_mode<'a>(dev: &'a Device, ifn: &str) -> Option<&'a SwitchPortMode> {
+    if let Some(ae) = dev.lag_members.get(ifn) {
+        if let Some(ae_if) = dev.interfaces.get(ae) {
+            return Some(&ae_if.port_mode);
+        }
+    }
+    dev.interfaces.get(ifn).map(|i| &i.port_mode)
+}
+
+fn l2_ingress_vlan(mode: &SwitchPortMode, tag: Option<u16>) -> Option<u16> {
+    match mode {
+        SwitchPortMode::Access { vlan_id } if tag.is_none() => Some(*vlan_id),
+        SwitchPortMode::Trunk {
+            allowed_vlans,
+            native_vlan,
+        } => {
+            if let Some(vid) = tag {
+                allowed_vlans.contains(&vid).then_some(vid)
+            } else {
+                *native_vlan
+            }
+        }
+        _ => None,
+    }
+}
+
+fn l2_egress_tag(mode: &SwitchPortMode, vid: u16) -> Option<Option<u16>> {
+    match mode {
+        SwitchPortMode::Access { vlan_id } if *vlan_id == vid => Some(None),
+        SwitchPortMode::Trunk {
+            allowed_vlans,
+            native_vlan,
+        } if allowed_vlans.contains(&vid) => {
+            if *native_vlan == Some(vid) {
+                Some(None)
+            } else {
+                Some(Some(vid))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Discovers L3 peers reachable across a point-to-point link OR across up L2 switches,
+/// honoring VLAN Access/Trunk/Native isolation, STP blocking, L2 LAG bundles, and L3 SVIs.
 pub fn discover_l2_peers_v4(
     topo: &Topology,
     src_dev: DeviceId,
     src_if: &str,
 ) -> Vec<(DeviceId, String, Ipv4Addr)> {
     let mut out = Vec::new();
-    let mut visited = BTreeSet::new();
-    let mut q = std::collections::VecDeque::new();
+    let mut visited: BTreeSet<(DeviceId, String, Option<u16>)> = BTreeSet::new();
+    let mut seen_peers: BTreeSet<(DeviceId, String)> = BTreeSet::new();
+    let mut q: std::collections::VecDeque<(DeviceId, String, Option<u16>)> =
+        std::collections::VecDeque::new();
 
-    if let Some((_, pid, pif)) = topo.peer_of(src_dev, src_if) {
-        q.push_back((pid, pif));
+    let Some(sdev) = topo.devices.get(&src_dev) else {
+        return out;
+    };
+
+    if src_if.starts_with("irb.") || src_if.starts_with("vlan.") {
+        if let Some(svi_vid) = sdev.svi_vlan_id(src_if) {
+            let mut seen_lags = BTreeSet::new();
+            for cand in sdev.interfaces.values() {
+                if cand.is_logical || !cand.is_up() {
+                    continue;
+                }
+                if sdev
+                    .stp_ports
+                    .get(&cand.name)
+                    .is_some_and(|s| s.state == StpState::Blocking)
+                {
+                    continue;
+                }
+                if let Some(ae) = sdev.lag_members.get(&cand.name) {
+                    if !seen_lags.insert(ae.clone()) {
+                        continue;
+                    }
+                }
+                if let Some(mode) = effective_l2_port_mode(sdev, &cand.name) {
+                    if let Some(out_tag) = l2_egress_tag(mode, svi_vid) {
+                        if let Some((_, pid, pif)) = topo.peer_of(src_dev, &cand.name) {
+                            q.push_back((pid, pif, out_tag));
+                        }
+                    }
+                }
+            }
+        }
+    } else if sdev.interfaces.get(src_if).is_some_and(|i| i.is_logical) && src_if.contains('.') && !src_if.starts_with("ae") {
+        let base = src_if.split('.').next().unwrap_or(src_if);
+        let tag = match sdev.interfaces.get(src_if).map(|i| &i.port_mode) {
+            Some(SwitchPortMode::Access { vlan_id }) => Some(*vlan_id),
+            _ => None,
+        };
+        if let Some((_, pid, pif)) = topo.peer_of(src_dev, base) {
+            q.push_back((pid, pif, tag));
+        }
+    } else if let Some((_, pid, pif)) = topo.peer_of(src_dev, src_if) {
+        q.push_back((pid, pif, None));
+    } else if src_if.starts_with("ae") {
+        for (phys, ae) in &sdev.lag_members {
+            if ae == src_if && sdev.interfaces.get(phys).is_some_and(|i| i.is_up()) {
+                if let Some((_, pid, pif)) = topo.peer_of(src_dev, phys) {
+                    q.push_back((pid, pif, None));
+                    break;
+                }
+            }
+        }
     }
-    while let Some((did, ifn)) = q.pop_front() {
-        if !visited.insert((did, ifn.clone())) {
+
+    while let Some((did, ifn, tag)) = q.pop_front() {
+        if !visited.insert((did, ifn.clone(), tag)) {
             continue;
         }
         let Some(dev) = topo.devices.get(&did) else {
             continue;
         };
+        if !dev.interfaces.get(&ifn).is_some_and(|i| i.is_up()) {
+            continue;
+        }
+        let eff_mode = effective_l2_port_mode(dev, &ifn);
         if dev.kind.is_switch()
-            && dev
-                .interfaces
-                .get(&ifn)
-                .is_some_and(|i| !matches!(i.port_mode, crate::model::SwitchPortMode::Routed))
+            && eff_mode.is_some_and(|m| !matches!(m, SwitchPortMode::Routed))
         {
+            if dev
+                .stp_ports
+                .get(&ifn)
+                .is_some_and(|s| s.state == StpState::Blocking)
+            {
+                continue;
+            }
+            let Some(vid) = eff_mode.and_then(|m| l2_ingress_vlan(m, tag)) else {
+                continue;
+            };
+            let in_lag = dev.lag_members.get(&ifn).cloned();
+            let mut seen_lags = BTreeSet::new();
             for cand in dev.interfaces.values() {
-                if !cand.is_logical && cand.name != ifn && cand.is_up() {
-                    if let Some((_, nd, nif)) = topo.peer_of(did, &cand.name) {
-                        q.push_back((nd, nif));
+                if cand.is_logical || cand.name == ifn || !cand.is_up() {
+                    continue;
+                }
+                if dev
+                    .stp_ports
+                    .get(&cand.name)
+                    .is_some_and(|s| s.state == StpState::Blocking)
+                {
+                    continue;
+                }
+                if let Some(ae) = dev.lag_members.get(&cand.name) {
+                    if in_lag.as_ref() == Some(ae) || !seen_lags.insert(ae.clone()) {
+                        continue;
+                    }
+                }
+                if let Some(cmode) = effective_l2_port_mode(dev, &cand.name) {
+                    if let Some(out_tag) = l2_egress_tag(cmode, vid) {
+                        if let Some((_, nd, nif)) = topo.peer_of(did, &cand.name) {
+                            q.push_back((nd, nif, out_tag));
+                        }
                     }
                 }
             }
             for svi in dev.interfaces.values().filter(|i| {
                 i.is_logical && (i.name.starts_with("irb.") || i.name.starts_with("vlan.")) && i.is_up()
             }) {
-                if let Some(cidr) = svi.ipv4.first() {
-                    out.push((did, svi.name.clone(), cidr.addr));
+                if dev.svi_vlan_id(&svi.name) == Some(vid) {
+                    if let Some(cidr) = svi.ipv4.first() {
+                        if seen_peers.insert((did, svi.name.clone())) {
+                            out.push((did, svi.name.clone(), cidr.addr));
+                        }
+                    }
                 }
             }
-        } else if let Some(iface) = dev.interfaces.get(&ifn) {
-            if iface.is_up() {
-                if let Some(cidr) = iface.ipv4.first() {
-                    out.push((did, ifn, cidr.addr));
+        } else {
+            // L3 endpoint (Router, PC, L3Switch routed port/ae, or tagged sub-interface)
+            let target_if = if let Some(vid) = tag {
+                let direct_sub = format!("{ifn}.{vid}");
+                if dev.interfaces.get(&direct_sub).is_some_and(|i| i.is_up()) {
+                    Some(direct_sub)
+                } else {
+                    let prefix = format!("{ifn}.");
+                    dev.interfaces
+                        .values()
+                        .find(|i| {
+                            i.is_up()
+                                && i.name.starts_with(&prefix)
+                                && matches!(i.port_mode, SwitchPortMode::Access { vlan_id } if vlan_id == vid)
+                        })
+                        .map(|i| i.name.clone())
+                }
+            } else if let Some(ae) = dev.lag_members.get(&ifn) {
+                dev.interfaces
+                    .get(ae)
+                    .filter(|i| i.is_up() && matches!(i.port_mode, SwitchPortMode::Routed))
+                    .map(|i| i.name.clone())
+                    .or_else(|| Some(ifn.clone()))
+            } else {
+                Some(ifn.clone())
+            };
+            if let Some(matched_if) = target_if {
+                if let Some(iface) = dev.interfaces.get(&matched_if) {
+                    if iface.is_up() {
+                        if let Some(cidr) = iface.ipv4.first() {
+                            if seen_peers.insert((did, matched_if.clone())) {
+                                out.push((did, matched_if, cidr.addr));
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -1976,17 +1976,19 @@ impl SimEngine {
         // Trap 802.1X EAPoL authentication frames
         if frame.ethertype == ETHERTYPE_EAPOL || matches!(frame.payload, L2Payload::Eapol { .. }) {
             if let L2Payload::Eapol { username, .. } = &frame.payload {
-                if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                    if let Some(d1x) = mdev.dot1x_ports.get_mut(in_if) {
-                        d1x.authenticated_macs
-                            .insert(frame.src_mac, username.clone());
-                    }
-                }
                 let ok = dev
                     .dot1x_ports
                     .get(in_if)
                     .is_some_and(|d| d.enabled)
                     && !username.trim().is_empty();
+                if ok {
+                    if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                        if let Some(d1x) = mdev.dot1x_ports.get_mut(in_if) {
+                            d1x.authenticated_macs
+                                .insert(frame.src_mac, username.clone());
+                        }
+                    }
+                }
                 let resp = EthernetFrame::new(
                     self.alloc_frame_id(),
                     iface.mac,
@@ -2033,8 +2035,20 @@ impl SimEngine {
             }
         }
 
+        let logical_in = dev
+            .lag_members
+            .get(in_if)
+            .cloned()
+            .unwrap_or_else(|| in_if.to_string());
+        let effective_in_mode = dev
+            .lag_members
+            .get(in_if)
+            .and_then(|ae| dev.interfaces.get(ae))
+            .map(|a| &a.port_mode)
+            .unwrap_or(&iface.port_mode);
+
         // Determine ingress VLAN
-        let vlan_id = match &iface.port_mode {
+        let vlan_id = match effective_in_mode {
             SwitchPortMode::Access { vlan_id } => {
                 if frame.vlan_tag.is_some() {
                     *dropped_reason = Some("Tagged frame received on Access port".into());
@@ -2082,12 +2096,6 @@ impl SimEngine {
                 return;
             }
         };
-
-        let logical_in = dev
-            .lag_members
-            .get(in_if)
-            .cloned()
-            .unwrap_or_else(|| in_if.to_string());
 
         // Enforce Port Security (mac-limit / allowed-mac / static-mac / shutdown action)
         if let Some(ps) = dev.port_security.get(in_if) {
@@ -2158,8 +2166,21 @@ impl SimEngine {
                 .and_then(|name| dev.interfaces.get(name))
         });
 
+        let is_vrrp_svi_vmac = svi_match.is_some_and(|svi| {
+            svi.is_up()
+                && dev
+                    .vrrp_groups
+                    .iter()
+                    .any(|v| v.is_master && v.interface == svi.name && frame.dst_mac == v.virtual_mac)
+        });
+        let is_ipv6_mcast_mac = frame.dst_mac.0[0] == 0x33 && frame.dst_mac.0[1] == 0x33;
+
         let is_for_svi = svi_match.is_some_and(|svi| {
-            svi.is_up() && (frame.dst_mac == svi.mac || frame.dst_mac.is_broadcast())
+            svi.is_up()
+                && (frame.dst_mac == svi.mac
+                    || is_vrrp_svi_vmac
+                    || frame.dst_mac.is_broadcast()
+                    || is_ipv6_mcast_mac)
         });
 
         if is_for_svi {
@@ -2182,7 +2203,7 @@ impl SimEngine {
                 for (out_if, out_frame) in l3_outputs {
                     outputs.push((out_if, out_frame));
                 }
-                if frame.dst_mac == svi.mac {
+                if frame.dst_mac == svi.mac || is_vrrp_svi_vmac {
                     return;
                 }
             }
@@ -2226,11 +2247,18 @@ impl SimEngine {
                     return;
                 }
                 if let Some(egress) = dev.interfaces.get(&phys_out) {
-                    if let Some(tagged) = build_egress_l2_frame(frame, egress, vlan_id) {
-                        decisions.push(format!(
-                            "MAC hit: forwarding to {phys_out} (VLAN {vlan_id})"
-                        ));
-                        outputs.push((phys_out, tagged));
+                    let eff_egress = dev
+                        .lag_members
+                        .get(&phys_out)
+                        .and_then(|ae| dev.interfaces.get(ae))
+                        .unwrap_or(egress);
+                    if egress.is_up() {
+                        if let Some(tagged) = build_egress_l2_frame(frame, eff_egress, vlan_id) {
+                            decisions.push(format!(
+                                "MAC hit: forwarding to {phys_out} (VLAN {vlan_id})"
+                            ));
+                            outputs.push((phys_out, tagged));
+                        }
                     }
                 }
             }
@@ -2250,12 +2278,15 @@ impl SimEngine {
                 {
                     continue;
                 }
-                if let Some(ae) = dev.lag_members.get(cand_name) {
+                let eff_egress = if let Some(ae) = dev.lag_members.get(cand_name) {
                     if ae == &logical_in || !flooded_lags.insert(ae.clone()) {
                         continue;
                     }
-                }
-                if let Some(tagged) = build_egress_l2_frame(frame, cand_if, vlan_id) {
+                    dev.interfaces.get(ae).unwrap_or(cand_if)
+                } else {
+                    cand_if
+                };
+                if let Some(tagged) = build_egress_l2_frame(frame, eff_egress, vlan_id) {
                     outputs.push((cand_name.clone(), tagged));
                 }
             }
@@ -2288,15 +2319,28 @@ impl SimEngine {
             in_if
         };
 
-        // Resolve sub-interface if 802.1Q tagged (router-on-a-stick)
+        // Resolve sub-interface if 802.1Q tagged (router-on-a-stick, matching either `<if>.<vid>` or explicit `vlan-id <vid>`)
         let (effective_if, ingress_vlan) = if let Some(tag) = frame.vlan_tag {
             let sub_name = format!("{base_in_if}.{}", tag.vid);
-            if dev.interfaces.contains_key(&sub_name) {
+            let matched_sub = if dev.interfaces.contains_key(&sub_name) {
+                Some(sub_name)
+            } else {
+                let prefix = format!("{base_in_if}.");
+                dev.interfaces
+                    .values()
+                    .find(|i| {
+                        i.is_logical
+                            && i.name.starts_with(&prefix)
+                            && matches!(i.port_mode, SwitchPortMode::Access { vlan_id } if vlan_id == tag.vid)
+                    })
+                    .map(|i| i.name.clone())
+            };
+            if let Some(resolved_sub) = matched_sub {
                 decisions.push(format!(
-                    "Matched 802.1Q VID={} on sub-interface {sub_name}",
+                    "Matched 802.1Q VID={} on sub-interface {resolved_sub}",
                     tag.vid
                 ));
-                (sub_name, Some(tag.vid))
+                (resolved_sub, Some(tag.vid))
             } else {
                 *dropped_reason = Some(format!(
                     "No sub-interface on {base_in_if} for 802.1Q VID={}",
@@ -2594,6 +2638,11 @@ impl SimEngine {
                 }
             }
             L2Payload::Ipv4(ip) => {
+                let ingress_vrf = dev
+                    .interfaces
+                    .get(logical_if)
+                    .and_then(|i| i.routing_instance.as_deref());
+
                 // Evaluate ingress Junos stateless firewall filter if configured on logical_if
                 if let Some(fname) = dev
                     .interfaces
@@ -2602,19 +2651,19 @@ impl SimEngine {
                 {
                     if let Some(filter) = dev.firewall_filters.get(fname) {
                         let (fp, sp, dp) = classify_l3_for_firewall_proto(&ip.payload);
-                        let mut counters = dev.firewall_counters.clone();
-                        let act = evaluate_junos_firewall_v4(
-                            filter,
-                            &mut counters,
-                            ip.src_ip,
-                            ip.dst_ip,
-                            fp,
-                            sp,
-                            dp,
-                        );
-                        if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                            mdev.firewall_counters = counters;
-                        }
+                        let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                            evaluate_junos_firewall_v4(
+                                filter,
+                                &mut mdev.firewall_counters,
+                                ip.src_ip,
+                                ip.dst_ip,
+                                fp,
+                                sp,
+                                dp,
+                            )
+                        } else {
+                            FirewallActionKind::Accept
+                        };
                         if act != FirewallActionKind::Accept {
                             let msg = format!(
                                 "Junos firewall '{fname}' on {logical_if} {:?} {} -> {}",
@@ -2645,8 +2694,8 @@ impl SimEngine {
                                         protocol: 1,
                                         payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
                                     };
-                                    let _ = self.forward_ip_from_device(
-                                        topo, dev, unreach, decisions, outputs,
+                                    let _ = self.forward_ip_from_device_in_vrf(
+                                        topo, dev, ingress_vrf, unreach, decisions, outputs,
                                     );
                                 }
                             }
@@ -2958,9 +3007,9 @@ impl SimEngine {
                     return;
                 }
 
-                // Check if destination IP is one of this device's local IPs or active VRRP Master VIP
+                // Check if destination IP is one of this device's local IPs (within ingress VRF scope) or active VRRP Master VIP
                 let is_local_ip = dev
-                    .primary_l3_ips()
+                    .l3_ips_in_vrf(ingress_vrf)
                     .iter()
                     .any(|(_, cidr)| cidr.addr == ip.dst_ip)
                     || dev
@@ -2975,19 +3024,19 @@ impl SimEngine {
                     {
                         if let Some(filter) = dev.firewall_filters.get(fname) {
                             let (fp, sp, dp) = classify_l3_for_firewall_proto(&ip.payload);
-                            let mut counters = dev.firewall_counters.clone();
-                            let act = evaluate_junos_firewall_v4(
-                                filter,
-                                &mut counters,
-                                ip.src_ip,
-                                ip.dst_ip,
-                                fp,
-                                sp,
-                                dp,
-                            );
-                            if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                                mdev.firewall_counters = counters;
-                            }
+                            let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                evaluate_junos_firewall_v4(
+                                    filter,
+                                    &mut mdev.firewall_counters,
+                                    ip.src_ip,
+                                    ip.dst_ip,
+                                    fp,
+                                    sp,
+                                    dp,
+                                )
+                            } else {
+                                FirewallActionKind::Accept
+                            };
                             if act != FirewallActionKind::Accept {
                                 let msg = format!(
                                     "Junos lo0 firewall '{fname}' {:?} {} -> {}",
@@ -3010,8 +3059,8 @@ impl SimEngine {
                                         protocol: 1,
                                         payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
                                     };
-                                    let _ = self.forward_ip_from_device(
-                                        topo, dev, unreach, decisions, outputs,
+                                    let _ = self.forward_ip_from_device_in_vrf(
+                                        topo, dev, ingress_vrf, unreach, decisions, outputs,
                                     );
                                 }
                                 return;
@@ -3058,9 +3107,10 @@ impl SimEngine {
                                     seq: *seq,
                                 }),
                             };
-                            let _ = self.forward_ip_from_device(
+                            let _ = self.forward_ip_from_device_in_vrf(
                                 topo,
                                 dev,
+                                ingress_vrf,
                                 reply_pkt,
                                 decisions,
                                 outputs,
@@ -3110,9 +3160,10 @@ impl SimEngine {
                                         status_code: 200,
                                     },
                                 };
-                                let _ = self.forward_ip_from_device(
+                                let _ = self.forward_ip_from_device_in_vrf(
                                     topo,
                                     dev,
+                                    ingress_vrf,
                                     reply_pkt,
                                     decisions,
                                     outputs,
@@ -3153,9 +3204,10 @@ impl SimEngine {
                                             ipv6: v6,
                                         }),
                                     };
-                                    let _ = self.forward_ip_from_device(
+                                    let _ = self.forward_ip_from_device_in_vrf(
                                         topo,
                                         dev,
+                                        ingress_vrf,
                                         reply_pkt,
                                         decisions,
                                         outputs,
@@ -3247,9 +3299,10 @@ impl SimEngine {
                                         ok: srv_ok,
                                     },
                                 };
-                                let _ = self.forward_ip_from_device(
+                                let _ = self.forward_ip_from_device_in_vrf(
                                     topo,
                                     dev,
+                                    ingress_vrf,
                                     reply_pkt,
                                     decisions,
                                     outputs,
@@ -3274,9 +3327,10 @@ impl SimEngine {
                                         ok: true,
                                     },
                                 };
-                                let _ = self.forward_ip_from_device(
+                                let _ = self.forward_ip_from_device_in_vrf(
                                     topo,
                                     dev,
+                                    ingress_vrf,
                                     reply_pkt,
                                     decisions,
                                     outputs,
@@ -3332,7 +3386,14 @@ impl SimEngine {
                         protocol: 1,
                         payload: L3Payload::Icmp(IcmpPacket::TimeExceeded),
                     };
-                    let _ = self.forward_ip_from_device(topo, dev, te_pkt, decisions, outputs);
+                    let _ = self.forward_ip_from_device_in_vrf(
+                        topo,
+                        dev,
+                        ingress_vrf,
+                        te_pkt,
+                        decisions,
+                        outputs,
+                    );
                     return;
                 }
 
@@ -3396,30 +3457,41 @@ impl SimEngine {
                 }
             }
             L2Payload::Ipv6(ip6) => {
+                let ingress_vrf = dev
+                    .interfaces
+                    .get(logical_if)
+                    .and_then(|i| i.routing_instance.as_deref());
                 // Evaluate Junos IPv6 ingress firewall filter if configured
                 let v6_in_name = dev.interfaces.get(logical_if).and_then(|i| {
                     i.filter_input_v6.as_ref().or_else(|| {
                         i.filter_input
                             .as_ref()
-                            .filter(|n| dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6))
+                            .filter(|n| {
+                                dev.firewall_filters_v6.contains_key(*n)
+                                    || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                            })
                     })
                 });
                 if let Some(fname) = v6_in_name {
-                    if let Some(filter) = dev.firewall_filters.get(fname) {
+                    let filter_opt = dev
+                        .firewall_filters_v6
+                        .get(fname)
+                        .or_else(|| dev.firewall_filters.get(fname).filter(|f| f.is_v6));
+                    if let Some(filter) = filter_opt {
                         let (fp, sp, dp) = classify_l3_for_firewall_proto(&ip6.payload);
-                        let mut counters = dev.firewall_counters.clone();
-                        let act = evaluate_junos_firewall_v6(
-                            filter,
-                            &mut counters,
-                            ip6.src_ip,
-                            ip6.dst_ip,
-                            fp,
-                            sp,
-                            dp,
-                        );
-                        if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                            mdev.firewall_counters = counters;
-                        }
+                        let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                            evaluate_junos_firewall_v6(
+                                filter,
+                                &mut mdev.firewall_counters,
+                                ip6.src_ip,
+                                ip6.dst_ip,
+                                fp,
+                                sp,
+                                dp,
+                            )
+                        } else {
+                            FirewallActionKind::Accept
+                        };
                         if act != FirewallActionKind::Accept {
                             let msg = format!(
                                 "Junos IPv6 firewall '{fname}' on {logical_if} {:?} {} -> {}",
@@ -3427,10 +3499,39 @@ impl SimEngine {
                             );
                             decisions.push(msg.clone());
                             *dropped_reason = Some(msg);
+                            if act == FirewallActionKind::Reject
+                                && !matches!(
+                                    ip6.payload,
+                                    L3Payload::Icmp(
+                                        IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded
+                                    )
+                                )
+                            {
+                                let src_ip = dev
+                                    .interfaces
+                                    .get(logical_if)
+                                    .and_then(|i| i.ipv6.first())
+                                    .map(|c| c.addr)
+                                    .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                                    .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                                if src_ip != Ipv6Addr::UNSPECIFIED {
+                                    let unreach = Ipv6Packet {
+                                        src_ip,
+                                        dst_ip: ip6.src_ip,
+                                        hop_limit: 64,
+                                        next_header: 58,
+                                        payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
+                                    };
+                                    self.forward_ipv6_from_device(
+                                        topo, dev, unreach, decisions, outputs,
+                                    );
+                                }
+                            }
                             return;
                         }
                     }
                 }
+                let _ = ingress_vrf;
                 self.handle_ipv6_payload(
                     topo,
                     dev,
@@ -3561,19 +3662,19 @@ impl SimEngine {
         {
             if let Some(filter) = dev.firewall_filters.get(fname) {
                 let (fp, sp, dp) = classify_l3_for_firewall_proto(&pkt.payload);
-                let mut counters = dev.firewall_counters.clone();
-                let act = evaluate_junos_firewall_v4(
-                    filter,
-                    &mut counters,
-                    pkt.src_ip,
-                    pkt.dst_ip,
-                    fp,
-                    sp,
-                    dp,
-                );
-                if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                    mdev.firewall_counters = counters;
-                }
+                let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                    evaluate_junos_firewall_v4(
+                        filter,
+                        &mut mdev.firewall_counters,
+                        pkt.src_ip,
+                        pkt.dst_ip,
+                        fp,
+                        sp,
+                        dp,
+                    )
+                } else {
+                    FirewallActionKind::Accept
+                };
                 if act != FirewallActionKind::Accept {
                     let msg = format!(
                         "Junos egress firewall '{fname}' on {} {:?} {} -> {}",
@@ -3829,15 +3930,40 @@ impl SimEngine {
                 .get(&entry.interface)
                 .is_some_and(|s| s.state == StpState::Blocking)
             {
-                if let Some(iface) = dev.interfaces.get(&entry.interface) {
-                    if let Some(f) = build_egress_l2_frame(&base, iface, vid) {
-                        decisions.push(format!("SVI switched unicast to {}", entry.interface));
-                        outputs.push((entry.interface.clone(), f));
-                        return;
+                let target_phys = if entry.interface.starts_with("ae") {
+                    dev.lag_members
+                        .iter()
+                        .find(|(p, ae)| {
+                            ae.as_str() == entry.interface
+                                && dev.interfaces.get(*p).is_some_and(|i| i.is_up())
+                                && dev
+                                    .stp_ports
+                                    .get(*p)
+                                    .is_none_or(|s| s.state == StpState::Forwarding)
+                        })
+                        .map(|(p, _)| p.clone())
+                } else {
+                    Some(entry.interface.clone())
+                };
+                if let Some(phys_out) = target_phys {
+                    if let Some(iface) = dev.interfaces.get(&phys_out) {
+                        let eff_if = dev
+                            .lag_members
+                            .get(&phys_out)
+                            .and_then(|ae| dev.interfaces.get(ae))
+                            .unwrap_or(iface);
+                        if iface.is_up() {
+                            if let Some(f) = build_egress_l2_frame(&base, eff_if, vid) {
+                                decisions.push(format!("SVI switched unicast to {phys_out}"));
+                                outputs.push((phys_out, f));
+                                return;
+                            }
+                        }
                     }
                 }
             }
         }
+        let mut flooded_lags = std::collections::BTreeSet::new();
         for (name, iface) in &dev.interfaces {
             if iface.is_logical || !iface.is_up() {
                 continue;
@@ -3849,7 +3975,15 @@ impl SimEngine {
             {
                 continue;
             }
-            if let Some(f) = build_egress_l2_frame(&base, iface, vid) {
+            let eff_if = if let Some(ae) = dev.lag_members.get(name) {
+                if !flooded_lags.insert(ae.clone()) {
+                    continue;
+                }
+                dev.interfaces.get(ae).unwrap_or(iface)
+            } else {
+                iface
+            };
+            if let Some(f) = build_egress_l2_frame(&base, eff_if, vid) {
                 outputs.push((name.clone(), f));
             }
         }
@@ -4541,12 +4675,16 @@ impl SimEngine {
                     i.filter_input_v6.as_ref().or_else(|| {
                         i.filter_input
                             .as_ref()
-                            .filter(|n| dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6))
+                            .filter(|n| {
+                                dev.firewall_filters_v6.contains_key(*n)
+                                    || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                            })
                     })
                 })
                 .and_then(|fname| {
-                    dev.firewall_filters
+                    dev.firewall_filters_v6
                         .get(fname)
+                        .or_else(|| dev.firewall_filters.get(fname).filter(|f| f.is_v6))
                         .map(|flt| (fname.clone(), flt.clone()))
                 });
             if let Some((fname, filter)) = lo0_v6_action {
@@ -4604,6 +4742,36 @@ impl SimEngine {
         };
         if pkt.src_ip == Ipv6Addr::UNSPECIFIED {
             pkt.src_ip = route.src_ip;
+        }
+        if is_svi_if(&route.egress_if) {
+            let vid = route.egress_vlan.unwrap_or(1);
+            let svi_mac = dev
+                .interfaces
+                .get(&route.egress_if)
+                .map(|i| i.mac)
+                .unwrap_or(MacAddr::ZERO);
+            let dst_mac = resolve_next_hop_mac_v6(
+                topo,
+                src_dev,
+                &route.egress_if,
+                Some(vid),
+                route.next_hop_ip,
+            );
+            let base = EthernetFrame::new(
+                self.alloc_frame_id(),
+                svi_mac,
+                dst_mac,
+                None,
+                ETHERTYPE_IPV6,
+                L2Payload::Ipv6(pkt),
+            );
+            let mut svi_outs = Vec::new();
+            let mut svi_decs = Vec::new();
+            self.svi_switch_egress(topo, src_dev, vid, base, &mut svi_decs, &mut svi_outs);
+            for (p_if, f) in svi_outs {
+                self.enqueue_egress(topo, src_dev, &p_if, f);
+            }
+            return Ok(());
         }
         let phys = physical_if_name(&route.egress_if).to_string();
         let Some(iface) = dev.interfaces.get(&phys) else {
@@ -4669,7 +4837,7 @@ impl SimEngine {
                                 mac: Some(iface.mac),
                             },
                         };
-                        let frame = EthernetFrame::new(
+                        let base_frame = EthernetFrame::new(
                             self.alloc_frame_id(),
                             iface.mac,
                             dst_mac,
@@ -4677,7 +4845,14 @@ impl SimEngine {
                             ETHERTYPE_IPV6,
                             L2Payload::Ipv6(ra_pkt),
                         );
-                        outputs.push((physical_if_name(logical_if).to_string(), frame));
+                        if is_svi_if(logical_if) {
+                            let vid = iface_egress_vlan(dev, iface).unwrap_or(1);
+                            let mut svi_frame = base_frame;
+                            svi_frame.vlan_tag = None;
+                            self.svi_switch_egress(topo, dev.id, vid, svi_frame, decisions, outputs);
+                        } else {
+                            outputs.push((physical_if_name(logical_if).to_string(), base_frame));
+                        }
                         decisions.push(format!(
                             "NDP RS received on {logical_if} -> sent RA prefix {net}"
                         ));
@@ -4704,25 +4879,32 @@ impl SimEngine {
                 i.filter_input_v6.as_ref().or_else(|| {
                     i.filter_input
                         .as_ref()
-                        .filter(|n| dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6))
+                        .filter(|n| {
+                            dev.firewall_filters_v6.contains_key(*n)
+                                || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                        })
                 })
             });
             if let Some(fname) = lo0_v6 {
-                if let Some(filter) = dev.firewall_filters.get(fname) {
+                let filter_opt = dev
+                    .firewall_filters_v6
+                    .get(fname)
+                    .or_else(|| dev.firewall_filters.get(fname).filter(|f| f.is_v6));
+                if let Some(filter) = filter_opt {
                     let (fp, sp, dp) = classify_l3_for_firewall_proto(&ip6.payload);
-                    let mut counters = dev.firewall_counters.clone();
-                    let act = evaluate_junos_firewall_v6(
-                        filter,
-                        &mut counters,
-                        ip6.src_ip,
-                        ip6.dst_ip,
-                        fp,
-                        sp,
-                        dp,
-                    );
-                    if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                        mdev.firewall_counters = counters;
-                    }
+                    let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                        evaluate_junos_firewall_v6(
+                            filter,
+                            &mut mdev.firewall_counters,
+                            ip6.src_ip,
+                            ip6.dst_ip,
+                            fp,
+                            sp,
+                            dp,
+                        )
+                    } else {
+                        FirewallActionKind::Accept
+                    };
                     if act != FirewallActionKind::Accept {
                         let msg = format!(
                             "Junos lo0 IPv6 firewall '{fname}' {:?} {} -> {}",
@@ -4850,7 +5032,38 @@ impl SimEngine {
     ) -> bool {
         let route = match resolve_route_v6(dev, pkt.dst_ip) {
             Some(RouteResolutionV6::Forward(r)) => r,
-            Some(RouteResolutionV6::Discard) | Some(RouteResolutionV6::Reject) | None => {
+            Some(RouteResolutionV6::Discard) => {
+                decisions.push(format!("IPv6 static discard route matched for {}", pkt.dst_ip));
+                return false;
+            }
+            Some(RouteResolutionV6::Reject) => {
+                decisions.push(format!(
+                    "IPv6 static reject route matched for {} -> sending ICMPv6 Dest Unreachable",
+                    pkt.dst_ip
+                ));
+                if !matches!(
+                    pkt.payload,
+                    L3Payload::Icmp(IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded)
+                ) {
+                    let src_ip = dev
+                        .primary_l3_ipv6s()
+                        .first()
+                        .map(|(_, c)| c.addr)
+                        .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                    if src_ip != Ipv6Addr::UNSPECIFIED {
+                        let unreach = Ipv6Packet {
+                            src_ip,
+                            dst_ip: pkt.src_ip,
+                            hop_limit: 64,
+                            next_header: 58,
+                            payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
+                        };
+                        self.forward_ipv6_from_device(topo, dev, unreach, decisions, outputs);
+                    }
+                }
+                return false;
+            }
+            None => {
                 decisions.push(format!("IPv6 route lookup miss for {}", pkt.dst_ip));
                 return false;
             }
@@ -4859,25 +5072,32 @@ impl SimEngine {
             i.filter_output_v6.as_ref().or_else(|| {
                 i.filter_output
                     .as_ref()
-                    .filter(|n| dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6))
+                    .filter(|n| {
+                        dev.firewall_filters_v6.contains_key(*n)
+                            || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                    })
             })
         });
         if let Some(fname) = v6_out_name {
-            if let Some(filter) = dev.firewall_filters.get(fname) {
+            let filter_opt = dev
+                .firewall_filters_v6
+                .get(fname)
+                .or_else(|| dev.firewall_filters.get(fname).filter(|f| f.is_v6));
+            if let Some(filter) = filter_opt {
                 let (fp, sp, dp) = classify_l3_for_firewall_proto(&pkt.payload);
-                let mut counters = dev.firewall_counters.clone();
-                let act = evaluate_junos_firewall_v6(
-                    filter,
-                    &mut counters,
-                    pkt.src_ip,
-                    pkt.dst_ip,
-                    fp,
-                    sp,
-                    dp,
-                );
-                if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                    mdev.firewall_counters = counters;
-                }
+                let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                    evaluate_junos_firewall_v6(
+                        filter,
+                        &mut mdev.firewall_counters,
+                        pkt.src_ip,
+                        pkt.dst_ip,
+                        fp,
+                        sp,
+                        dp,
+                    )
+                } else {
+                    FirewallActionKind::Accept
+                };
                 if act != FirewallActionKind::Accept {
                     let msg = format!(
                         "Junos egress IPv6 firewall '{fname}' on {} {:?} {} -> {}",
@@ -4911,6 +5131,31 @@ impl SimEngine {
                     return false;
                 }
             }
+        }
+        if is_svi_if(&route.egress_if) {
+            let vid = route.egress_vlan.unwrap_or(1);
+            let svi_mac = dev
+                .interfaces
+                .get(&route.egress_if)
+                .map(|i| i.mac)
+                .unwrap_or(MacAddr::ZERO);
+            let dst_mac = resolve_next_hop_mac_v6(
+                topo,
+                dev.id,
+                &route.egress_if,
+                Some(vid),
+                route.next_hop_ip,
+            );
+            let base = EthernetFrame::new(
+                self.alloc_frame_id(),
+                svi_mac,
+                dst_mac,
+                None,
+                ETHERTYPE_IPV6,
+                L2Payload::Ipv6(pkt),
+            );
+            self.svi_switch_egress(topo, dev.id, vid, base, decisions, outputs);
+            return true;
         }
         let phys = physical_if_name(&route.egress_if).to_string();
         let Some(iface) = dev.interfaces.get(&phys) else {
@@ -5136,13 +5381,44 @@ fn resolve_next_hop_mac_v6(
     topo: &Topology,
     from_dev: DeviceId,
     from_if: &str,
-    _egress_vlan: Option<u16>,
+    egress_vlan: Option<u16>,
     target_ip: Ipv6Addr,
 ) -> MacAddr {
     // BFS through L2 switches from (from_dev, from_if) to locate the L3 neighbor holding target_ip
     let mut visited = std::collections::BTreeSet::new();
     let mut q = VecDeque::new();
-    if let Some((_, peer_dev, peer_if)) = topo.peer_of(from_dev, from_if) {
+    if is_svi_if(from_if) {
+        if let Some(sdev) = topo.devices.get(&from_dev) {
+            let vid = egress_vlan.or_else(|| sdev.svi_vlan_id(from_if)).unwrap_or(1);
+            for cand in sdev.interfaces.values() {
+                if !cand.is_logical && cand.is_up() {
+                    if sdev
+                        .stp_ports
+                        .get(&cand.name)
+                        .is_some_and(|s| s.state == StpState::Blocking)
+                    {
+                        continue;
+                    }
+                    let carries = match &sdev
+                        .lag_members
+                        .get(&cand.name)
+                        .and_then(|ae| sdev.interfaces.get(ae))
+                        .unwrap_or(cand)
+                        .port_mode
+                    {
+                        SwitchPortMode::Access { vlan_id } => *vlan_id == vid,
+                        SwitchPortMode::Trunk { allowed_vlans, .. } => allowed_vlans.contains(&vid),
+                        SwitchPortMode::Routed => false,
+                    };
+                    if carries {
+                        if let Some((_, pd, pif)) = topo.peer_of(from_dev, &cand.name) {
+                            q.push_back((pd, pif));
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some((_, peer_dev, peer_if)) = topo.peer_of(from_dev, from_if) {
         q.push_back((peer_dev, peer_if));
     }
     while let Some((did, ifn)) = q.pop_front() {
@@ -5152,17 +5428,38 @@ fn resolve_next_hop_mac_v6(
         let Some(d) = topo.devices.get(&did) else {
             continue;
         };
+        if let Some(iface) = d.interfaces.get(&ifn) {
+            if iface.is_up() && iface.ipv6.iter().any(|c| c.addr == target_ip) {
+                return iface.mac;
+            }
+        }
         if d.kind.is_switch() {
+            for svi in d.interfaces.values().filter(|i| {
+                i.is_logical && (i.name.starts_with("irb.") || i.name.starts_with("vlan.")) && i.is_up()
+            }) {
+                if svi.ipv6.iter().any(|c| c.addr == target_ip) {
+                    return svi.mac;
+                }
+            }
             for cand_if in d.interfaces.values() {
                 if !cand_if.is_logical && cand_if.name != ifn && cand_if.is_up() {
+                    if d.stp_ports
+                        .get(&cand_if.name)
+                        .is_some_and(|s| s.state == StpState::Blocking)
+                    {
+                        continue;
+                    }
                     if let Some((_, nd, nif)) = topo.peer_of(did, &cand_if.name) {
                         q.push_back((nd, nif));
                     }
                 }
             }
-        } else if let Some(iface) = d.interfaces.get(&ifn) {
-            if iface.ipv6.iter().any(|c| c.addr == target_ip) {
-                return iface.mac;
+        } else {
+            let prefix = format!("{ifn}.");
+            for sub in d.interfaces.values().filter(|i| i.is_up() && i.name.starts_with(&prefix)) {
+                if sub.ipv6.iter().any(|c| c.addr == target_ip) {
+                    return sub.mac;
+                }
             }
         }
     }

@@ -24,6 +24,24 @@ pub fn accent_fill(dark_mode: bool) -> Color32 {
     }
 }
 
+/// Adaptive card container background that keeps crisp contrast in both Emerald Dark & Crisp Light.
+pub fn card_fill(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(15, 36, 45)
+    } else {
+        Color32::from_rgb(233, 243, 243)
+    }
+}
+
+/// Adaptive sidebar / header container background for AC dashboards and app panels.
+pub fn sidebar_fill(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(10, 26, 33)
+    } else {
+        Color32::from_rgb(218, 236, 236)
+    }
+}
+
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     let mut style = Style::default();
     let mut visuals = match mode {

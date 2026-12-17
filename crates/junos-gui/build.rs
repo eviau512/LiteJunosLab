@@ -25,12 +25,20 @@ fn main() {
         .trim_start_matches("\\\\?\\")
         .replace('\\', "\\\\");
 
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    let mut parts = pkg_ver.split('.').filter_map(|p| p.parse::<u16>().ok());
+    let maj = parts.next().unwrap_or(0);
+    let min = parts.next().unwrap_or(1);
+    let pat = parts.next().unwrap_or(0);
+    let ver_comma = format!("{maj},{min},{pat},0");
+    let ver_dot = format!("{maj}.{min}.{pat}.0");
+
     let rc_content = format!(
         r#"1 ICON "{ico}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {ver_comma}
+PRODUCTVERSION {ver_comma}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -43,11 +51,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "LiteJunosLab Contributors"
       VALUE "FileDescription", "LiteJunosLab - Junos Network Simulator"
-      VALUE "FileVersion", "0.1.0.0"
+      VALUE "FileVersion", "{ver_dot}"
       VALUE "InternalName", "LiteJunosLab"
       VALUE "OriginalFilename", "LiteJunosLab.exe"
       VALUE "ProductName", "LiteJunosLab"
-      VALUE "ProductVersion", "0.1.0.0"
+      VALUE "ProductVersion", "{ver_dot}"
     END
   END
   BLOCK "VarFileInfo"
@@ -56,7 +64,9 @@ BEGIN
   END
 END
 "#,
-        ico = ico_str
+        ico = ico_str,
+        ver_comma = ver_comma,
+        ver_dot = ver_dot
     );
 
     let rc_path = out_dir.join("app.rc");

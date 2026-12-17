@@ -72,12 +72,22 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
         }
     }
 
-    // Draw wired links
+    // Draw wired links (offsetting parallel links between the same pair of devices)
     let mut clicked_link: Option<LinkId> = None;
     let mut hovered_link: Option<LinkId> = None;
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let mut port_labels: Vec<(Pos2, egui::Align2, String)> = Vec::new();
     let link_ids: Vec<LinkId> = app.topology.links.keys().copied().collect();
+    let mut pair_totals: std::collections::BTreeMap<(u64, u64), usize> =
+        std::collections::BTreeMap::new();
+    for lid in &link_ids {
+        let link = &app.topology.links[lid];
+        let key = (link.a_dev.0.min(link.b_dev.0), link.a_dev.0.max(link.b_dev.0));
+        *pair_totals.entry(key).or_insert(0) += 1;
+    }
+    let mut pair_seen: std::collections::BTreeMap<(u64, u64), usize> =
+        std::collections::BTreeMap::new();
+
     for lid in link_ids {
         let link = &app.topology.links[&lid];
         let (Some(a), Some(b)) = (
@@ -86,8 +96,31 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
         ) else {
             continue;
         };
-        let p1 = to_screen(a.pos);
-        let p2 = to_screen(b.pos);
+        let raw_p1 = to_screen(a.pos);
+        let raw_p2 = to_screen(b.pos);
+        let key = (link.a_dev.0.min(link.b_dev.0), link.a_dev.0.max(link.b_dev.0));
+        let total_parallel = pair_totals.get(&key).copied().unwrap_or(1);
+        let idx_parallel = {
+            let entry = pair_seen.entry(key).or_insert(0);
+            let cur = *entry;
+            *entry += 1;
+            cur
+        };
+        let shift_vec = if total_parallel > 1 && (raw_p2 - raw_p1).length() > 1.0 {
+            let (base_a, base_b) = if a.id.0 <= b.id.0 {
+                (raw_p1, raw_p2)
+            } else {
+                (raw_p2, raw_p1)
+            };
+            let dir_ab = (base_b - base_a).normalized();
+            let perp = Vec2::new(-dir_ab.y, dir_ab.x);
+            let slot = idx_parallel as f32 - (total_parallel as f32 - 1.0) * 0.5;
+            perp * (slot * 14.0 * app.zoom)
+        } else {
+            Vec2::ZERO
+        };
+        let p1 = raw_p1 + shift_vec;
+        let p2 = raw_p2 + shift_vec;
         let is_selected = app.selected_link == Some(lid);
 
         let line_color = if is_selected {
@@ -397,6 +430,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
                     .button(format!("Switch OS to {}", next_mode.label()))
                     .clicked()
                 {
+                    app.push_undo_snapshot();
                     if let Some(dmut) = app.topology.devices.get_mut(&did) {
                         dmut.set_switch_os_mode(next_mode);
                     }

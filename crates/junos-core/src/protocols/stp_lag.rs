@@ -358,6 +358,7 @@ pub fn recompute_stp(topo: &mut Topology) {
         let mut root_cost: BTreeMap<DeviceId, u32> = BTreeMap::new();
         let mut root_port: BTreeMap<DeviceId, String> = BTreeMap::new();
         let mut parent_bridge: BTreeMap<DeviceId, DeviceId> = BTreeMap::new();
+        let mut parent_port: BTreeMap<DeviceId, String> = BTreeMap::new();
         let mut heap: BinaryHeap<(Reverse<u32>, u64)> = BinaryHeap::new();
         root_cost.insert(root_id, 0);
         heap.push((Reverse(0), root_id.0));
@@ -380,14 +381,14 @@ pub fn recompute_stp(topo: &mut Topology) {
                         Some(&cur) if cand_cost < cur => true,
                         Some(&cur) if cand_cost == cur => {
                             let cur_p = parent_bridge[v];
-                            let cur_p_if = &root_port[v];
-                            let cur_u_cfg = bridges[&cur_p].port_cfg(cur_p_if);
+                            let cur_u_if = &parent_port[v];
+                            let cur_u_cfg = bridges[&cur_p].port_cfg(cur_u_if);
                             (bridges[&u].prio, &bridges[&u].bridge_id, u_cfg.priority, u_if)
                                 < (
                                     bridges[&cur_p].prio,
                                     &bridges[&cur_p].bridge_id,
                                     cur_u_cfg.priority,
-                                    cur_p_if,
+                                    cur_u_if,
                                 )
                         }
                         _ => false,
@@ -396,6 +397,7 @@ pub fn recompute_stp(topo: &mut Topology) {
                         root_cost.insert(*v, cand_cost);
                         root_port.insert(*v, v_if.clone());
                         parent_bridge.insert(*v, u);
+                        parent_port.insert(*v, u_if.clone());
                         heap.push((Reverse(cand_cost), v.0));
                     }
                 }

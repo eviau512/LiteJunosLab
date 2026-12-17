@@ -11,6 +11,7 @@ use crate::protocols::types::{
 pub fn recompute_vrrp(topo: &mut Topology) {
     // Collect all interface VRRP groups per (device, interface)
     let mut all_groups: Vec<(DeviceId, String, u8, Ipv4Addr, u8, Ipv4Addr)> = Vec::new();
+    let mut down_groups: Vec<(DeviceId, String, u8)> = Vec::new();
     for (&did, dev) in &topo.devices {
         for v in &dev.vrrp_groups {
             let local_ip = dev
@@ -29,6 +30,20 @@ pub fn recompute_vrrp(topo: &mut Topology) {
                     v.priority,
                     local_ip,
                 ));
+            } else {
+                down_groups.push((did, v.interface.clone(), v.group_id));
+            }
+        }
+    }
+    for (did, ifn, gid) in down_groups {
+        if let Some(dev) = topo.devices.get_mut(&did) {
+            if let Some(v) = dev
+                .vrrp_groups
+                .iter_mut()
+                .find(|g| g.interface == ifn && g.group_id == gid)
+            {
+                v.is_master = false;
+                v.master_ip = Ipv4Addr::UNSPECIFIED;
             }
         }
     }

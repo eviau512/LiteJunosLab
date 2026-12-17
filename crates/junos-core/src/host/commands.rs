@@ -395,7 +395,9 @@ fn cmd_ipv6config(
                     }
                     HostState::apply_to_device_interfaces(dev);
                 }
-                let _ = engine.run_ipv6_slaac_or_dhcpv6(topo, dev_id);
+                if let Err(e) = engine.run_ipv6_slaac_or_dhcpv6(topo, dev_id) {
+                    return format!("IPv6 SLAAC/DHCPv6 failed: {e}");
+                }
             }
             "/setip" => {
                 let Some(c_str) = args.get(1) else {
@@ -790,7 +792,17 @@ fn cmd_route(topo: &mut Topology, dev_id: DeviceId, args: &[&str]) -> String {
             let Ok(gw) = args[4].parse::<Ipv4Addr>() else {
                 return format!("Invalid gateway: {}", args[4]);
             };
-            let prefix_len = u32::from(mask_ip).leading_ones() as u8;
+            let mask_u32 = u32::from(mask_ip);
+            let leading = mask_u32.leading_ones();
+            let valid_mask = if leading == 0 {
+                mask_u32 == 0
+            } else {
+                mask_u32 == (!0u32).checked_shl(32 - leading).unwrap_or(0)
+            };
+            if !valid_mask {
+                return format!("Invalid non-contiguous netmask: {}", args[3]);
+            }
+            let prefix_len = leading as u8;
             let cidr = Ipv4Cidr {
                 addr: dest_ip,
                 prefix_len,

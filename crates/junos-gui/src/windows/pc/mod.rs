@@ -99,6 +99,7 @@ pub struct PcWindowState {
     pub gw_buf: String,
     pub dns_buf: String,
     pub wlan_ip_buf: String,
+    pub wlan_ipv6_buf: String,
     pub ipv6_buf: String,
     pub ipv6_gw_buf: String,
     pub ipv6_dns_buf: String,
@@ -192,6 +193,7 @@ pub struct PcWindowState {
     // Local Services
     pub services_tab: ServicesTab,
     pub dhcp_start_buf: String,
+    pub dhcp_prefix_buf: String,
     pub dhcp_gw_buf: String,
     pub dhcp_dns_buf: String,
     pub dhcp_max_buf: String,
@@ -238,6 +240,9 @@ impl PcWindowState {
                 .unwrap_or_default(),
             wlan_ip_buf: host
                 .and_then(|h| h.wlan_ip.map(|c| c.to_string()))
+                .unwrap_or_default(),
+            wlan_ipv6_buf: host
+                .and_then(|h| h.wlan_ipv6.map(|c| c.to_string()))
                 .unwrap_or_default(),
             ipv6_buf: host
                 .and_then(|h| h.eth0_ipv6.map(|c| c.to_string()))
@@ -321,6 +326,9 @@ impl PcWindowState {
             dhcp_start_buf: host
                 .map(|h| h.services.dhcp.start_ip.to_string())
                 .unwrap_or_else(|| "192.168.1.100".into()),
+            dhcp_prefix_buf: host
+                .map(|h| h.services.dhcp.prefix_len.to_string())
+                .unwrap_or_else(|| "24".into()),
             dhcp_gw_buf: host
                 .and_then(|h| h.services.dhcp.gateway.map(|g| g.to_string()))
                 .unwrap_or_default(),
@@ -347,6 +355,8 @@ impl PcWindowState {
             }
             self.gw_buf = h.gateway.map(|g| g.to_string()).unwrap_or_default();
             self.dns_buf = h.dns.map(|d| d.to_string()).unwrap_or_default();
+            self.wlan_ip_buf = h.wlan_ip.map(|c| c.to_string()).unwrap_or_default();
+            self.wlan_ipv6_buf = h.wlan_ipv6.map(|c| c.to_string()).unwrap_or_default();
             self.ipv6_buf = h.eth0_ipv6.map(|c| c.to_string()).unwrap_or_default();
             self.ipv6_gw_buf = h.ipv6_gateway.map(|g| g.to_string()).unwrap_or_default();
         }
@@ -359,14 +369,20 @@ pub fn show_pc_window(
     win: &mut PcWindowState,
     topo: &mut Topology,
     engine: &mut SimEngine,
-) {
+) -> bool {
     if !win.open {
-        return;
+        return false;
     }
     let Some(dev_name) = topo.devices.get(&dev_id).map(|d| d.name.clone()) else {
         win.open = false;
-        return;
+        return false;
     };
+
+    let before_dev = topo
+        .devices
+        .get(&dev_id)
+        .and_then(|d| serde_json::to_string(d).ok());
+    let mut remote_mutated = false;
 
     let mut open = win.open;
     egui::Window::new(format!("PC Desktop — {dev_name}"))
@@ -419,10 +435,12 @@ pub fn show_pc_window(
                     network_apps::draw_traffic_generator(ui, dev_id, win, topo, engine)
                 }
                 PcApp::CommandPrompt => {
-                    terminal_apps::draw_command_prompt(ctx, ui, dev_id, win, topo, engine)
+                    remote_mutated =
+                        terminal_apps::draw_command_prompt(ctx, ui, dev_id, win, topo, engine);
                 }
                 PcApp::SerialTerminal => {
-                    terminal_apps::draw_serial_terminal(ctx, ui, dev_id, win, topo, engine)
+                    remote_mutated =
+                        terminal_apps::draw_serial_terminal(ctx, ui, dev_id, win, topo, engine);
                 }
                 PcApp::TelnetSsh => {
                     terminal_apps::draw_telnet_ssh_client(ui, dev_id, win, topo, engine)
@@ -441,6 +459,11 @@ pub fn show_pc_window(
             }
         });
     win.open = open;
+    let after_dev = topo
+        .devices
+        .get(&dev_id)
+        .and_then(|d| serde_json::to_string(d).ok());
+    remote_mutated || after_dev != before_dev
 }
 
 fn draw_desktop_launcher(ui: &mut egui::Ui, win: &mut PcWindowState) {

@@ -99,18 +99,14 @@ pub fn show_cli_window(
                         ctx.copy_text(full_text);
                     }
                     if ui.small_button("Show Config").clicked() {
-                        let out = execute_cli_line(
-                            topo,
-                            engine,
-                            dev_id,
-                            session,
-                            "show configuration | display set",
-                        );
+                        let cmd = if matches!(session.mode, junos_core::junos::cli::CliMode::Configuration { .. }) {
+                            "run show configuration | display set"
+                        } else {
+                            "show configuration | display set"
+                        };
+                        let out = execute_cli_line(topo, engine, dev_id, session, cmd);
                         win.scrollback.push((
-                            format!(
-                                "{}show configuration | display set",
-                                session.prompt(&dev_name)
-                            ),
+                            format!("{}{cmd}", session.prompt(&dev_name)),
                             false,
                         ));
                         win.scrollback.push((out.text, out.is_error));
@@ -213,8 +209,9 @@ pub fn show_cli_window(
                                     win.needs_focus = false;
                                 }
 
-                                // Space-bar Junos auto-completion
-                                if resp.changed()
+                                // Space-bar Junos auto-completion (respect `set cli complete-on-space`)
+                                if session.complete_on_space
+                                    && resp.changed()
                                     && win.input.len() == prev_input.len() + 1
                                     && win.input.ends_with(' ')
                                     && win.input.starts_with(&prev_input)
@@ -295,6 +292,10 @@ pub fn show_cli_window(
                                     if !trimmed.is_empty() {
                                         win.history.push(trimmed.clone());
                                         win.history_idx = None;
+                                        let in_cfg = matches!(
+                                            session.mode,
+                                            junos_core::junos::cli::CliMode::Configuration { .. }
+                                        );
                                         let out = execute_cli_line(
                                             topo,
                                             engine,
@@ -305,11 +306,11 @@ pub fn show_cli_window(
                                         if !out.text.is_empty() {
                                             win.scrollback.push((out.text, out.is_error));
                                         }
+                                        let low = trimmed.to_ascii_lowercase();
                                         if !out.is_error
-                                            && (trimmed.starts_with("commit")
-                                                || trimmed.starts_with("set ")
-                                                || trimmed.starts_with("delete ")
-                                                || trimmed.starts_with("rollback"))
+                                            && ((in_cfg && !low.starts_with("show") && !low.starts_with("run"))
+                                                || low.starts_with("request ")
+                                                || low.starts_with("clear "))
                                         {
                                             mutated = true;
                                         }

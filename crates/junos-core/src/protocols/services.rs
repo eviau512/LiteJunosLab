@@ -12,7 +12,10 @@ pub fn apply_source_nat(
     out_if: Option<&str>,
 ) -> Option<Ipv4Addr> {
     for r in rules {
-        if !matches!(r.kind, NatKind::SourcePat | NatKind::InterfacePat) {
+        if !matches!(
+            r.kind,
+            NatKind::SourcePat | NatKind::InterfacePat | NatKind::StaticOneToOne
+        ) {
             continue;
         }
         if let Some(fz) = &r.from_zone {
@@ -60,7 +63,10 @@ pub fn advance_commit_confirmed_timers(topo: &mut Topology, elapsed_secs: f32) -
     if elapsed_secs <= 0.0 {
         return Vec::new();
     }
-    let whole_secs = elapsed_secs.max(1.0) as u32;
+    let whole_secs = elapsed_secs.floor() as u32;
+    if whole_secs == 0 {
+        return Vec::new();
+    }
     let mut rolled_back = Vec::new();
     let mut any_changed = false;
 

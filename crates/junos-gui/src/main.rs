@@ -51,6 +51,14 @@ impl eframe::App for LabApp {
         let dt = ctx.input(|i| i.unstable_dt).min(0.1);
 
         // Live `commit confirmed` countdown auto-rollback ticker
+        if self
+            .topology
+            .devices
+            .values()
+            .any(|d| d.junos.as_ref().is_some_and(|j| j.commit_confirmed_remaining.is_some()))
+        {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         self.commit_timer_accum += dt;
         if self.commit_timer_accum >= 1.0 {
             let step = self.commit_timer_accum.floor();
@@ -68,12 +76,12 @@ impl eframe::App for LabApp {
             self.pending_confirm_action = Some(PendingDiscardAction::QuitApp);
         }
 
-        // Global file & canvas keyboard shortcuts (never steal from text inputs)
+        // Global file & canvas keyboard shortcuts (never hijack Ctrl+N from CLI text inputs)
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
             self.save_current_or_prompt();
-        } else if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
+        } else if !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
             self.request_action(ctx, PendingDiscardAction::OpenFile);
-        } else if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::N)) {
+        } else if !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::N)) {
             self.request_action(ctx, PendingDiscardAction::NewEmpty);
         } else if !ctx.wants_keyboard_input() {
             let undo_hit = ctx.input(|i| i.modifiers == Modifiers::COMMAND && i.key_pressed(Key::Z));
@@ -432,7 +440,9 @@ impl eframe::App for LabApp {
         let pc_ids: Vec<_> = self.pc_windows.keys().copied().collect();
         for did in pc_ids {
             if let Some(win) = self.pc_windows.get_mut(&did) {
-                show_pc_window(ctx, did, win, &mut self.topology, &mut self.engine);
+                if show_pc_window(ctx, did, win, &mut self.topology, &mut self.engine) {
+                    self.dirty = true;
+                }
             }
         }
 

@@ -24,6 +24,12 @@ pub fn save_to_string(name: &str, topology: &Topology) -> Result<String, String>
 pub fn load_from_string(json: &str) -> Result<ProjectFile, String> {
     let mut file: ProjectFile =
         serde_json::from_str(json).map_err(|e| format!("Invalid .jlab file: {e}"))?;
+    if file.schema_version > PROJECT_SCHEMA_VERSION {
+        return Err(format!(
+            "Unsupported .jlab schema version {} (max supported: {PROJECT_SCHEMA_VERSION})",
+            file.schema_version
+        ));
+    }
     for dev in file.topology.devices.values_mut() {
         if dev.junos.is_some() {
             apply_junos_config(dev);

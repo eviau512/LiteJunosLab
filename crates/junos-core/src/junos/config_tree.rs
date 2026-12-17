@@ -6,18 +6,30 @@ use crate::model::{
     Device, DeviceKind, Interface, Ipv4Cidr, Ipv6Cidr, MacAddr, RouteNextHop, StaticRoute,
     SwitchOsMode, SwitchPortMode, VlanConfig,
 };
-use crate::protocols::firewall_policy::{parse_firewall_filters, parse_policy_options};
+use crate::protocols::firewall_policy::{parse_firewall_filters_split, parse_policy_options};
 use crate::protocols::types::{
     DhcpRelayConfig, Dot1xPortState, InstanceType, JunosDhcpPool, NatKind, NatRule,
     PortSecurityConfig, RouteNextHopV6, RoutingInstance, StaticRouteV6, VrrpGroupState,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigNode {
     pub children: BTreeMap<String, ConfigNode>,
     pub active: bool,
     pub annotation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_order: Vec<String>,
 }
+
+impl PartialEq for ConfigNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.children == other.children
+            && self.active == other.active
+            && self.annotation == other.annotation
+    }
+}
+
+impl Eq for ConfigNode {}
 
 impl Default for ConfigNode {
     fn default() -> Self {
@@ -31,7 +43,33 @@ impl ConfigNode {
             children: BTreeMap::new(),
             active: true,
             annotation: None,
+            child_order: Vec::new(),
         }
+    }
+
+    fn ensure_child_order(&mut self, key: &str) {
+        if !self.child_order.iter().any(|k| k == key) {
+            self.child_order.push(key.to_string());
+        }
+    }
+
+    /// Iterates children in configured insertion order (falling back to BTreeMap order
+    /// for `.jlab` v1 files deserialized without `child_order`).
+    pub fn ordered_children(&self) -> Vec<(&String, &ConfigNode)> {
+        let mut out = Vec::with_capacity(self.children.len());
+        let mut seen = BTreeSet::new();
+        for key in &self.child_order {
+            if let Some((k, v)) = self.children.get_key_value(key) {
+                out.push((k, v));
+                seen.insert(key.as_str());
+            }
+        }
+        for (k, v) in &self.children {
+            if !seen.contains(k.as_str()) {
+                out.push((k, v));
+            }
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
@@ -57,6 +95,7 @@ impl ConfigNode {
                     if elem == "[" || elem == "]" {
                         continue;
                     }
+                    cur.ensure_child_order(elem);
                     let child = cur.children.entry(elem.clone()).or_default();
                     if after_close < tokens.len() {
                         child.set(&tokens[after_close..]);
@@ -66,7 +105,13 @@ impl ConfigNode {
             }
             if i + 1 == tokens.len() && i > 0 {
                 let parent = tokens[i - 1].as_str();
-                if matches!(
+                if matches!(parent, "mac-limit" | "interface-mac-limit")
+                    && tok.parse::<u32>().is_ok()
+                {
+                    // Only overwrite sibling numeric limits so subtrees like `action shutdown` survive.
+                    cur.children.retain(|k, _| k.parse::<u32>().is_err());
+                    cur.child_order.retain(|k| k.parse::<u32>().is_err());
+                } else if matches!(
                     parent,
                     "host-name"
                         | "description"
@@ -95,8 +140,6 @@ impl ConfigNode {
                         | "priority"
                         | "route-distinguisher"
                         | "vrf-target"
-                        | "mac-limit"
-                        | "interface-mac-limit"
                         | "802.3ad"
                         | "input"
                         | "output"
@@ -120,10 +163,13 @@ impl ConfigNode {
                         | "network"
                         | "local-address"
                         | "action"
+                        | "packet-action"
                 ) {
                     cur.children.clear();
+                    cur.child_order.clear();
                 }
             }
+            cur.ensure_child_order(tok);
             cur = cur.children.entry(tok.clone()).or_default();
         }
     }
@@ -133,12 +179,17 @@ impl ConfigNode {
             return false;
         }
         if tokens.len() == 1 {
-            return self.children.remove(&tokens[0]).is_some();
+            let removed = self.children.remove(&tokens[0]).is_some();
+            if removed {
+                self.child_order.retain(|k| k != &tokens[0]);
+            }
+            return removed;
         }
         if let Some(child) = self.children.get_mut(&tokens[0]) {
             let removed = child.delete(&tokens[1..]);
             if child.children.is_empty() {
                 self.children.remove(&tokens[0]);
+                self.child_order.retain(|k| k != &tokens[0]);
             }
             return removed;
         }
@@ -215,15 +266,49 @@ impl ConfigNode {
         }
         let mut cur = self;
         for seg in &path[..path.len() - 1] {
+            cur.ensure_child_order(seg);
             cur = cur.children.entry(seg.clone()).or_default();
         }
-        cur.children.insert(path[path.len() - 1].clone(), node);
+        let leaf = &path[path.len() - 1];
+        cur.ensure_child_order(leaf);
+        cur.children.insert(leaf.clone(), node);
     }
 
     pub fn render_set(&self, prefix: &[String]) -> Vec<String> {
         let mut lines = Vec::new();
         self.collect_set_lines(prefix, &mut lines);
         lines
+    }
+
+    pub fn render_active_set(&self, prefix: &[String]) -> Vec<String> {
+        let mut lines = Vec::new();
+        self.collect_active_set_lines(prefix, &mut lines);
+        lines
+    }
+
+    fn collect_active_set_lines(&self, prefix: &[String], out: &mut Vec<String>) {
+        if !self.active {
+            return;
+        }
+        if self.children.is_empty() {
+            if !prefix.is_empty() {
+                let joined = prefix
+                    .iter()
+                    .map(|t| quote_config_token(t))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push(format!("set {joined}"));
+            }
+            return;
+        }
+        for (k, child) in &self.children {
+            if !child.active {
+                continue;
+            }
+            let mut next = prefix.to_vec();
+            next.push(k.clone());
+            child.collect_active_set_lines(&next, out);
+        }
     }
 
     fn collect_set_lines(&self, prefix: &[String], out: &mut Vec<String>) {
@@ -343,7 +428,7 @@ impl JunosConfigState {
 
     pub fn validate(&self, os_mode: SwitchOsMode, is_switch: bool) -> Result<(), String> {
         if is_switch {
-            let lines = self.candidate.render_set(&[]);
+            let lines = self.candidate.render_active_set(&[]);
             for line in &lines {
                 let trimmed = line.trim();
                 if !trimmed.starts_with("set ") {
@@ -1013,7 +1098,9 @@ pub fn apply_junos_config(device: &mut Device) {
     device.static_routes_v6 = routes_v6;
 
     // 5. Parse firewall filters & policy-options
-    device.firewall_filters = parse_firewall_filters(active);
+    let (fw4, fw6) = parse_firewall_filters_split(active);
+    device.firewall_filters = fw4;
+    device.firewall_filters_v6 = fw6;
     device.policy_options = parse_policy_options(active);
 
     // 6. Parse routing-instances (virtual-router / vrf)
@@ -1582,7 +1669,7 @@ fn parse_port_security(active: &ConfigNode) -> BTreeMap<String, PortSecurityConf
             );
         }
     }
-    // ELS: `switch-options interface <if> interface-mac-limit <n>`
+    // ELS: `switch-options interface <if> interface-mac-limit <n> [packet-action shutdown]`
     if let Some(ifs) = active
         .get_path(&["switch-options".into(), "interface".into()])
         .filter(|n| n.active)
@@ -1592,18 +1679,25 @@ fn parse_port_security(active: &ConfigNode) -> BTreeMap<String, PortSecurityConf
                 continue;
             }
             let phys = if_spec.split('.').next().unwrap_or(if_spec).to_string();
-            if let Some(lim) = inode
-                .children
-                .get("interface-mac-limit")
+            let iml_node = inode.children.get("interface-mac-limit").filter(|n| n.active);
+            let lim = iml_node
+                .and_then(|n| {
+                    n.children
+                        .iter()
+                        .find(|(k, c)| c.active && k.parse::<usize>().is_ok())
+                        .and_then(|(k, _)| k.parse::<usize>().ok())
+                });
+            let shutdown_on_violation = iml_node
+                .and_then(|n| n.children.get("packet-action"))
+                .or_else(|| inode.children.get("packet-action"))
                 .filter(|n| n.active)
-                .and_then(first_active_key)
-                .and_then(|s| s.parse::<usize>().ok())
-            {
+                .is_some_and(|n| n.children.get("shutdown").is_some_and(|s| s.active));
+            if lim.is_some() || shutdown_on_violation {
                 map.insert(
                     phys,
                     PortSecurityConfig {
-                        mac_limit: lim,
-                        shutdown_on_violation: false,
+                        mac_limit: lim.unwrap_or(1),
+                        shutdown_on_violation,
                         static_macs: BTreeMap::new(),
                         allowed_macs: BTreeSet::new(),
                     },
@@ -1854,13 +1948,20 @@ fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String])
         children: BTreeMap::new(),
         active: node.active,
         annotation: node.annotation.clone(),
+        child_order: Vec::new(),
     };
-    for (k, child) in &node.children {
+    for (k, child) in node.ordered_children() {
         let mut child_path = path.to_vec();
         child_path.push(k.clone());
         let mut migrated = migrate_config_tree(child, target, &child_path);
 
         let new_key = match (target, path) {
+            (SwitchOsMode::Els, []) if k == "ethernet-switching-options" => {
+                "switch-options".to_string()
+            }
+            (SwitchOsMode::Legacy, []) if k == "switch-options" => {
+                "ethernet-switching-options".to_string()
+            }
             (SwitchOsMode::Els, [p0]) if p0 == "interfaces" && k == "vlan" => "irb".to_string(),
             (SwitchOsMode::Legacy, [p0]) if p0 == "interfaces" && k == "irb" => "vlan".to_string(),
             (SwitchOsMode::Els, [.., p_fam]) if p_fam == "ethernet-switching" && k == "port-mode" => {
@@ -1875,7 +1976,7 @@ fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String])
         };
 
         // Handle physical vs ethernet-switching native-vlan-id relocation on `interfaces <if>`
-        if path.len() == 2 && path[0] == "interfaces" {
+        if child_path.len() == 2 && child_path[0] == "interfaces" {
             match target {
                 SwitchOsMode::Els => {
                     if let Some(u0) = migrated.children.get_mut("unit").and_then(|u| u.children.get_mut("0")) {
@@ -1885,6 +1986,8 @@ fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String])
                             .and_then(|f| f.children.get_mut("ethernet-switching"))
                         {
                             if let Some(nv) = eth.children.remove("native-vlan-id") {
+                                eth.child_order.retain(|x| x != "native-vlan-id");
+                                migrated.ensure_child_order("native-vlan-id");
                                 migrated.children.insert("native-vlan-id".to_string(), nv);
                             }
                         }
@@ -1892,25 +1995,23 @@ fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String])
                 }
                 SwitchOsMode::Legacy => {
                     if let Some(nv) = migrated.children.remove("native-vlan-id") {
-                        let eth = migrated
-                            .children
-                            .entry("unit".into())
-                            .or_default()
-                            .children
-                            .entry("0".into())
-                            .or_default()
-                            .children
-                            .entry("family".into())
-                            .or_default()
-                            .children
-                            .entry("ethernet-switching".into())
-                            .or_default();
+                        migrated.child_order.retain(|x| x != "native-vlan-id");
+                        migrated.ensure_child_order("unit");
+                        let uroot = migrated.children.entry("unit".into()).or_default();
+                        uroot.ensure_child_order("0");
+                        let u0 = uroot.children.entry("0".into()).or_default();
+                        u0.ensure_child_order("family");
+                        let fam = u0.children.entry("family".into()).or_default();
+                        fam.ensure_child_order("ethernet-switching");
+                        let eth = fam.children.entry("ethernet-switching".into()).or_default();
+                        eth.ensure_child_order("native-vlan-id");
                         eth.children.insert("native-vlan-id".to_string(), nv);
                     }
                 }
             }
         }
 
+        out.ensure_child_order(&new_key);
         out.children.insert(new_key, migrated);
     }
     out

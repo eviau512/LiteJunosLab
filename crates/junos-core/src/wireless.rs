@@ -174,6 +174,8 @@ pub fn sync_ap_adoptions(topo: &mut Topology) {
                     .iter()
                     .find(|(_, ip)| *ip == ctrl_ip)
                     .map(|(id, _)| *id);
+            } else {
+                ap.adopted_by = None;
             }
         }
     }

@@ -93,7 +93,7 @@ pub fn draw_web_browser(
             status_code,
         } => {
             egui::Frame::new()
-                .fill(Color32::from_rgb(15, 23, 42))
+                .fill(crate::theme::card_fill(ui.visuals().dark_mode))
                 .corner_radius(6)
                 .inner_margin(12.0)
                 .show(ui, |ui| {
@@ -159,7 +159,7 @@ pub fn draw_text_editor(
     ui.horizontal_top(|ui| {
         // Left file list
         egui::Frame::new()
-            .fill(Color32::from_rgb(15, 23, 42))
+            .fill(crate::theme::sidebar_fill(ui.visuals().dark_mode))
             .corner_radius(6)
             .inner_margin(8.0)
             .show(ui, |ui| {
@@ -481,6 +481,9 @@ pub fn draw_local_services(
                     ui.label("Start IP:");
                     ui.text_edit_singleline(&mut win.dhcp_start_buf);
                     ui.end_row();
+                    ui.label("Prefix Length (1-30):");
+                    ui.text_edit_singleline(&mut win.dhcp_prefix_buf);
+                    ui.end_row();
                     ui.label("Default Gateway:");
                     ui.text_edit_singleline(&mut win.dhcp_gw_buf);
                     ui.end_row();
@@ -492,15 +495,39 @@ pub fn draw_local_services(
                     ui.end_row();
                 });
             if ui.button("Save DHCP Pool").clicked() {
-                if let Ok(ip) = win.dhcp_start_buf.trim().parse::<Ipv4Addr>() {
-                    host.services.dhcp.start_ip = ip;
+                let mut err: Option<&'static str> = None;
+                match win.dhcp_start_buf.trim().parse::<Ipv4Addr>() {
+                    Ok(ip) => host.services.dhcp.start_ip = ip,
+                    Err(_) => err = Some("Invalid DHCP Start IP."),
                 }
-                host.services.dhcp.gateway = win.dhcp_gw_buf.trim().parse::<Ipv4Addr>().ok();
-                host.services.dhcp.dns = win.dhcp_dns_buf.trim().parse::<Ipv4Addr>().ok();
+                match win.dhcp_prefix_buf.trim().parse::<u8>() {
+                    Ok(plen) if (1..=30).contains(&plen) => {
+                        host.services.dhcp.prefix_len = plen;
+                    }
+                    _ => err = Some("Prefix Length must be an integer between 1 and 30."),
+                }
+                let gw_str = win.dhcp_gw_buf.trim();
+                if gw_str.is_empty() {
+                    host.services.dhcp.gateway = None;
+                } else if let Ok(gw) = gw_str.parse::<Ipv4Addr>() {
+                    host.services.dhcp.gateway = Some(gw);
+                } else {
+                    err = Some("Invalid DHCP Default Gateway.");
+                }
+                let dns_str = win.dhcp_dns_buf.trim();
+                if dns_str.is_empty() {
+                    host.services.dhcp.dns = None;
+                } else if let Ok(dns) = dns_str.parse::<Ipv4Addr>() {
+                    host.services.dhcp.dns = Some(dns);
+                } else {
+                    err = Some("Invalid DHCP DNS Server.");
+                }
                 if let Ok(m) = win.dhcp_max_buf.trim().parse::<u16>() {
                     host.services.dhcp.max_users = m;
+                } else {
+                    err = Some("Invalid DHCP Max Users.");
                 }
-                win.svc_status = "Saved DHCP pool settings.".into();
+                win.svc_status = err.unwrap_or("Saved DHCP pool settings.").into();
             }
             ui.separator();
             ui.label(RichText::new("Active DHCP Leases").strong());

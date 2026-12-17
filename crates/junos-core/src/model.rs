@@ -506,6 +506,8 @@ pub struct Device {
     #[serde(skip)]
     pub firewall_filters: BTreeMap<String, FirewallFilter>,
     #[serde(skip)]
+    pub firewall_filters_v6: BTreeMap<String, FirewallFilter>,
+    #[serde(skip)]
     pub firewall_counters: BTreeMap<String, u64>,
     #[serde(skip)]
     pub policy_options: PolicyOptions,
@@ -658,6 +660,7 @@ impl Device {
             stp_ports: BTreeMap::new(),
             lag_members: BTreeMap::new(),
             firewall_filters: BTreeMap::new(),
+            firewall_filters_v6: BTreeMap::new(),
             firewall_counters: BTreeMap::new(),
             policy_options: PolicyOptions::default(),
             vrrp_groups: Vec::new(),
@@ -706,6 +709,22 @@ impl Device {
         let mut out = Vec::new();
         for iface in self.interfaces.values() {
             if iface.is_up() {
+                for cidr in &iface.ipv4 {
+                    out.push((iface.name.clone(), *cidr));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn global_l3_ips(&self) -> Vec<(String, Ipv4Cidr)> {
+        self.l3_ips_in_vrf(None)
+    }
+
+    pub fn l3_ips_in_vrf(&self, vrf: Option<&str>) -> Vec<(String, Ipv4Cidr)> {
+        let mut out = Vec::new();
+        for iface in self.interfaces.values() {
+            if iface.is_up() && iface.routing_instance.as_deref() == vrf {
                 for cidr in &iface.ipv4 {
                     out.push((iface.name.clone(), *cidr));
                 }
@@ -986,6 +1005,29 @@ impl Topology {
                 .and_then(|d| d.interfaces.get_mut(&b_if))
             {
                 iface.link_up = up;
+            }
+        }
+        // Propagate parent physical link state down to logical sub-interfaces (e.g. ge-0/0/0.10)
+        for dev in self.devices.values_mut() {
+            let parent_up: BTreeMap<String, bool> = dev
+                .interfaces
+                .values()
+                .filter(|i| !i.is_logical)
+                .map(|i| (i.name.clone(), i.is_up()))
+                .collect();
+            for iface in dev.interfaces.values_mut() {
+                if iface.is_logical
+                    && !iface.name.starts_with("irb.")
+                    && !iface.name.starts_with("vlan.")
+                    && !iface.name.starts_with("lo0")
+                    && !iface.name.starts_with("ae")
+                {
+                    if let Some(base) = iface.name.split('.').next() {
+                        if let Some(&up) = parent_up.get(base) {
+                            iface.link_up = up;
+                        }
+                    }
+                }
             }
         }
         crate::protocols::recompute_control_plane(self);

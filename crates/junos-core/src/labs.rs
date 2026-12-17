@@ -100,7 +100,7 @@ pub fn all_labs() -> Vec<LabSpec> {
             summary: "PE1 - P1 - PE2 MPLS LDP core carrying VRF 'cust-a' (RD 65000:100, target:65000:100).",
             objectives: &[
                 "Core P1 LFIB swaps LDP labels cleanly across PE1<->P1<->PE2",
-                "VRF cust-a ping succeeds between 172.16.1.1 and 172.16.2.1 with MPLS labels in Packet Trace",
+                "VRF cust-a ping succeeds between 172.16.1.2 and 172.16.2.2 with MPLS labels in Packet Trace",
             ],
         },
         LabSpec {

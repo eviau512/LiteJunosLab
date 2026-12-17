@@ -24,18 +24,102 @@ pub fn draw_ip_config(
 
     if win.ip_adapter_idx == 1 {
         ui.heading("Wireless Adapter (wlan0)");
+        egui::Grid::new("wlan0_ip_grid")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("IPv4 / CIDR:");
+                ui.text_edit_singleline(&mut win.wlan_ip_buf);
+                ui.end_row();
+                ui.label("IPv6 / Prefix:");
+                ui.text_edit_singleline(&mut win.wlan_ipv6_buf);
+                ui.end_row();
+                ui.label("Default Gateway:");
+                ui.text_edit_singleline(&mut win.gw_buf);
+                ui.end_row();
+                ui.label("DNS Server:");
+                ui.text_edit_singleline(&mut win.dns_buf);
+                ui.end_row();
+            });
         ui.horizontal(|ui| {
-            ui.label("IPv4 / CIDR:");
-            ui.text_edit_singleline(&mut win.wlan_ip_buf);
-        });
-        if ui.button("Apply wlan0 IP").clicked() {
-            if let Some(d) = topo.devices.get_mut(&dev_id) {
-                if let Some(h) = &mut d.host {
-                    h.wlan_ip = win.wlan_ip_buf.trim().parse::<Ipv4Cidr>().ok();
+            if ui.button("Apply wlan0").clicked() {
+                let v4_raw = win.wlan_ip_buf.trim();
+                let v6_raw = win.wlan_ipv6_buf.trim();
+                let gw_raw = win.gw_buf.trim();
+                let dns_raw = win.dns_buf.trim();
+
+                let parsed_v4 = if v4_raw.is_empty() {
+                    Ok(None)
+                } else {
+                    v4_raw.parse::<Ipv4Cidr>().map(Some)
+                };
+                let parsed_v6 = if v6_raw.is_empty() {
+                    Ok(None)
+                } else {
+                    v6_raw.parse::<Ipv6Cidr>().map(Some)
+                };
+                let parsed_gw = if gw_raw.is_empty() {
+                    Ok(None)
+                } else {
+                    gw_raw.parse::<Ipv4Addr>().map(Some)
+                };
+                let parsed_dns = if dns_raw.is_empty() {
+                    Ok(None)
+                } else {
+                    dns_raw.parse::<Ipv4Addr>().map(Some)
+                };
+
+                match (parsed_v4, parsed_v6, parsed_gw, parsed_dns) {
+                    (Ok(v4), Ok(v6), Ok(gw), Ok(dns)) => {
+                        if let Some(d) = topo.devices.get_mut(&dev_id) {
+                            if let Some(h) = &mut d.host {
+                                h.wlan_ip = v4;
+                                h.wlan_ipv6 = v6;
+                                h.gateway = gw;
+                                h.dns = dns;
+                            }
+                            HostState::apply_to_device_interfaces(d);
+                        }
+                        win.ip_status_msg = "Updated wlan0 configuration.".into();
+                    }
+                    (Err(_), _, _, _) => {
+                        win.ip_status_msg =
+                            "Invalid wlan0 IPv4 CIDR (expected e.g. 192.168.10.20/24).".into();
+                    }
+                    (_, Err(_), _, _) => {
+                        win.ip_status_msg =
+                            "Invalid wlan0 IPv6 CIDR (expected e.g. fd00:10::20/64).".into();
+                    }
+                    (_, _, Err(_), _) => {
+                        win.ip_status_msg = "Invalid Default Gateway IPv4 address.".into();
+                    }
+                    (_, _, _, Err(_)) => {
+                        win.ip_status_msg = "Invalid DNS Server IPv4 address.".into();
+                    }
                 }
-                HostState::apply_to_device_interfaces(d);
             }
-            win.ip_status_msg = "Updated wlan0 IPv4 configuration.".into();
+            if ui.button("Clear wlan0").clicked() {
+                win.wlan_ip_buf.clear();
+                win.wlan_ipv6_buf.clear();
+                if let Some(d) = topo.devices.get_mut(&dev_id) {
+                    if let Some(h) = &mut d.host {
+                        h.wlan_ip = None;
+                        h.wlan_ipv6 = None;
+                    }
+                    HostState::apply_to_device_interfaces(d);
+                }
+                win.ip_status_msg = "Cleared wlan0 addresses.".into();
+            }
+        });
+        if !win.ip_status_msg.is_empty() {
+            ui.add_space(6.0);
+            let is_err = win.ip_status_msg.starts_with("Invalid");
+            let col = if is_err {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                Color32::from_rgb(52, 211, 153)
+            };
+            ui.colored_label(col, &win.ip_status_msg);
         }
         return;
     }

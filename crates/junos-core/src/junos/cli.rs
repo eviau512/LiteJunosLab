@@ -32,6 +32,8 @@ pub struct CliSession {
     pub mode: CliMode,
     #[serde(default)]
     pub loading_set: bool,
+    #[serde(default)]
+    pub loading_override: bool,
     #[serde(default = "default_screen_length")]
     pub screen_length: u16,
     #[serde(default = "default_screen_width")]
@@ -52,6 +54,7 @@ impl Default for CliSession {
             user: "lab".to_string(),
             mode: CliMode::Operational,
             loading_set: false,
+            loading_override: false,
             screen_length: 24,
             screen_width: 80,
             complete_on_space: true,
@@ -117,6 +120,19 @@ pub fn execute_cli_line(
     raw_line: &str,
 ) -> CliOutput {
     if raw_line.contains('\n') {
+        if session.loading_set {
+            let trimmed_block: Vec<&str> = raw_line
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            let is_hierarchical = trimmed_block
+                .iter()
+                .any(|l| l.ends_with('{') || l.ends_with(';') || *l == "}");
+            if is_hierarchical {
+                return load_hierarchical_block(topo, dev_id, session, &trimmed_block);
+            }
+        }
         let mut outputs = Vec::new();
         for line in raw_line.lines() {
             let trimmed = line.trim();
@@ -125,6 +141,7 @@ pub fn execute_cli_line(
             }
             if session.loading_set && is_load_eof(trimmed) {
                 session.loading_set = false;
+                session.loading_override = false;
                 outputs.push("load complete".to_string());
                 continue;
             }
@@ -139,7 +156,102 @@ pub fn execute_cli_line(
         return CliOutput::ok(outputs.join("\n"));
     }
 
+    if session.loading_set && is_load_eof(raw_line.trim()) {
+        session.loading_set = false;
+        session.loading_override = false;
+        return CliOutput::ok("load complete");
+    }
+
     execute_single_cli_line(topo, engine, dev_id, session, raw_line)
+}
+
+fn load_hierarchical_block(
+    topo: &mut Topology,
+    dev_id: DeviceId,
+    session: &mut CliSession,
+    lines: &[&str],
+) -> CliOutput {
+    let mut stack: Vec<Vec<String>> = Vec::new();
+    let mut stmts: Vec<(Vec<String>, bool)> = Vec::new();
+    let mut saw_eof = false;
+
+    for &raw in lines {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("/*") {
+            continue;
+        }
+        if is_load_eof(line) {
+            saw_eof = true;
+            break;
+        }
+        if line == "}" {
+            if stack.pop().is_none() {
+                return CliOutput::err("error: unexpected '}' in hierarchical config");
+            }
+            continue;
+        }
+        let mut inactive = false;
+        let rest = if let Some(r) = line.strip_prefix("inactive:") {
+            inactive = true;
+            r.trim()
+        } else {
+            line
+        };
+        if let Some(before_brace) = rest.strip_suffix('{') {
+            let toks = split_shell_tokens(before_brace.trim());
+            if toks.is_empty() {
+                return CliOutput::err("error: empty block header before '{'");
+            }
+            stack.push(toks);
+            if inactive {
+                let full: Vec<String> = stack.iter().flatten().cloned().collect();
+                stmts.push((full, true));
+            }
+        } else if let Some(stmt_body) = rest.strip_suffix(';') {
+            let mut toks = split_shell_tokens(stmt_body.trim());
+            if toks.is_empty() {
+                continue;
+            }
+            if stack.is_empty() && toks.first().is_some_and(|t| t == "version") {
+                continue;
+            }
+            let mut full: Vec<String> = stack.iter().flatten().cloned().collect();
+            full.append(&mut toks);
+            stmts.push((full, inactive));
+        } else {
+            return CliOutput::err(format!("syntax error in hierarchical input: '{line}'"));
+        }
+    }
+
+    if !stack.is_empty() {
+        return CliOutput::err("error: unclosed '{' in hierarchical config");
+    }
+
+    let Some(dev) = topo.devices.get_mut(&dev_id) else {
+        return CliOutput::err("error: device not found");
+    };
+    let Some(junos) = &mut dev.junos else {
+        return CliOutput::err("error: device does not run Junos OS");
+    };
+
+    if session.loading_override {
+        junos.candidate = ConfigNode::new();
+    }
+    for (path, inactive) in stmts {
+        if inactive {
+            if !path.is_empty() && junos.candidate.get_path(&path).is_none() {
+                junos.candidate.set(&path);
+            }
+            junos.candidate.set_active(&path, false);
+        } else {
+            junos.candidate.set(&path);
+        }
+    }
+    if saw_eof {
+        session.loading_set = false;
+        session.loading_override = false;
+    }
+    CliOutput::ok("load complete")
 }
 
 fn is_load_eof(trimmed: &str) -> bool {
@@ -280,7 +392,7 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
     Ok(stages)
 }
 
-fn resolve_command_name<'a>(input: &str, allowed: &[&'a str]) -> Result<&'a str, String> {
+pub(super) fn resolve_command_name<'a>(input: &str, allowed: &[&'a str]) -> Result<&'a str, String> {
     if let Some(&exact) = allowed.iter().find(|&&c| c == input) {
         return Ok(exact);
     }
@@ -1215,6 +1327,7 @@ fn execute_configuration(
                     .is_some_and(|s| matches_prefix(&s.to_ascii_lowercase(), "terminal") || matches_prefix(&s.to_ascii_lowercase(), "relative"))
                 {
                     session.loading_set = true;
+                    session.loading_override = false;
                     return CliOutput::ok("[Type ^D at a new line to end input]");
                 }
                 return CliOutput::err("Usage: load set terminal");
@@ -1222,14 +1335,15 @@ fn execute_configuration(
             if matches_prefix(&sub, "merge") {
                 if tokens.get(2).is_some_and(|s| matches_prefix(&s.to_ascii_lowercase(), "terminal")) {
                     session.loading_set = true;
+                    session.loading_override = false;
                     return CliOutput::ok("[Type ^D at a new line to end input]");
                 }
                 return CliOutput::err("Usage: load merge terminal");
             }
             if matches_prefix(&sub, "override") {
                 if tokens.get(2).is_some_and(|s| matches_prefix(&s.to_ascii_lowercase(), "terminal")) {
-                    junos.candidate = ConfigNode::new();
                     session.loading_set = true;
+                    session.loading_override = true;
                     return CliOutput::ok("[Type ^D at a new line to end input]");
                 }
                 return CliOutput::err("Usage: load override terminal");
@@ -1255,9 +1369,23 @@ fn execute_configuration(
                 if let Some(PipeStage::Compare(rb_idx)) = stages.iter().find(|s| matches!(s, PipeStage::Compare(_))) {
                     let idx = rb_idx.unwrap_or(0);
                     let diff = if idx == 0 {
-                        junos.diff_candidate_vs_active()
+                        if path.is_empty() {
+                            junos.diff_candidate_vs_active()
+                        } else {
+                            let empty = ConfigNode::default();
+                            let a = junos.active.get_path(&path).unwrap_or(&empty);
+                            let c = junos.candidate.get_path(&path).unwrap_or(&empty);
+                            diff_configs(a, c)
+                        }
                     } else if let Some(entry) = junos.rollbacks.get(idx - 1) {
-                        diff_configs(&entry.config, &junos.candidate)
+                        if path.is_empty() {
+                            diff_configs(&entry.config, &junos.candidate)
+                        } else {
+                            let empty = ConfigNode::default();
+                            let a = entry.config.get_path(&path).unwrap_or(&empty);
+                            let c = junos.candidate.get_path(&path).unwrap_or(&empty);
+                            diff_configs(a, c)
+                        }
                     } else {
                         return CliOutput::err(format!("error: rollback {idx} not found"));
                     };
@@ -1788,7 +1916,17 @@ pub(super) fn split_shell_tokens(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
+    let mut escaped = false;
     for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
         match ch {
             '"' => in_quotes = !in_quotes,
             '[' | ']' if !in_quotes => {
@@ -1804,6 +1942,9 @@ pub(super) fn split_shell_tokens(input: &str) -> Vec<String> {
             }
             c => cur.push(c),
         }
+    }
+    if escaped {
+        cur.push('\\');
     }
     if !cur.is_empty() {
         tokens.push(cur);

@@ -167,7 +167,7 @@ pub fn recompute_isis(topo: &mut Topology) {
         }
 
         let local_nets: Vec<Ipv4Cidr> = topo.devices[&root]
-            .primary_l3_ips()
+            .global_l3_ips()
             .into_iter()
             .map(|(_, c)| c.network_cidr())
             .collect();
@@ -182,7 +182,7 @@ pub fn recompute_isis(topo: &mut Topology) {
             };
             let dest_dev = &topo.devices[&did];
             let dest_ifs = &isis_ifs[&did];
-            for (ifn, cidr) in dest_dev.primary_l3_ips() {
+            for (ifn, cidr) in dest_dev.global_l3_ips() {
                 let phys = if ifn.starts_with("irb.") || ifn.starts_with("vlan.") {
                     ifn.as_str()
                 } else {
@@ -286,7 +286,7 @@ pub fn recompute_rip(topo: &mut Topology) {
     let mut tables: BTreeMap<DeviceId, BTreeMap<Ipv4Cidr, DynamicRoute>> = BTreeMap::new();
     for &did in rip_ifs.keys() {
         let mut t = BTreeMap::new();
-        for (_, cidr) in topo.devices[&did].primary_l3_ips() {
+        for (_, cidr) in topo.devices[&did].global_l3_ips() {
             let net = cidr.network_cidr();
             t.insert(
                 net,
@@ -354,7 +354,7 @@ pub fn recompute_rip(topo: &mut Topology) {
 
     for (did, tbl) in tables {
         let local_nets: Vec<Ipv4Cidr> = topo.devices[&did]
-            .primary_l3_ips()
+            .global_l3_ips()
             .into_iter()
             .map(|(_, c)| c.network_cidr())
             .collect();
@@ -383,7 +383,6 @@ struct BgpGroupNeighborCfg {
 }
 
 struct BgpRouterCfg {
-    local_as: u32,
     neighbors: Vec<BgpGroupNeighborCfg>,
 }
 
@@ -412,7 +411,6 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
         .and_then(|s| s.parse::<u32>().ok());
 
     let mut neighbors = Vec::new();
-    let mut default_as = global_as;
     if let Some(groot) = bgp_node.children.get("group").filter(|n| n.active) {
         for (gname, gnode) in &groot.children {
             if !gnode.active {
@@ -428,9 +426,6 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
             let Some(eff_local_as) = group_local_as else {
                 continue;
             };
-            if default_as.is_none() {
-                default_as = Some(eff_local_as);
-            }
             let gtype = gnode
                 .children
                 .get("type")
@@ -511,10 +506,7 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
     if neighbors.is_empty() {
         return None;
     }
-    Some(BgpRouterCfg {
-        local_as: default_as.unwrap_or(0),
-        neighbors,
-    })
+    Some(BgpRouterCfg { neighbors })
 }
 
 fn nnode_iter(
@@ -524,14 +516,14 @@ fn nnode_iter(
 }
 
 fn resolve_igp_next_hop(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
-    for (ifn, cidr) in dev.primary_l3_ips() {
+    for (ifn, cidr) in dev.global_l3_ips() {
         if cidr.contains(target_ip) {
             return Some((ifn, target_ip));
         }
     }
     let mut best: Option<(u8, u32, String, Ipv4Addr)> = None;
     for dr in &dev.dynamic_routes {
-        if dr.protocol != RoutingProtocol::Bgp && dr.prefix.contains(target_ip) {
+        if dr.vrf.is_none() && dr.protocol != RoutingProtocol::Bgp && dr.prefix.contains(target_ip) {
             let replace = best.as_ref().is_none_or(|(pl, pr, _, _)| {
                 dr.prefix.prefix_len > *pl || (dr.prefix.prefix_len == *pl && dr.preference < *pr)
             });
@@ -563,7 +555,7 @@ fn resolve_igp_next_hop(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ip
 }
 
 fn resolve_igp_direct(dev: &Device, ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
-    for (ifn, cidr) in dev.primary_l3_ips() {
+    for (ifn, cidr) in dev.global_l3_ips() {
         if cidr.contains(ip) {
             return Some((ifn, ip));
         }
@@ -596,7 +588,7 @@ pub fn recompute_bgp(topo: &mut Topology) {
     let ip_owner: BTreeMap<Ipv4Addr, DeviceId> = topo
         .devices
         .iter()
-        .flat_map(|(&id, d)| d.primary_l3_ips().into_iter().map(move |(_, c)| (c.addr, id)))
+        .flat_map(|(&id, d)| d.global_l3_ips().into_iter().map(move |(_, c)| (c.addr, id)))
         .collect();
 
     // active_sessions[u] = Vec<(neighbor_cfg, peer_dev_id, local_source_ip)>
@@ -610,7 +602,7 @@ pub fn recompute_bgp(topo: &mut Topology) {
         for ncfg in &ucfg.neighbors {
             let pid = ip_owner.get(&ncfg.peer_ip).copied();
             let local_src_valid = ncfg.local_address.is_none_or(|la| {
-                udev.primary_l3_ips().iter().any(|(_, c)| c.addr == la)
+                udev.global_l3_ips().iter().any(|(_, c)| c.addr == la)
             });
             let reachable = local_src_valid
                 && pid.is_some_and(|p| {
@@ -622,7 +614,7 @@ pub fn recompute_bgp(topo: &mut Topology) {
                                     && ncfg
                                         .local_address
                                         .map_or_else(
-                                            || udev.primary_l3_ips().iter().any(|(_, c)| c.addr == pn.peer_ip),
+                                            || udev.global_l3_ips().iter().any(|(_, c)| c.addr == pn.peer_ip),
                                             |la| la == pn.peer_ip,
                                         )
                                     && resolve_igp_next_hop(pdev, pn.peer_ip).is_some()
@@ -635,7 +627,7 @@ pub fn recompute_bgp(topo: &mut Topology) {
                     resolve_igp_next_hop(udev, ncfg.peer_ip)
                         .and_then(|(ifn, _)| udev.interfaces.get(&ifn).and_then(|i| i.ipv4.first()))
                         .map(|c| c.addr)
-                        .or_else(|| udev.primary_l3_ips().first().map(|(_, c)| c.addr))
+                        .or_else(|| udev.global_l3_ips().first().map(|(_, c)| c.addr))
                         .unwrap_or(Ipv4Addr::UNSPECIFIED)
                 });
                 active_sessions
@@ -663,7 +655,7 @@ pub fn recompute_bgp(topo: &mut Topology) {
     for &uid in cfgs.keys() {
         let dev = &topo.devices[&uid];
         let mut r = BTreeMap::new();
-        for (_, cidr) in dev.primary_l3_ips() {
+        for (_, cidr) in dev.global_l3_ips() {
             r.insert(
                 cidr.network_cidr(),
                 BgpRibEntry {
@@ -682,7 +674,7 @@ pub fn recompute_bgp(topo: &mut Topology) {
             let nh_opt = match sr.next_hop {
                 RouteNextHop::Ip(nh) => resolve_igp_direct(dev, nh).map(|_| nh),
                 RouteNextHop::Discard | RouteNextHop::Reject => dev
-                    .primary_l3_ips()
+                    .global_l3_ips()
                     .first()
                     .map(|(_, c)| c.addr)
                     .or(Some(Ipv4Addr::UNSPECIFIED)),
@@ -701,7 +693,7 @@ pub fn recompute_bgp(topo: &mut Topology) {
             }
         }
         for dr in &dev.dynamic_routes {
-            if dr.protocol != RoutingProtocol::Bgp {
+            if dr.vrf.is_none() && dr.protocol != RoutingProtocol::Bgp {
                 r.entry(dr.prefix).or_insert(BgpRibEntry {
                     prefix: dr.prefix,
                     next_hop: dr.next_hop_ip,
@@ -726,7 +718,7 @@ pub fn recompute_bgp(topo: &mut Topology) {
             };
 
             for (ncfg, pid, local_src) in sessions {
-                let p_as = cfgs[pid].local_as;
+                let p_as = ncfg.peer_as;
                 let peer_import = active_sessions
                     .get(pid)
                     .and_then(|list| list.iter().find(|(_, rev_id, _)| *rev_id == uid))
@@ -858,7 +850,7 @@ pub fn recompute_bgp(topo: &mut Topology) {
     for (did, rib) in ribs {
         let dev = &topo.devices[&did];
         let local_nets: Vec<Ipv4Cidr> = dev
-            .primary_l3_ips()
+            .global_l3_ips()
             .into_iter()
             .map(|(_, c)| c.network_cidr())
             .collect();

@@ -43,7 +43,7 @@ pub fn parse_policy_options(active: &ConfigNode) -> PolicyOptions {
             }
             let mut terms = Vec::new();
             if let Some(tnode_root) = snode.children.get("term").filter(|n| n.active) {
-                for (tname, tnode) in &tnode_root.children {
+                for (tname, tnode) in tnode_root.ordered_children() {
                     if !tnode.active {
                         continue;
                     }
@@ -178,7 +178,12 @@ pub fn evaluate_export_policy(
             let matched = opts
                 .prefix_lists
                 .get(pl_name)
-                .is_some_and(|list| list.iter().any(|c| c.contains(prefix.addr)));
+                .is_some_and(|list| {
+                    list.iter().any(|c| {
+                        c.network_cidr() == prefix.network_cidr()
+                            && c.prefix_len == prefix.prefix_len
+                    })
+                });
             if !matched {
                 continue;
             }
@@ -220,13 +225,16 @@ pub fn evaluate_export_policy(
     }
 }
 
-pub fn parse_firewall_filters(active: &ConfigNode) -> BTreeMap<String, FirewallFilter> {
-    let mut out = BTreeMap::new();
+pub fn parse_firewall_filters_split(
+    active: &ConfigNode,
+) -> (BTreeMap<String, FirewallFilter>, BTreeMap<String, FirewallFilter>) {
+    let mut out_v4 = BTreeMap::new();
+    let mut out_v6 = BTreeMap::new();
     let Some(fw) = active.children.get("firewall").filter(|n| n.active) else {
-        return out;
+        return (out_v4, out_v6);
     };
     let Some(fam) = fw.children.get("family").filter(|n| n.active) else {
-        return out;
+        return (out_v4, out_v6);
     };
 
     for (fam_name, is_v6) in [("inet", false), ("inet6", true)] {
@@ -236,30 +244,39 @@ pub fn parse_firewall_filters(active: &ConfigNode) -> BTreeMap<String, FirewallF
         let Some(filters) = fnode.children.get("filter").filter(|n| n.active) else {
             continue;
         };
-        for (fname, flt_node) in &filters.children {
+        for (fname, flt_node) in filters.ordered_children() {
             if !flt_node.active {
                 continue;
             }
             let mut terms = Vec::new();
             if let Some(troot) = flt_node.children.get("term").filter(|n| n.active) {
-                for (tname, tnode) in &troot.children {
+                for (tname, tnode) in troot.ordered_children() {
                     if !tnode.active {
                         continue;
                     }
                     terms.push(parse_firewall_term(tname, is_v6, tnode));
                 }
             }
-            out.insert(
-                fname.clone(),
-                FirewallFilter {
-                    name: fname.clone(),
-                    is_v6,
-                    terms,
-                },
-            );
+            let flt = FirewallFilter {
+                name: fname.clone(),
+                is_v6,
+                terms,
+            };
+            if is_v6 {
+                out_v6.insert(fname.clone(), flt);
+            } else {
+                out_v4.insert(fname.clone(), flt);
+            }
         }
     }
-    out
+    (out_v4, out_v6)
+}
+
+#[allow(dead_code)]
+pub fn parse_firewall_filters(active: &ConfigNode) -> BTreeMap<String, FirewallFilter> {
+    let (mut v4, v6) = parse_firewall_filters_split(active);
+    v4.extend(v6);
+    v4
 }
 
 fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallTerm {

@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::engine::{format_routing_table_filtered, format_routing_table_for};
-use crate::junos::cli::{syntax_caret, CliOutput, CliSession, PipeStage};
+use crate::junos::cli::{resolve_command_name, syntax_caret, CliOutput, CliSession, PipeStage};
 use crate::junos::cli_help::matches_prefix;
 use crate::junos::config_tree::{diff_configs, ConfigNode};
 use crate::model::{
@@ -27,93 +28,116 @@ pub(super) fn execute_show(
         return CliOutput::err("error: incomplete 'show' command. Try 'show ?' for options.");
     }
     let sub = args[0].to_ascii_lowercase();
+    const SHOW_CMDS: &[&str] = &[
+        "arp",
+        "bgp",
+        "chassis",
+        "cli",
+        "configuration",
+        "dhcp",
+        "ethernet-switching",
+        "firewall",
+        "interfaces",
+        "isis",
+        "lacp",
+        "ldp",
+        "lldp",
+        "mpls",
+        "ospf",
+        "poe",
+        "rip",
+        "route",
+        "security",
+        "spanning-tree",
+        "system",
+        "version",
+        "vlans",
+        "vrrp",
+    ];
+    let resolved = match resolve_command_name(&sub, SHOW_CMDS) {
+        Ok(c) => c,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show' argument"));
+        }
+    };
 
-    if matches_prefix(&sub, "version") {
-        return show_version(dev);
+    match resolved {
+        "version" => show_version(dev),
+        "cli" => {
+            let prompt_line = session
+                .custom_prompt
+                .as_deref()
+                .map(|p| format!("\nCLI prompt set to '{p}'"))
+                .unwrap_or_default();
+            CliOutput::ok(format!(
+                "CLI complete-on-space set to {}\nCLI screen-length set to {}\nCLI screen-width set to {}\nCLI idle-timeout set to {} minutes\nCLI timestamp set to {}{prompt_line}",
+                if session.complete_on_space { "on" } else { "off" },
+                session.screen_length,
+                session.screen_width,
+                session.idle_timeout,
+                if session.timestamp { "on" } else { "off" },
+            ))
+        }
+        "configuration" => show_configuration(dev, &args[1..], stages),
+        "interfaces" => show_interfaces(dev, tokens, arg_start + 1),
+        "vlans" => show_vlans(dev, &args[1..]),
+        "ethernet-switching" => show_ethernet_switching(dev, tokens, arg_start + 1),
+        "spanning-tree" => show_spanning_tree(dev, tokens, arg_start + 1),
+        "lldp" => show_lldp(topo, dev, tokens, arg_start + 1),
+        "chassis" => show_chassis(dev, tokens, arg_start + 1),
+        "poe" => show_poe(dev, tokens, arg_start + 1),
+        "arp" => show_arp(dev),
+        "route" => show_route(dev, &args[1..]),
+        "ospf" => show_ospf(dev, tokens, arg_start + 1),
+        "bgp" => show_bgp(dev, tokens, arg_start + 1),
+        "isis" => show_isis(dev, tokens, arg_start + 1),
+        "rip" => {
+            if args.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show rip' argument"));
+            }
+            show_rip(dev)
+        }
+        "vrrp" => {
+            if args.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show vrrp' argument"));
+            }
+            show_vrrp(dev)
+        }
+        "firewall" => {
+            if args.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show firewall' argument"));
+            }
+            show_firewall(dev)
+        }
+        "lacp" => {
+            if args.len() > 1 && !matches_prefix(&args[1].to_ascii_lowercase(), "interfaces") {
+                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show lacp' argument"));
+            }
+            show_lacp(dev)
+        }
+        "ldp" => show_ldp(dev, &args[1..]),
+        "mpls" => show_mpls(dev, tokens, arg_start + 1),
+        "security" => {
+            if args.len() > 1 && !matches_prefix(&args[1].to_ascii_lowercase(), "nat") {
+                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show security' argument"));
+            }
+            show_security_nat(dev)
+        }
+        "dhcp" => {
+            if args.len() > 1
+                && !matches_prefix(&args[1].to_ascii_lowercase(), "server")
+                && !matches_prefix(&args[1].to_ascii_lowercase(), "relay")
+            {
+                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show dhcp' argument"));
+            }
+            show_dhcp_server(dev)
+        }
+        "system" => show_system(dev, session, tokens, arg_start + 1, stages),
+        _ => CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show' argument")),
     }
-    if matches_prefix(&sub, "cli") {
-        let prompt_line = session
-            .custom_prompt
-            .as_deref()
-            .map(|p| format!("\nCLI prompt set to '{p}'"))
-            .unwrap_or_default();
-        return CliOutput::ok(format!(
-            "CLI complete-on-space set to {}\nCLI screen-length set to {}\nCLI screen-width set to {}\nCLI idle-timeout set to {} minutes\nCLI timestamp set to {}{prompt_line}",
-            if session.complete_on_space { "on" } else { "off" },
-            session.screen_length,
-            session.screen_width,
-            session.idle_timeout,
-            if session.timestamp { "on" } else { "off" },
-        ));
-    }
-    if matches_prefix(&sub, "configuration") {
-        return show_configuration(dev, &args[1..], stages);
-    }
-    if matches_prefix(&sub, "interfaces") {
-        return show_interfaces(dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "vlans") {
-        return show_vlans(dev, &args[1..]);
-    }
-    if matches_prefix(&sub, "ethernet-switching") {
-        return show_ethernet_switching(dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "spanning-tree") {
-        return show_spanning_tree(dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "lldp") {
-        return show_lldp(topo, dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "chassis") {
-        return show_chassis(dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "poe") {
-        return show_poe(dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "arp") {
-        return show_arp(dev);
-    }
-    if matches_prefix(&sub, "route") {
-        return show_route(dev, &args[1..]);
-    }
-    if matches_prefix(&sub, "ospf") {
-        return show_ospf(dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "bgp") {
-        return show_bgp(dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "isis") {
-        return show_isis(dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "rip") {
-        return show_rip(dev);
-    }
-    if matches_prefix(&sub, "vrrp") {
-        return show_vrrp(dev);
-    }
-    if matches_prefix(&sub, "firewall") {
-        return show_firewall(dev);
-    }
-    if matches_prefix(&sub, "lacp") {
-        return show_lacp(dev);
-    }
-    if matches_prefix(&sub, "ldp") {
-        return show_ldp(dev, &args[1..]);
-    }
-    if matches_prefix(&sub, "mpls") {
-        return show_mpls(dev, tokens, arg_start + 1);
-    }
-    if matches_prefix(&sub, "security") {
-        return show_security_nat(dev);
-    }
-    if matches_prefix(&sub, "dhcp") {
-        return show_dhcp_server(dev);
-    }
-    if matches_prefix(&sub, "system") {
-        return show_system(dev, session, tokens, arg_start + 1, stages);
-    }
-
-    CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show' argument"))
 }
 
 fn show_version(dev: &Device) -> CliOutput {
@@ -284,12 +308,24 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
                     && !has_explicit_subifs
                     && !iface.name.starts_with("irb")
                     && !iface.name.starts_with("vlan");
+                let (proto, local) = iface_proto_local(iface);
+                let mut extra_addrs: Vec<(&'static str, String)> = Vec::new();
+                for (cidx, c) in iface.ipv4.iter().enumerate() {
+                    if cidx > 0 {
+                        extra_addrs.push(("inet", c.to_string()));
+                    }
+                }
+                let skip_first_v6 = iface.ipv4.is_empty() && !iface.ipv6.is_empty();
+                for (cidx, c) in iface.ipv6.iter().enumerate() {
+                    if !(skip_first_v6 && cidx == 0) {
+                        extra_addrs.push(("inet6", c.to_string()));
+                    }
+                }
                 if emit_unit_zero {
                     out.push_str(&format!(
                         "{:<23} {:<5} {:<4}\n",
                         iface.name, admin, link
                     ));
-                    let (proto, local) = iface_proto_local(iface);
                     out.push_str(&format!(
                         "{:<23} {:<5} {:<4} {:<8} {}\n",
                         format!("{}.0", iface.name),
@@ -299,10 +335,15 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
                         local
                     ));
                 } else {
-                    let (proto, local) = iface_proto_local(iface);
                     out.push_str(&format!(
                         "{:<23} {:<5} {:<4} {:<8} {}\n",
                         iface.name, admin, link, proto, local
+                    ));
+                }
+                for (ep, el) in extra_addrs {
+                    out.push_str(&format!(
+                        "{:<23} {:<5} {:<4} {:<8} {}\n",
+                        "", "", "", ep, el
                     ));
                 }
             }
@@ -492,7 +533,14 @@ fn format_port_mode(mode: &SwitchPortMode) -> String {
 fn vlan_members(dev: &Device, vlan_id: u16) -> Vec<(String, bool, bool)> {
     // Returns (if_unit, is_active, is_tagged)
     let mut out = Vec::new();
-    for iface in dev.interfaces.values().filter(|i| !i.is_logical) {
+    for iface in dev
+        .interfaces
+        .values()
+        .filter(|i| !i.is_logical || i.name.starts_with("ae"))
+    {
+        if !iface.is_logical && dev.lag_members.contains_key(&iface.name) {
+            continue;
+        }
         match &iface.port_mode {
             SwitchPortMode::Access { vlan_id: v } if *v == vlan_id => {
                 out.push((format!("{}.0", iface.name), iface.is_up(), false));
@@ -708,7 +756,10 @@ fn show_eth_sw_interfaces(dev: &Device, args: &[String]) -> CliOutput {
         .interfaces
         .values()
         .enumerate()
-        .filter(|(_, i)| !i.is_logical && !matches!(i.port_mode, SwitchPortMode::Routed))
+        .filter(|(_, i)| {
+            (!i.is_logical && !dev.lag_members.contains_key(&i.name) || i.name.starts_with("ae"))
+                && !matches!(i.port_mode, SwitchPortMode::Routed)
+        })
         .filter(|(_, i)| filter_if.is_none_or(|f| i.name == f))
         .collect();
 
@@ -1109,7 +1160,10 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
         for (idx, iface) in dev
             .interfaces
             .values()
-            .filter(|i| !i.is_logical && !matches!(i.port_mode, SwitchPortMode::Routed))
+            .filter(|i| {
+                (!i.is_logical && !dev.lag_members.contains_key(&i.name) || i.name.starts_with("ae"))
+                    && !matches!(i.port_mode, SwitchPortMode::Routed)
+            })
             .enumerate()
         {
             if !iface.is_up() {
@@ -1446,11 +1500,20 @@ fn show_system(
             return CliOutput::err("error: rollback index not found");
         }
         let idx = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        if idx == 0 {
-            return CliOutput::ok(j.active.render_hierarchical(&[]));
-        }
-        return match j.rollbacks.get(idx - 1) {
-            Some(entry) => CliOutput::ok(entry.config.render_hierarchical(&[])),
+        let want_set = stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplaySet)));
+        let node_opt = if idx == 0 {
+            Some(&j.active)
+        } else {
+            j.rollbacks.get(idx - 1).map(|e| &e.config)
+        };
+        return match node_opt {
+            Some(cfg) => {
+                if want_set {
+                    CliOutput::ok(cfg.render_set(&[]).join("\n"))
+                } else {
+                    CliOutput::ok(cfg.render_hierarchical(&[]))
+                }
+            }
             None => CliOutput::err(format!("error: rollback {idx} not found")),
         };
     }
@@ -1733,11 +1796,17 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         }
         return CliOutput::ok(out);
     }
+    let group_cnt = dev
+        .bgp_peers
+        .iter()
+        .map(|p| p.group.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
     let est = dev.bgp_peers.iter().filter(|p| p.established).count();
     let down = dev.bgp_peers.len() - est;
     let mut out = format!(
         "Groups: {} Peers: {} Down peers: {down}\nPeer                     AS      InPkt   OutPkt  OutQ   Flaps Last Up/Dwn State\n",
-        dev.bgp_peers.len(),
+        group_cnt,
         dev.bgp_peers.len()
     );
     for p in &dev.bgp_peers {
@@ -1794,30 +1863,67 @@ fn show_vrrp(dev: &Device) -> CliOutput {
     }
     let mut out = String::from("Interface     State       Group   VR state VR Mode   Timer    Type   Address\n");
     for v in &dev.vrrp_groups {
-        let role = if v.is_master { "master" } else { "backup" };
+        let iface_up = dev.interfaces.get(&v.interface).is_some_and(|i| i.is_up());
+        let st_str = if iface_up { "up" } else { "down" };
+        let role = if !iface_up {
+            "init"
+        } else if v.is_master {
+            "master"
+        } else {
+            "backup"
+        };
         out.push_str(&format!(
-            "{:<13} up          {:<7} {:<8} Active    3.57     vip    {}\n",
-            v.interface, v.group_id, role, v.virtual_ip
+            "{:<13} {:<11} {:<7} {:<8} Active    3.57     vip    {}\n",
+            v.interface, st_str, v.group_id, role, v.virtual_ip
         ));
     }
     CliOutput::ok(out)
 }
 
 fn show_firewall(dev: &Device) -> CliOutput {
-    if dev.firewall_filters.is_empty() && dev.firewall_counters.is_empty() {
+    if dev.firewall_filters.is_empty()
+        && dev.firewall_filters_v6.is_empty()
+        && dev.firewall_counters.is_empty()
+    {
         return CliOutput::ok("No firewall filters configured.");
     }
     let mut out = String::new();
-    for (fname, flt) in &dev.firewall_filters {
+    let mut shown_counters = BTreeSet::new();
+    for flt in dev
+        .firewall_filters
+        .values()
+        .chain(dev.firewall_filters_v6.values())
+    {
         out.push_str(&format!(
-            "Filter: {fname} (family {})\n",
+            "Filter: {} (family {})\n",
+            flt.name,
             if flt.is_v6 { "inet6" } else { "inet" }
         ));
-        if !dev.firewall_counters.is_empty() {
+        let mut flt_cnts = Vec::new();
+        for term in &flt.terms {
+            if let Some(cname) = &term.count_name {
+                if let Some(&cnt) = dev.firewall_counters.get(cname) {
+                    flt_cnts.push((cname.as_str(), cnt));
+                    shown_counters.insert(cname.as_str());
+                }
+            }
+        }
+        if !flt_cnts.is_empty() {
             out.push_str("Counters:\nName                                                Packets\n");
-            for (cname, cnt) in &dev.firewall_counters {
+            for (cname, cnt) in flt_cnts {
                 out.push_str(&format!("{cname:<52} {cnt}\n"));
             }
+        }
+    }
+    let extra: Vec<_> = dev
+        .firewall_counters
+        .iter()
+        .filter(|(k, _)| !shown_counters.contains(k.as_str()))
+        .collect();
+    if !extra.is_empty() {
+        out.push_str("Counters:\nName                                                Packets\n");
+        for (cname, cnt) in extra {
+            out.push_str(&format!("{cname:<52} {cnt}\n"));
         }
     }
     CliOutput::ok(out)
@@ -1842,7 +1948,12 @@ fn show_lacp(dev: &Device) -> CliOutput {
 fn show_ldp(dev: &Device, args: &[String]) -> CliOutput {
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "database".into());
     if matches_prefix(&sub, "neighbor") {
-        return CliOutput::ok(if dev.mpls_lfib.is_empty() && dev.ospf_neighbors.is_empty() {
+        let ldp_enabled = dev.junos.as_ref().is_some_and(|j| {
+            j.active
+                .get_path(&["protocols".into(), "ldp".into()])
+                .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))
+        });
+        return CliOutput::ok(if !ldp_enabled || (dev.mpls_lfib.is_empty() && dev.ospf_neighbors.is_empty()) {
             "No LDP neighbors."
         } else {
             "Address            Interface          Label space ID\nLDP sessions established via IGP adjacencies"

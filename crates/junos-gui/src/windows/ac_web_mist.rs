@@ -42,7 +42,7 @@ pub fn render_mist_ac_web(
     ui.horizontal_top(|ui| {
         // Modern Mist-style left sidebar
         egui::Frame::new()
-            .fill(Color32::from_rgb(10, 26, 33))
+            .fill(crate::theme::sidebar_fill(ui.visuals().dark_mode))
             .corner_radius(8)
             .inner_margin(10.0)
             .show(ui, |ui| {
@@ -116,7 +116,7 @@ pub fn render_mist_ac_web(
                         let mut del_id = None;
                         for w in &mut ac.wlans {
                             egui::Frame::new()
-                                .fill(Color32::from_rgb(15, 36, 45))
+                                .fill(crate::theme::card_fill(ui.visuals().dark_mode))
                                 .corner_radius(8)
                                 .inner_margin(8.0)
                                 .show(ui, |ui| {
@@ -194,7 +194,7 @@ pub fn render_mist_ac_web(
 
 fn sle_badge(ui: &mut egui::Ui, title: &str, pct: &str, color: Color32) {
     egui::Frame::new()
-        .fill(Color32::from_rgb(15, 36, 45))
+        .fill(crate::theme::card_fill(ui.visuals().dark_mode))
         .corner_radius(8)
         .inner_margin(10.0)
         .show(ui, |ui| {

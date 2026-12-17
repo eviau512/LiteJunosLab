@@ -60,8 +60,11 @@ pub fn show_lab_browser_window(ctx: &egui::Context, app: &mut LabApp) {
                             );
                         }
                         if ui.button("Verify Active Topology").clicked() {
+                            let prev_mode = app.engine.mode;
+                            app.engine.mode = junos_core::SimMode::Realtime;
                             app.lab_report =
                                 Some(verify_lab(spec.id, &mut app.topology, &mut app.engine));
+                            app.engine.mode = prev_mode;
                         }
                     });
 

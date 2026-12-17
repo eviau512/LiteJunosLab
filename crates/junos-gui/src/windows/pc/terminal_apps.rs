@@ -16,7 +16,8 @@ pub fn draw_command_prompt(
     win: &mut PcWindowState,
     topo: &mut Topology,
     engine: &mut SimEngine,
-) {
+) -> bool {
+    let mut remote_mutated = false;
     let dev_name = topo
         .devices
         .get(&dev_id)
@@ -55,8 +56,8 @@ pub fn draw_command_prompt(
         let mut disconnect = false;
 
         let frame = egui::Frame::new()
-            .fill(Color32::from_rgb(10, 14, 20))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(45, 55, 72)))
+            .fill(Color32::from_rgb(5, 15, 19))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(27, 63, 74)))
             .corner_radius(6)
             .inner_margin(10.0)
             .show(ui, |ui| {
@@ -98,7 +99,7 @@ pub fn draw_command_prompt(
                                 &mut win.term_history_idx,
                                 win.remote_session.loading_set,
                             );
-                            apply_junos_shortcut_outcome(
+                            if apply_junos_shortcut_outcome(
                                 sc,
                                 &prompt,
                                 &win.term_input,
@@ -107,7 +108,9 @@ pub fn draw_command_prompt(
                                 &mut win.remote_session,
                                 topo,
                                 engine,
-                            );
+                            ) {
+                                remote_mutated = true;
+                            }
 
                             let prev_input = win.term_input.clone();
                             let tab_pressed =
@@ -127,7 +130,8 @@ pub fn draw_command_prompt(
                                 win.term_needs_focus = false;
                             }
 
-                            if resp.changed()
+                            if win.remote_session.complete_on_space
+                                && resp.changed()
                                 && win.term_input.len() == prev_input.len() + 1
                                 && win.term_input.ends_with(' ')
                                 && win.term_input.starts_with(&prev_input)
@@ -202,6 +206,10 @@ pub fn draw_command_prompt(
                                     {
                                         disconnect = true;
                                     } else {
+                                        let was_config = !matches!(
+                                            win.remote_session.mode,
+                                            junos_core::junos::cli::CliMode::Operational
+                                        ) || win.remote_session.loading_set;
                                         let out = execute_cli_line(
                                             topo,
                                             engine,
@@ -209,6 +217,10 @@ pub fn draw_command_prompt(
                                             &mut win.remote_session,
                                             &trimmed,
                                         );
+                                        if is_junos_cmd_mutating(was_config, &trimmed, out.is_error)
+                                        {
+                                            remote_mutated = true;
+                                        }
                                         if !out.text.is_empty() {
                                             win.term_output.push(out.text);
                                         }
@@ -233,15 +245,15 @@ pub fn draw_command_prompt(
         if click_resp.clicked() {
             ctx.memory_mut(|m| m.request_focus(frame.inner));
         }
-        return;
+        return remote_mutated;
     }
 
     // Standard PC Command Prompt black box
     let prompt = format!("{dev_name}> ");
     let input_id = ui.id().with(("pc_term_input", dev_id.0));
     let term_frame = egui::Frame::new()
-        .fill(Color32::from_rgb(10, 14, 20))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(45, 55, 72)))
+        .fill(Color32::from_rgb(5, 15, 19))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(27, 63, 74)))
         .corner_radius(6)
         .inner_margin(10.0)
         .show(ui, |ui| {
@@ -351,6 +363,7 @@ pub fn draw_command_prompt(
     if click_resp.clicked() {
         ctx.memory_mut(|m| m.request_focus(term_frame.inner));
     }
+    remote_mutated
 }
 
 pub fn draw_serial_terminal(
@@ -360,7 +373,7 @@ pub fn draw_serial_terminal(
     win: &mut PcWindowState,
     topo: &mut Topology,
     engine: &mut SimEngine,
-) {
+) -> bool {
     let junos_devs: Vec<(DeviceId, String)> = topo
         .devices
         .values()
@@ -398,16 +411,16 @@ pub fn draw_serial_terminal(
             win.serial_needs_focus = true;
             win.serial_output = vec!["Connected via RS-232 Console (9600-8-N-1).".into()];
         }
-        return;
+        return false;
     }
 
     let Some(target_id) = win.serial_target_dev else {
         win.serial_connected = false;
-        return;
+        return false;
     };
     let Some(target_name) = topo.devices.get(&target_id).map(|d| d.name.clone()) else {
         win.serial_connected = false;
-        return;
+        return false;
     };
 
     ui.horizontal(|ui| {
@@ -422,11 +435,12 @@ pub fn draw_serial_terminal(
         });
     });
 
+    let mut remote_mutated = false;
     let prompt = win.serial_session.prompt(&target_name);
     let input_id = ui.id().with(("pc_serial_input", dev_id.0));
     let frame = egui::Frame::new()
-        .fill(Color32::from_rgb(10, 14, 20))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(45, 55, 72)))
+        .fill(Color32::from_rgb(5, 15, 19))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(27, 63, 74)))
         .corner_radius(6)
         .inner_margin(10.0)
         .show(ui, |ui| {
@@ -466,7 +480,7 @@ pub fn draw_serial_terminal(
                             &mut win.serial_history_idx,
                             win.serial_session.loading_set,
                         );
-                        apply_junos_shortcut_outcome(
+                        if apply_junos_shortcut_outcome(
                             sc,
                             &prompt,
                             &win.serial_input,
@@ -475,7 +489,9 @@ pub fn draw_serial_terminal(
                             &mut win.serial_session,
                             topo,
                             engine,
-                        );
+                        ) {
+                            remote_mutated = true;
+                        }
 
                         let prev = win.serial_input.clone();
                         let tab = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
@@ -492,7 +508,8 @@ pub fn draw_serial_terminal(
                             resp.request_focus();
                             win.serial_needs_focus = false;
                         }
-                        if resp.changed()
+                        if win.serial_session.complete_on_space
+                            && resp.changed()
                             && win.serial_input.len() == prev.len() + 1
                             && win.serial_input.ends_with(' ')
                             && win.serial_input.starts_with(&prev)
@@ -547,6 +564,10 @@ pub fn draw_serial_terminal(
                             if !trimmed.is_empty() {
                                 win.serial_history.push(trimmed.clone());
                                 win.serial_history_idx = None;
+                                let was_config = !matches!(
+                                    win.serial_session.mode,
+                                    junos_core::junos::cli::CliMode::Operational
+                                ) || win.serial_session.loading_set;
                                 let out = execute_cli_line(
                                     topo,
                                     engine,
@@ -554,6 +575,9 @@ pub fn draw_serial_terminal(
                                     &mut win.serial_session,
                                     &trimmed,
                                 );
+                                if is_junos_cmd_mutating(was_config, &trimmed, out.is_error) {
+                                    remote_mutated = true;
+                                }
                                 if !out.text.is_empty() {
                                     win.serial_output.push(out.text);
                                 }
@@ -572,6 +596,7 @@ pub fn draw_serial_terminal(
     if click_resp.clicked() {
         ctx.memory_mut(|m| m.request_focus(frame.inner));
     }
+    remote_mutated
 }
 
 pub fn draw_telnet_ssh_client(
@@ -643,6 +668,16 @@ pub fn draw_telnet_ssh_client(
     }
 }
 
+fn is_junos_cmd_mutating(was_config: bool, cmd: &str, is_error: bool) -> bool {
+    if is_error {
+        return false;
+    }
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    was_config
+        || first.eq_ignore_ascii_case("request")
+        || first.eq_ignore_ascii_case("clear")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_junos_shortcut_outcome(
     sc: TerminalShortcutResult,
@@ -653,7 +688,8 @@ fn apply_junos_shortcut_outcome(
     session: &mut junos_core::CliSession,
     topo: &mut Topology,
     engine: &mut SimEngine,
-) {
+) -> bool {
+    let mut mutated = false;
     if sc.clear_screen {
         output.clear();
     }
@@ -665,11 +701,17 @@ fn apply_junos_shortcut_outcome(
         output.push(format!("{prompt}{input}"));
     }
     if sc.submit_eof {
+        let was_config = !matches!(session.mode, junos_core::junos::cli::CliMode::Operational)
+            || session.loading_set;
         let out = execute_cli_line(topo, engine, target_id, session, "^D");
+        if was_config && !out.is_error {
+            mutated = true;
+        }
         if !out.text.is_empty() {
             output.push(out.text);
         }
     }
+    mutated
 }
 
 fn format_help(items: &[(String, String)]) -> String {
