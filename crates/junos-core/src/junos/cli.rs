@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 
 use crate::engine::SimEngine;
@@ -10,6 +12,34 @@ use crate::model::{Device, DeviceId, Ipv4Cidr, Topology};
 use crate::protocols::firewall_policy::evaluate_export_policy;
 use crate::protocols::recompute_control_plane;
 use crate::protocols::types::NatKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ConfigEditMode {
+    #[default]
+    Shared,
+    Exclusive,
+    Private,
+    Batch,
+    Dynamic,
+}
+
+impl ConfigEditMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Exclusive => "exclusive",
+            Self::Private => "private",
+            Self::Batch => "batch",
+            Self::Dynamic => "dynamic",
+        }
+    }
+}
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_session_id() -> u64 {
+    NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CliMode {
@@ -33,6 +63,12 @@ fn default_true() -> bool {
 pub struct CliSession {
     pub user: String,
     pub mode: CliMode,
+    #[serde(default = "next_session_id")]
+    pub session_id: u64,
+    #[serde(default)]
+    pub config_mode: ConfigEditMode,
+    #[serde(default)]
+    pub private_candidate: Option<ConfigNode>,
     #[serde(default)]
     pub loading_set: bool,
     #[serde(default)]
@@ -60,6 +96,9 @@ impl Default for CliSession {
         Self {
             user: "lab".to_string(),
             mode: CliMode::Operational,
+            session_id: next_session_id(),
+            config_mode: ConfigEditMode::Shared,
+            private_candidate: None,
             loading_set: false,
             loading_override: false,
             screen_length: 24,
@@ -328,6 +367,60 @@ fn has_any_protected(node: &ConfigNode) -> bool {
     node.children.values().any(has_any_protected)
 }
 
+fn effective_candidate<'a>(junos: &'a JunosConfigState, session: &'a CliSession) -> &'a ConfigNode {
+    if session.config_mode == ConfigEditMode::Private {
+        session.private_candidate.as_ref().unwrap_or(&junos.active)
+    } else {
+        &junos.candidate
+    }
+}
+
+fn effective_candidate_mut<'a>(
+    junos: &'a mut JunosConfigState,
+    session: &'a mut CliSession,
+) -> &'a mut ConfigNode {
+    if session.config_mode == ConfigEditMode::Private {
+        session
+            .private_candidate
+            .get_or_insert_with(|| junos.active.clone())
+    } else {
+        &mut junos.candidate
+    }
+}
+
+fn release_session_config_state(
+    junos: &mut JunosConfigState,
+    session: &mut CliSession,
+) -> bool {
+    junos
+        .active_editors
+        .retain(|(sid, _, _)| *sid != session.session_id);
+    if junos
+        .exclusive_lock
+        .as_ref()
+        .is_some_and(|(sid, _)| *sid == session.session_id)
+    {
+        junos.exclusive_lock = None;
+    }
+    let discarded = match session.config_mode {
+        ConfigEditMode::Exclusive => {
+            let changed = junos.has_uncommitted_changes();
+            if changed {
+                junos.candidate = junos.active.clone();
+            }
+            changed
+        }
+        ConfigEditMode::Private => session
+            .private_candidate
+            .take()
+            .is_some_and(|priv_cand| priv_cand != junos.active),
+        ConfigEditMode::Shared | ConfigEditMode::Batch | ConfigEditMode::Dynamic => false,
+    };
+    session.config_mode = ConfigEditMode::Shared;
+    session.private_candidate = None;
+    discarded
+}
+
 fn load_hierarchical_block(
     topo: &mut Topology,
     dev_id: DeviceId,
@@ -346,13 +439,15 @@ fn load_hierarchical_block(
         return CliOutput::err("error: device does not run Junos OS");
     };
 
-    if session.loading_override {
-        if has_any_protected(&junos.candidate) {
+    let is_override = session.loading_override;
+    let cand = effective_candidate_mut(junos, session);
+    if is_override {
+        if has_any_protected(cand) {
             return CliOutput::err("error: cannot override protected configuration");
         }
-        junos.candidate = ConfigNode::new();
+        *cand = ConfigNode::new();
     }
-    apply_parsed_hierarchical_stmts(&mut junos.candidate, stmts);
+    apply_parsed_hierarchical_stmts(cand, stmts);
     if saw_eof {
         session.loading_set = false;
         session.loading_override = false;
@@ -656,7 +751,7 @@ fn execute_single_cli_line(
 fn apply_load_set_statement(
     topo: &mut Topology,
     dev_id: DeviceId,
-    session: &CliSession,
+    session: &mut CliSession,
     trimmed: &str,
 ) -> CliOutput {
     if trimmed.starts_with('#') {
@@ -673,44 +768,45 @@ fn apply_load_set_statement(
         return CliOutput::err("error: device does not run Junos OS");
     };
     let edit_path = match &session.mode {
-        CliMode::Configuration { edit_path } => edit_path.as_slice(),
-        CliMode::Operational => &[],
+        CliMode::Configuration { edit_path } => edit_path.clone(),
+        CliMode::Operational => Vec::new(),
     };
+    let cand = effective_candidate_mut(junos, session);
     let first = tokens[0].to_ascii_lowercase();
     if first == "set" && tokens.len() > 1 {
-        let mut full = edit_path.to_vec();
+        let mut full = edit_path;
         full.extend(tokens[1..].iter().cloned());
-        if junos.candidate.would_clobber_protected(&full) {
+        if cand.would_clobber_protected(&full) {
             return CliOutput::err("error: statement is protected");
         }
-        junos.candidate.set(&full);
+        cand.set(&full);
         return CliOutput::ok("");
     }
     if first == "delete" && tokens.len() > 1 {
-        let mut full = edit_path.to_vec();
+        let mut full = edit_path;
         full.extend(tokens[1..].iter().cloned());
-        if junos.candidate.is_path_or_descendant_protected(&full) {
+        if cand.is_path_or_descendant_protected(&full) {
             return CliOutput::err("error: statement is protected");
         }
-        junos.candidate.delete(&full);
+        cand.delete(&full);
         return CliOutput::ok("");
     }
     if first == "deactivate" && tokens.len() > 1 {
-        let mut full = edit_path.to_vec();
+        let mut full = edit_path;
         full.extend(tokens[1..].iter().cloned());
-        if junos.candidate.is_path_or_descendant_protected(&full) {
+        if cand.is_path_or_descendant_protected(&full) {
             return CliOutput::err("error: statement is protected");
         }
-        junos.candidate.set_active(&full, false);
+        cand.set_active(&full, false);
         return CliOutput::ok("");
     }
     if first == "activate" && tokens.len() > 1 {
-        let mut full = edit_path.to_vec();
+        let mut full = edit_path;
         full.extend(tokens[1..].iter().cloned());
-        if junos.candidate.is_path_or_descendant_protected(&full) {
+        if cand.is_path_or_descendant_protected(&full) {
             return CliOutput::err("error: statement is protected");
         }
-        junos.candidate.set_active(&full, true);
+        cand.set_active(&full, true);
         return CliOutput::ok("");
     }
     CliOutput::err(syntax_caret(&tokens, 0, "expected set/delete/activate/deactivate"))
@@ -764,16 +860,146 @@ fn execute_operational(
 
     match resolved {
         "configure" | "edit" => {
+            const CFG_MODES: &[&str] = &["batch", "dynamic", "exclusive", "private"];
+            let mut saw_exclusive = false;
+            let mut saw_private = false;
+            let mut saw_batch = false;
+            let mut saw_dynamic = false;
+            for (idx, arg) in tokens.iter().enumerate().skip(1) {
+                let low = arg.to_ascii_lowercase();
+                let m = match resolve_command_name(&low, CFG_MODES) {
+                    Ok(v) => v,
+                    Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+                    Err(_) => {
+                        return CliOutput::err(syntax_caret(
+                            tokens,
+                            idx,
+                            "unknown configuration mode",
+                        ));
+                    }
+                };
+                match m {
+                    "exclusive" => {
+                        if saw_exclusive {
+                            return CliOutput::err(syntax_caret(
+                                tokens,
+                                idx,
+                                "duplicate 'exclusive' option",
+                            ));
+                        }
+                        saw_exclusive = true;
+                    }
+                    "private" => {
+                        if saw_private {
+                            return CliOutput::err(syntax_caret(
+                                tokens,
+                                idx,
+                                "duplicate 'private' option",
+                            ));
+                        }
+                        saw_private = true;
+                    }
+                    "batch" => {
+                        if saw_batch {
+                            return CliOutput::err(syntax_caret(tokens, idx, "duplicate 'batch' option"));
+                        }
+                        saw_batch = true;
+                    }
+                    "dynamic" => {
+                        if saw_dynamic {
+                            return CliOutput::err(syntax_caret(
+                                tokens,
+                                idx,
+                                "duplicate 'dynamic' option",
+                            ));
+                        }
+                        saw_dynamic = true;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if saw_exclusive && saw_private {
+                return CliOutput::err("error: 'exclusive' and 'private' cannot be combined");
+            }
+            if (saw_exclusive || saw_private) && saw_dynamic {
+                return CliOutput::err("error: 'dynamic' cannot be combined with 'exclusive' or 'private'");
+            }
+            let target_mode = if saw_exclusive {
+                ConfigEditMode::Exclusive
+            } else if saw_private {
+                ConfigEditMode::Private
+            } else if saw_dynamic {
+                ConfigEditMode::Dynamic
+            } else if saw_batch {
+                ConfigEditMode::Batch
+            } else {
+                ConfigEditMode::Shared
+            };
+
+            if let Some(junos) = topo.devices.get_mut(&dev_id).and_then(|d| d.junos.as_mut()) {
+                if let Some((holder_sid, holder_user)) = &junos.exclusive_lock {
+                    if *holder_sid != session.session_id {
+                        return CliOutput::err(format!(
+                            "error: configuration database locked by user '{holder_user}' (exclusive mode)"
+                        ));
+                    }
+                }
+                if target_mode == ConfigEditMode::Exclusive {
+                    if junos.has_uncommitted_changes() {
+                        return CliOutput::err(
+                            "error: configuration database modified\nUncommitted changes remain in shared candidate; commit or rollback before using 'configure exclusive'.",
+                        );
+                    }
+                    if junos
+                        .active_editors
+                        .iter()
+                        .any(|(sid, _, _)| *sid != session.session_id)
+                    {
+                        return CliOutput::err(
+                            "error: configuration database is currently being edited by another user",
+                        );
+                    }
+                    junos.exclusive_lock = Some((session.session_id, session.user.clone()));
+                } else if junos
+                    .exclusive_lock
+                    .as_ref()
+                    .is_some_and(|(sid, _)| *sid == session.session_id)
+                {
+                    junos.exclusive_lock = None;
+                }
+
+                if target_mode == ConfigEditMode::Private {
+                    session.private_candidate = Some(junos.active.clone());
+                } else {
+                    session.private_candidate = None;
+                }
+
+                junos
+                    .active_editors
+                    .retain(|(sid, _, _)| *sid != session.session_id);
+                junos.active_editors.push((
+                    session.session_id,
+                    session.user.clone(),
+                    target_mode.label().to_string(),
+                ));
+            }
+            session.config_mode = target_mode;
             session.mode = CliMode::Configuration {
                 edit_path: Vec::new(),
             };
-            CliOutput::ok("Entering configuration mode\n[edit]")
+            if matches!(target_mode, ConfigEditMode::Exclusive | ConfigEditMode::Private) {
+                CliOutput::ok(
+                    "warning: uncommitted changes will be discarded on exit\nEntering configuration mode\n[edit]",
+                )
+            } else {
+                CliOutput::ok("Entering configuration mode\n[edit]")
+            }
         }
         "exit" | "quit" => CliOutput::ok("Session remains open in operational mode."),
         "help" => CliOutput::ok(
             [
                 "Operational mode commands:",
-                "  configure                               Enter configuration mode",
+                "  configure [exclusive | private]         Enter configuration mode",
                 "  show version                            Display Junos OS & SKU info",
                 "  show configuration [| display set]      Display active configuration",
                 "  show interfaces [terse|brief|detail|descriptions|media]",
@@ -2107,6 +2333,10 @@ fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> 
             dev.security.flow_sessions.clear();
             dev.security.dnat_reverse.clear();
             dev.security.security_logs.clear();
+            if let Some(j) = &mut dev.junos {
+                j.exclusive_lock = None;
+                j.active_editors.clear();
+            }
             apply_junos_config(dev);
         }
         topo.recompute_link_states();
@@ -2251,14 +2481,28 @@ fn execute_configuration(
 
     match resolved_cmd {
         "exit" | "quit" => {
-            let has_uncommitted = topo
-                .devices
-                .get(&dev_id)
-                .and_then(|d| d.junos.as_ref())
-                .is_some_and(|j| j.has_uncommitted_changes());
             if edit_path.is_empty() {
+                let is_ephemeral = matches!(
+                    session.config_mode,
+                    ConfigEditMode::Exclusive | ConfigEditMode::Private
+                );
+                let had_shared_changes = topo
+                    .devices
+                    .get(&dev_id)
+                    .and_then(|d| d.junos.as_ref())
+                    .is_some_and(|j| j.has_uncommitted_changes());
+                let discarded = topo
+                    .devices
+                    .get_mut(&dev_id)
+                    .and_then(|d| d.junos.as_mut())
+                    .is_some_and(|j| release_session_config_state(j, session));
                 session.mode = CliMode::Operational;
-                if has_uncommitted {
+                if is_ephemeral && discarded {
+                    return CliOutput::ok(
+                        "warning: uncommitted changes discarded\nExiting configuration mode",
+                    );
+                }
+                if !is_ephemeral && had_shared_changes {
                     return CliOutput::ok(
                         "Exiting configuration mode (warning: uncommitted changes remain in candidate)",
                     );
@@ -2307,9 +2551,43 @@ fn execute_configuration(
         }
         "status" => {
             let banner = session.edit_banner().unwrap_or_else(|| "[edit]".into());
+            let lines = topo
+                .devices
+                .get(&dev_id)
+                .and_then(|d| d.junos.as_ref())
+                .map(|j| {
+                    if j.active_editors.is_empty() {
+                        vec![format!(
+                            "  {} terminal u0 (pid 1340) [{}]\n      {{master:0}}{}",
+                            session.user,
+                            session.config_mode.label(),
+                            banner
+                        )]
+                    } else {
+                        j.active_editors
+                            .iter()
+                            .map(|(sid, u, mode_lbl)| {
+                                let b = if *sid == session.session_id {
+                                    banner.as_str()
+                                } else {
+                                    "[edit]"
+                                };
+                                format!(
+                                    "  {} terminal u{} (pid {}) [{}]\n      {{master:0}}{}",
+                                    u,
+                                    sid % 100,
+                                    1340 + (*sid % 1000),
+                                    mode_lbl,
+                                    b
+                                )
+                            })
+                            .collect()
+                    }
+                })
+                .unwrap_or_default();
             return CliOutput::ok(format!(
-                "Users currently editing the configuration:\n  {} terminal u0 (pid 1340)\n      {{master:0}}{banner}",
-                session.user
+                "Users currently editing the configuration:\n{}",
+                lines.join("\n")
             ));
         }
         "help" => {
@@ -2356,10 +2634,11 @@ fn execute_configuration(
             }
             let mut full = edit_path.clone();
             full.extend(tokens[1..].iter().cloned());
-            if junos.candidate.would_clobber_protected(&full) {
+            let cand = effective_candidate_mut(junos, session);
+            if cand.would_clobber_protected(&full) {
                 return CliOutput::err("error: statement is protected");
             }
-            junos.candidate.set(&full);
+            cand.set(&full);
             CliOutput::ok("")
         }
         "delete" => {
@@ -2368,10 +2647,11 @@ fn execute_configuration(
             }
             let mut full = edit_path.clone();
             full.extend(tokens[1..].iter().cloned());
-            if junos.candidate.is_path_or_descendant_protected(&full) {
+            let cand = effective_candidate_mut(junos, session);
+            if cand.is_path_or_descendant_protected(&full) {
                 return CliOutput::err("error: statement is protected");
             }
-            if junos.candidate.delete(&full) {
+            if cand.delete(&full) {
                 CliOutput::ok("")
             } else {
                 CliOutput::err("warning: statement not found")
@@ -2383,12 +2663,11 @@ fn execute_configuration(
             }
             let mut full = edit_path.clone();
             full.extend(tokens[2..].iter().cloned());
-            if junos.candidate.is_path_protected(&full)
-                || has_protected_wildcard_match(&junos.candidate, &full)
-            {
+            let cand = effective_candidate_mut(junos, session);
+            if cand.is_path_protected(&full) || has_protected_wildcard_match(cand, &full) {
                 return CliOutput::err("error: cannot delete protected statement");
             }
-            let removed = delete_wildcard_paths(&mut junos.candidate, &full);
+            let removed = delete_wildcard_paths(cand, &full);
             if removed > 0 {
                 CliOutput::ok(format!("matched and deleted {removed} statement(s)"))
             } else {
@@ -2404,14 +2683,15 @@ fn execute_configuration(
             }
             let mut src = edit_path.clone();
             src.extend(tokens[1..to_pos].iter().cloned());
-            if resolved_cmd == "rename" && junos.candidate.is_path_or_descendant_protected(&src) {
+            let cand = effective_candidate_mut(junos, session);
+            if resolved_cmd == "rename" && cand.is_path_or_descendant_protected(&src) {
                 return CliOutput::err("error: statement is protected");
             }
             let rhs = &tokens[to_pos + 1..];
             let res = if resolved_cmd == "copy" {
-                junos.candidate.copy_path(&src, rhs)
+                cand.copy_path(&src, rhs)
             } else {
-                junos.candidate.rename_path(&src, rhs)
+                cand.rename_path(&src, rhs)
             };
             match res {
                 Ok(()) => CliOutput::ok(""),
@@ -2432,7 +2712,8 @@ fn execute_configuration(
             full.extend(tokens[1..rel_pos].iter().cloned());
             let before = tokens[rel_pos].eq_ignore_ascii_case("before");
             let target = &tokens[rel_pos + 1];
-            match junos.candidate.insert_relative(&full, before, target) {
+            let cand = effective_candidate_mut(junos, session);
+            match cand.insert_relative(&full, before, target) {
                 Ok(()) => CliOutput::ok(""),
                 Err(e) => CliOutput::err(e),
             }
@@ -2444,10 +2725,8 @@ fn execute_configuration(
             {
                 return CliOutput::err("Usage: replace pattern <old> with <new>");
             }
-            match junos
-                .candidate
-                .replace_pattern(&edit_path, &tokens[2], &tokens[4])
-            {
+            let cand = effective_candidate_mut(junos, session);
+            match cand.replace_pattern(&edit_path, &tokens[2], &tokens[4]) {
                 Ok(0) => CliOutput::ok("warning: pattern not found"),
                 Ok(n) => CliOutput::ok(format!("replaced {n} occurrence(s)")),
                 Err(e) => CliOutput::err(e),
@@ -2465,7 +2744,8 @@ fn execute_configuration(
                 return CliOutput::err("error: cannot protect root configuration");
             }
             let prot = resolved_cmd == "protect";
-            if junos.candidate.set_protected(&full, prot) {
+            let cand = effective_candidate_mut(junos, session);
+            if cand.set_protected(&full, prot) {
                 CliOutput::ok("")
             } else {
                 CliOutput::err("warning: statement not found")
@@ -2482,11 +2762,12 @@ fn execute_configuration(
             if full.is_empty() {
                 return CliOutput::err("error: cannot deactivate root configuration");
             }
-            if junos.candidate.is_path_or_descendant_protected(&full) {
+            let cand = effective_candidate_mut(junos, session);
+            if cand.is_path_or_descendant_protected(&full) {
                 return CliOutput::err("error: statement is protected");
             }
             let active = resolved_cmd == "activate";
-            if junos.candidate.set_active(&full, active) {
+            if cand.set_active(&full, active) {
                 CliOutput::ok("")
             } else {
                 CliOutput::err("warning: statement not found")
@@ -2499,7 +2780,8 @@ fn execute_configuration(
             let mut full = edit_path.clone();
             full.extend(tokens[1..tokens.len() - 1].iter().cloned());
             let text = tokens[tokens.len() - 1].clone();
-            if junos.candidate.annotate(&full, text) {
+            let cand = effective_candidate_mut(junos, session);
+            if cand.annotate(&full, text) {
                 CliOutput::ok("")
             } else {
                 CliOutput::err("warning: statement not found")
@@ -2508,11 +2790,12 @@ fn execute_configuration(
         "load" => {
             let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
             if matches_prefix(&sub, "factory-default") {
-                if has_any_protected(&junos.candidate) {
+                let def = JunosConfigState::new_default(&dev_name, dev_kind, os_mode);
+                let cand = effective_candidate_mut(junos, session);
+                if has_any_protected(cand) {
                     return CliOutput::err("error: cannot override protected configuration");
                 }
-                let def = JunosConfigState::new_default(&dev_name, dev_kind, os_mode);
-                junos.candidate = def.active;
+                *cand = def.active;
                 return CliOutput::ok("load complete");
             }
             let is_set = matches_prefix(&sub, "set");
@@ -2528,7 +2811,7 @@ fn execute_configuration(
             };
             let src_low = src.to_ascii_lowercase();
             if matches_prefix(&src_low, "terminal") || (is_set && matches_prefix(&src_low, "relative")) {
-                if is_override && has_any_protected(&junos.candidate) {
+                if is_override && has_any_protected(effective_candidate(junos, session)) {
                     return CliOutput::err("error: cannot override protected configuration");
                 }
                 session.loading_set = true;
@@ -2541,7 +2824,7 @@ fn execute_configuration(
             let Some(content) = junos.saved_files.get(src).cloned() else {
                 return CliOutput::err(format!("error: file '{src}' not found"));
             };
-            if is_override && has_any_protected(&junos.candidate) {
+            if is_override && has_any_protected(effective_candidate(junos, session)) {
                 return CliOutput::err("error: cannot override protected configuration");
             }
             let lines: Vec<&str> = content
@@ -2552,19 +2835,20 @@ fn execute_configuration(
             let is_hierarchical = lines
                 .iter()
                 .any(|l| l.ends_with('{') || l.ends_with(';') || *l == "}");
+            let cand = effective_candidate_mut(junos, session);
             if is_hierarchical {
                 let (stmts, _) = match parse_hierarchical_lines(&lines) {
                     Ok(v) => v,
                     Err(e) => return CliOutput::err(e),
                 };
                 if is_override {
-                    junos.candidate = ConfigNode::new();
+                    *cand = ConfigNode::new();
                 }
-                apply_parsed_hierarchical_stmts(&mut junos.candidate, stmts);
+                apply_parsed_hierarchical_stmts(cand, stmts);
                 return CliOutput::ok("load complete");
             }
             if is_override {
-                junos.candidate = ConfigNode::new();
+                *cand = ConfigNode::new();
             }
             for line in lines {
                 if line.starts_with('#') {
@@ -2576,22 +2860,22 @@ fn execute_configuration(
                 }
                 let op = ltoks[0].to_ascii_lowercase();
                 if op == "set" && ltoks.len() > 1 {
-                    if !junos.candidate.would_clobber_protected(&ltoks[1..]) {
-                        junos.candidate.set(&ltoks[1..]);
+                    if !cand.would_clobber_protected(&ltoks[1..]) {
+                        cand.set(&ltoks[1..]);
                     }
                 } else if op == "delete" && ltoks.len() > 1 {
-                    if !junos.candidate.is_path_or_descendant_protected(&ltoks[1..]) {
-                        junos.candidate.delete(&ltoks[1..]);
+                    if !cand.is_path_or_descendant_protected(&ltoks[1..]) {
+                        cand.delete(&ltoks[1..]);
                     }
                 } else if op == "deactivate" && ltoks.len() > 1 {
-                    if !junos.candidate.is_path_or_descendant_protected(&ltoks[1..]) {
-                        junos.candidate.set_active(&ltoks[1..], false);
+                    if !cand.is_path_or_descendant_protected(&ltoks[1..]) {
+                        cand.set_active(&ltoks[1..], false);
                     }
                 } else if op == "activate"
                     && ltoks.len() > 1
-                    && !junos.candidate.is_path_or_descendant_protected(&ltoks[1..])
+                    && !cand.is_path_or_descendant_protected(&ltoks[1..])
                 {
-                    junos.candidate.set_active(&ltoks[1..], true);
+                    cand.set_active(&ltoks[1..], true);
                 }
             }
             CliOutput::ok("load complete")
@@ -2600,10 +2884,10 @@ fn execute_configuration(
             let Some(target) = tokens.get(1) else {
                 return CliOutput::err("Usage: save <terminal | filename>");
             };
+            let body = effective_candidate(junos, session).render_hierarchical(&[]);
             if matches_prefix(&target.to_ascii_lowercase(), "terminal") {
-                CliOutput::ok(junos.candidate.render_hierarchical(&[]))
+                CliOutput::ok(body)
             } else {
-                let body = junos.candidate.render_hierarchical(&[]);
                 let line_count = body.lines().count();
                 junos.saved_files.insert(target.clone(), body);
                 CliOutput::ok(format!(
@@ -2614,25 +2898,26 @@ fn execute_configuration(
         "show" => {
             let mut path = edit_path.clone();
             path.extend(tokens[1..].iter().cloned());
+            let cand = effective_candidate(junos, session);
             if let Some(stages) = pipe_stages {
                 if let Some(PipeStage::Compare(rb_idx)) = stages.iter().find(|s| matches!(s, PipeStage::Compare(_))) {
                     let idx = rb_idx.unwrap_or(0);
                     let diff = if idx == 0 {
                         if path.is_empty() {
-                            junos.diff_candidate_vs_active()
+                            diff_configs(&junos.active, cand)
                         } else {
                             let empty = ConfigNode::default();
                             let a = junos.active.get_path(&path).unwrap_or(&empty);
-                            let c = junos.candidate.get_path(&path).unwrap_or(&empty);
+                            let c = cand.get_path(&path).unwrap_or(&empty);
                             diff_configs(a, c)
                         }
                     } else if let Some(entry) = junos.rollbacks.get(idx - 1) {
                         if path.is_empty() {
-                            diff_configs(&entry.config, &junos.candidate)
+                            diff_configs(&entry.config, cand)
                         } else {
                             let empty = ConfigNode::default();
                             let a = entry.config.get_path(&path).unwrap_or(&empty);
-                            let c = junos.candidate.get_path(&path).unwrap_or(&empty);
+                            let c = cand.get_path(&path).unwrap_or(&empty);
                             diff_configs(a, c)
                         }
                     } else {
@@ -2646,8 +2931,8 @@ fn execute_configuration(
                 }
                 if stages.iter().any(|s| matches!(s, PipeStage::DisplaySet)) {
                     let lines = if path.is_empty() {
-                        junos.candidate.render_set(&[])
-                    } else if let Some(sub) = junos.candidate.get_path(&path) {
+                        cand.render_set(&[])
+                    } else if let Some(sub) = cand.get_path(&path) {
                         sub.render_set(&path)
                     } else {
                         Vec::new()
@@ -2655,7 +2940,7 @@ fn execute_configuration(
                     return CliOutput::ok(lines.join("\n"));
                 }
                 if stages.iter().any(|s| matches!(s, PipeStage::DisplayXml)) {
-                    let xml = junos.candidate.render_xml(&path);
+                    let xml = cand.render_xml(&path);
                     return CliOutput::ok(if xml.is_empty() {
                         "<configuration/>".into()
                     } else {
@@ -2663,7 +2948,7 @@ fn execute_configuration(
                     });
                 }
                 if stages.iter().any(|s| matches!(s, PipeStage::DisplayInheritance)) {
-                    let text = junos.candidate.render_with_inheritance(&path);
+                    let text = cand.render_with_inheritance(&path);
                     return CliOutput::ok(if text.is_empty() {
                         "## Empty".into()
                     } else {
@@ -2671,7 +2956,7 @@ fn execute_configuration(
                     });
                 }
             }
-            let text = junos.candidate.render_hierarchical(&path);
+            let text = cand.render_hierarchical(&path);
             CliOutput::ok(if text.is_empty() {
                 "## Empty".into()
             } else {
@@ -2681,19 +2966,31 @@ fn execute_configuration(
         "rollback" => {
             if let Some(arg) = tokens.get(1) {
                 if matches_prefix(&arg.to_ascii_lowercase(), "rescue") {
-                    if let Some(rescue) = &junos.rescue {
-                        junos.candidate = rescue.clone();
-                        return CliOutput::ok("load complete");
-                    }
-                    return CliOutput::err("error: no rescue configuration saved");
+                    let Some(rescue) = junos.rescue.clone() else {
+                        return CliOutput::err("error: no rescue configuration saved");
+                    };
+                    *effective_candidate_mut(junos, session) = rescue;
+                    return CliOutput::ok("load complete");
                 }
                 let Ok(idx) = arg.parse::<usize>() else {
                     return CliOutput::err(syntax_caret(tokens, 1, "invalid rollback number (expected 0..49 or rescue)"));
                 };
+                if session.config_mode == ConfigEditMode::Private {
+                    if idx > 0 {
+                        return CliOutput::err(
+                            "error: 'rollback <1..49>' is not allowed in 'configure private' mode; only 'rollback 0' is permitted",
+                        );
+                    }
+                    session.private_candidate = Some(junos.active.clone());
+                    return CliOutput::ok("load complete");
+                }
                 match junos.rollback(idx) {
                     Ok(msg) => CliOutput::ok(msg),
                     Err(e) => CliOutput::err(e),
                 }
+            } else if session.config_mode == ConfigEditMode::Private {
+                session.private_candidate = Some(junos.active.clone());
+                CliOutput::ok("load complete")
             } else {
                 match junos.rollback(0) {
                     Ok(msg) => CliOutput::ok(msg),
@@ -2773,13 +3070,40 @@ fn execute_configuration(
             }
 
             if is_check {
-                return match junos.commit_check(os_mode, is_switch) {
+                let cand = effective_candidate(junos, session);
+                return match JunosConfigState::commit_check_node(cand, os_mode, is_switch) {
                     Ok(msg) => CliOutput::ok(msg),
                     Err(e) => CliOutput::err(e),
                 };
             }
+            if session.config_mode == ConfigEditMode::Private && confirmed_mins.is_some() {
+                return CliOutput::err(
+                    "error: 'commit confirmed' is not allowed in 'configure private' mode",
+                );
+            }
 
-            match junos.commit(os_mode, is_switch, &session.user, comment) {
+            let commit_res = if session.config_mode == ConfigEditMode::Private {
+                let priv_cand = session
+                    .private_candidate
+                    .clone()
+                    .unwrap_or_else(|| junos.active.clone());
+                let res = junos.commit_node(
+                    &priv_cand,
+                    os_mode,
+                    is_switch,
+                    &session.user,
+                    comment,
+                    true,
+                );
+                if res.is_ok() {
+                    session.private_candidate = Some(junos.active.clone());
+                }
+                res
+            } else {
+                junos.commit(os_mode, is_switch, &session.user, comment)
+            };
+
+            match commit_res {
                 Ok(mut msg) => {
                     if let Some(mins) = confirmed_mins {
                         junos.commit_confirmed_remaining = Some(mins * 60);
@@ -2787,12 +3111,13 @@ fn execute_configuration(
                             "commit confirmed will be automatically rolled back in {mins} minutes unless confirmed\ncommit complete"
                         );
                     }
-                    apply_junos_config(dev);
-                    topo.recompute_link_states();
                     if is_and_quit {
+                        let _ = release_session_config_state(junos, session);
                         session.mode = CliMode::Operational;
                         msg.push_str("\nExiting configuration mode");
                     }
+                    apply_junos_config(dev);
+                    topo.recompute_link_states();
                     CliOutput::ok(msg)
                 }
                 Err(e) => CliOutput::err(e),
@@ -3180,6 +3505,15 @@ fn context_candidates(
     match &session.mode {
         CliMode::Operational => operational_candidates(dev, tokens, depth),
         CliMode::Configuration { edit_path } => {
+            if session.config_mode == ConfigEditMode::Private {
+                if let Some(priv_cand) = &session.private_candidate {
+                    let mut dev_view = dev.clone();
+                    if let Some(j) = dev_view.junos.as_mut() {
+                        j.candidate = priv_cand.clone();
+                    }
+                    return configuration_candidates(&dev_view, edit_path, tokens, ends_with_space);
+                }
+            }
             configuration_candidates(dev, edit_path, tokens, ends_with_space)
         }
     }

@@ -775,6 +775,10 @@ pub struct JunosConfigState {
     pub commit_confirmed_remaining: Option<u32>,
     #[serde(default)]
     pub saved_files: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub exclusive_lock: Option<(u64, String)>,
+    #[serde(skip)]
+    pub active_editors: Vec<(u64, String, String)>,
 }
 
 impl JunosConfigState {
@@ -794,6 +798,8 @@ impl JunosConfigState {
             rescue: None,
             commit_confirmed_remaining: None,
             saved_files: BTreeMap::new(),
+            exclusive_lock: None,
+            active_editors: Vec::new(),
         }
     }
 
@@ -806,8 +812,16 @@ impl JunosConfigState {
     }
 
     pub fn validate(&self, os_mode: SwitchOsMode, is_switch: bool) -> Result<(), String> {
+        Self::validate_node(&self.candidate, os_mode, is_switch)
+    }
+
+    pub fn validate_node(
+        node: &ConfigNode,
+        os_mode: SwitchOsMode,
+        is_switch: bool,
+    ) -> Result<(), String> {
         if is_switch {
-            let lines = self.candidate.render_active_set(&[]);
+            let lines = node.render_active_set(&[]);
             for line in &lines {
                 let trimmed = line.trim();
                 if !trimmed.starts_with("set ") {
@@ -888,11 +902,19 @@ impl JunosConfigState {
                 }
             }
         }
-        validate_active_semantics(&self.candidate, is_switch)
+        validate_active_semantics(node, is_switch)
     }
 
     pub fn commit_check(&self, os_mode: SwitchOsMode, is_switch: bool) -> Result<String, String> {
-        self.validate(os_mode, is_switch)?;
+        Self::commit_check_node(&self.candidate, os_mode, is_switch)
+    }
+
+    pub fn commit_check_node(
+        node: &ConfigNode,
+        os_mode: SwitchOsMode,
+        is_switch: bool,
+    ) -> Result<String, String> {
+        Self::validate_node(node, os_mode, is_switch)?;
         Ok("configuration check succeeds".to_string())
     }
 
@@ -903,7 +925,7 @@ impl JunosConfigState {
         user: &str,
         comment: Option<String>,
     ) -> Result<String, String> {
-        self.validate(os_mode, is_switch)?;
+        Self::validate_node(&self.candidate, os_mode, is_switch)?;
         // Confirming an active `commit confirmed` with no further edits simply clears the timer.
         if self.commit_confirmed_remaining.is_some() && !self.has_uncommitted_changes() {
             self.commit_confirmed_remaining = None;
@@ -914,7 +936,33 @@ impl JunosConfigState {
             }
             return Ok("commit complete".to_string());
         }
+        let next_active = self.candidate.clone();
+        self.apply_commit_snapshot(next_active, user, comment, false);
+        Ok("commit complete".to_string())
+    }
 
+    pub fn commit_node(
+        &mut self,
+        node: &ConfigNode,
+        os_mode: SwitchOsMode,
+        is_switch: bool,
+        user: &str,
+        comment: Option<String>,
+        sync_shared_if_clean: bool,
+    ) -> Result<String, String> {
+        Self::validate_node(node, os_mode, is_switch)?;
+        self.apply_commit_snapshot(node.clone(), user, comment, sync_shared_if_clean);
+        Ok("commit complete".to_string())
+    }
+
+    fn apply_commit_snapshot(
+        &mut self,
+        next_active: ConfigNode,
+        user: &str,
+        comment: Option<String>,
+        sync_shared_if_clean: bool,
+    ) {
+        let sync_shared = sync_shared_if_clean && !self.has_uncommitted_changes();
         let prev_meta = self.active_commit.as_ref();
         let prev_entry = RollbackEntry {
             timestamp: prev_meta
@@ -930,7 +978,10 @@ impl JunosConfigState {
         if self.rollbacks.len() > 49 {
             self.rollbacks.truncate(49);
         }
-        self.active = self.candidate.clone();
+        self.active = next_active;
+        if sync_shared {
+            self.candidate = self.active.clone();
+        }
         self.active_commit = Some(RollbackEntry {
             timestamp: format!("commit #{}", self.rollbacks.len()),
             user: user.to_string(),
@@ -938,7 +989,6 @@ impl JunosConfigState {
             config: self.active.clone(),
         });
         self.commit_confirmed_remaining = None;
-        Ok("commit complete".to_string())
     }
 
     pub fn rollback(&mut self, index: usize) -> Result<String, String> {

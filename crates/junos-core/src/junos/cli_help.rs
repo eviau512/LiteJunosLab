@@ -580,6 +580,67 @@ pub fn operational_candidates(
             }
             opts
         }
+        "configure" | "edit" => {
+            if depth == 1 {
+                return vec![
+                    opt("[Enter]", "Execute this command"),
+                    opt("batch", "Work in batch mode (commit happens in batch)"),
+                    opt("dynamic", "Work in dynamic database"),
+                    opt(
+                        "exclusive",
+                        "Obtain exclusive lock (other users cannot make changes)",
+                    ),
+                    opt(
+                        "private",
+                        "Work in private database (other's changes do not show)",
+                    ),
+                ];
+            }
+            let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            if depth == 2 && matches_prefix(&sub, "exclusive") {
+                return vec![
+                    opt("[Enter]", "Execute this command"),
+                    opt("batch", "Work in batch mode (commit happens in batch)"),
+                    opt("dynamic", "Work in dynamic database"),
+                    opt(
+                        "private",
+                        "Work in private database (other's changes do not show)",
+                    ),
+                ];
+            }
+            if depth == 2 && matches_prefix(&sub, "private") {
+                return vec![
+                    opt("[Enter]", "Execute this command"),
+                    opt(
+                        "exclusive",
+                        "Obtain exclusive lock (other users cannot make changes)",
+                    ),
+                ];
+            }
+            if depth == 2 && (matches_prefix(&sub, "batch") || matches_prefix(&sub, "dynamic")) {
+                return vec![opt("[Enter]", "Execute this command")];
+            }
+            Vec::new()
+        }
+        "help" => {
+            if depth == 1 {
+                return vec![
+                    opt("[Enter]", "Execute this command"),
+                    opt("apropos", "Find help information about a topic"),
+                    opt("reference", "Reference material"),
+                    opt("syslog", "System log error messages"),
+                    opt("tip", "Tip for the day"),
+                    opt("topic", "Help for high level topics"),
+                ];
+            }
+            Vec::new()
+        }
+        "quit" | "exit" => {
+            if depth == 1 {
+                return vec![opt("[Enter]", "Execute this command")];
+            }
+            Vec::new()
+        }
         _ => Vec::new(),
     }
 }

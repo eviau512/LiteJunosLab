@@ -2282,3 +2282,149 @@ fn test_round4_static_nat_outbound_precedence_and_nat_help_parity() {
         );
     }
 }
+
+#[test]
+fn test_configure_shared_exclusive_private_modes_and_op_help() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let peer = topo.add_device(DeviceKind::Pc, [100.0, 0.0]);
+    let _ = topo.connect(r1, "ge-0/0/0", peer, "eth0");
+
+    let mut s1 = CliSession {
+        user: "alice".into(),
+        ..Default::default()
+    };
+    let mut s2 = CliSession {
+        user: "bob".into(),
+        ..Default::default()
+    };
+
+    // 1. Operational `?` trees match live SRX300 COM10 capture
+    let keys_for = |q: &str, sess: &CliSession| -> Vec<String> {
+        help_cli(topo.devices.get(&r1).unwrap(), sess, q)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    let cfg_keys = keys_for("configure ", &s1);
+    assert_eq!(
+        cfg_keys,
+        vec!["[Enter]", "batch", "dynamic", "exclusive", "private"]
+    );
+    assert_eq!(
+        keys_for("configure exclusive ", &s1),
+        vec!["[Enter]", "batch", "dynamic", "private"]
+    );
+    assert_eq!(
+        keys_for("configure private ", &s1),
+        vec!["[Enter]", "exclusive"]
+    );
+    assert_eq!(
+        keys_for("edit ", &s1),
+        vec!["[Enter]", "batch", "dynamic", "exclusive", "private"]
+    );
+    assert_eq!(
+        keys_for("help ", &s1),
+        vec!["[Enter]", "apropos", "reference", "syslog", "tip", "topic"]
+    );
+    assert_eq!(keys_for("quit ", &s1), vec!["[Enter]"]);
+
+    // 2. Reject invalid / conflicting configure flags
+    let bad = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "configure bogus");
+    assert!(bad.is_error, "{}", bad.text);
+    let combo = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "configure exclusive private");
+    assert!(combo.is_error && combo.text.contains("cannot be combined"), "{}", combo.text);
+
+    // 3. Configure exclusive blocks when shared candidate has uncommitted changes
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s2, "configure").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s2, "set system host-name UNCOMMITTED").is_error);
+    let blk_dirty = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "configure exclusive");
+    assert!(blk_dirty.is_error && blk_dirty.text.contains("Uncommitted changes"), "{}", blk_dirty.text);
+
+    // Rollback & exit shared editor so exclusive can acquire lock cleanly
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s2, "rollback 0").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s2, "exit").is_error);
+
+    let excl_enter = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "configure exclusive");
+    assert!(!excl_enter.is_error && excl_enter.text.contains("discarded on exit"), "{}", excl_enter.text);
+    let st_excl = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "status");
+    assert!(st_excl.text.contains("alice") && st_excl.text.contains("exclusive"), "{}", st_excl.text);
+
+    // Lock blocks second session across all configure modes
+    for mode_cmd in ["configure", "configure exclusive", "configure private"] {
+        let blocked = execute_cli_line(&mut topo, &mut engine, r1, &mut s2, mode_cmd);
+        assert!(blocked.is_error && blocked.text.contains("locked by user 'alice'"), "{}", blocked.text);
+    }
+
+    // Exclusive exit without commit discards uncommitted changes and releases lock
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "set system host-name TEMP_EXCL").is_error);
+    let exit_excl = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "exit");
+    assert!(
+        !exit_excl.is_error && exit_excl.text.contains("uncommitted changes discarded"),
+        "{}",
+        exit_excl.text
+    );
+    assert!(!topo.devices[&r1]
+        .junos
+        .as_ref()
+        .unwrap()
+        .candidate
+        .render_set(&[])
+        .join("\n")
+        .contains("TEMP_EXCL"));
+
+    // Exclusive commit and-quit applies changes and releases lock
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "configure exclusive").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "set system host-name EXCL_DONE").is_error);
+    let caq = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "commit and-quit");
+    assert!(!caq.is_error && caq.text.contains("Exiting configuration mode"), "{}", caq.text);
+    assert_eq!(topo.devices[&r1].name, "EXCL_DONE");
+
+    // 4. Configure private isolates edits from shared candidate & enforces private restrictions
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s2, "configure").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s2, "set system domain-name shared.local").is_error);
+
+    let priv_enter = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "configure private");
+    assert!(!priv_enter.is_error && priv_enter.text.contains("discarded on exit"), "{}", priv_enter.text);
+    let st_priv = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "status");
+    assert!(st_priv.text.contains("private") && st_priv.text.contains("shared"), "{}", st_priv.text);
+
+    // Private session does not see shared uncommitted changes, and shared does not see private edits
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "set interfaces ge-0/0/0 unit 0 family inet address 10.44.0.1/24").is_error);
+    let priv_cmp = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "show | compare");
+    assert!(priv_cmp.text.contains("10.44.0.1/24") && !priv_cmp.text.contains("shared.local"), "{}", priv_cmp.text);
+    let shared_cmp = execute_cli_line(&mut topo, &mut engine, r1, &mut s2, "show | compare");
+    assert!(shared_cmp.text.contains("shared.local") && !shared_cmp.text.contains("10.44.0.1/24"), "{}", shared_cmp.text);
+
+    // Private mode forbids commit confirmed & rollback > 0, allows rollback 0
+    let cc_priv = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "commit confirmed 5");
+    assert!(cc_priv.is_error && cc_priv.text.contains("not allowed in 'configure private'"), "{}", cc_priv.text);
+    let rb1_priv = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "rollback 1");
+    assert!(rb1_priv.is_error && rb1_priv.text.contains("not allowed in 'configure private'"), "{}", rb1_priv.text);
+
+    // Private exit discards uncommitted private edits cleanly
+    let priv_exit = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "exit");
+    assert!(
+        !priv_exit.is_error && priv_exit.text.contains("uncommitted changes discarded"),
+        "{}",
+        priv_exit.text
+    );
+    assert!(topo.devices[&r1].interfaces["ge-0/0/0"].ipv4.is_empty());
+
+    // Private commit applies ONLY private edits cleanly without committing shared session's uncommitted domain-name
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "configure private").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "set interfaces ge-0/0/0 unit 0 family inet address 10.44.0.1/24").is_error);
+    let priv_commit = execute_cli_line(&mut topo, &mut engine, r1, &mut s1, "commit and-quit");
+    assert!(!priv_commit.is_error, "{}", priv_commit.text);
+    assert_eq!(
+        topo.devices[&r1].interfaces["ge-0/0/0"]
+            .ipv4
+            .first()
+            .map(|c| c.to_string())
+            .as_deref(),
+        Some("10.44.0.1/24")
+    );
+    let active_set = topo.devices[&r1].junos.as_ref().unwrap().active.render_set(&[]).join("\n");
+    assert!(!active_set.contains("shared.local"), "private commit must not commit shared edits");
+}
