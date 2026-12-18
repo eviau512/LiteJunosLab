@@ -180,7 +180,108 @@ impl ConfigNode {
         )
     }
 
+    fn split_attr_tail(
+        prefix: &[String],
+        tail: &[String],
+        attr_keys: &[&str],
+    ) -> Option<Vec<Vec<String>>> {
+        let mut slices: Vec<&[String]> = Vec::new();
+        let mut start: Option<usize> = None;
+        let mut in_bracket = false;
+        for (idx, tok) in tail.iter().enumerate() {
+            if tok == "[" {
+                in_bracket = true;
+                continue;
+            }
+            if tok == "]" {
+                in_bracket = false;
+                continue;
+            }
+            if !in_bracket && attr_keys.contains(&tok.as_str()) {
+                if let Some(prev) = start {
+                    if idx > prev {
+                        slices.push(&tail[prev..idx]);
+                    }
+                }
+                start = Some(idx);
+            }
+        }
+        if let Some(prev) = start {
+            if prev < tail.len() {
+                slices.push(&tail[prev..]);
+            }
+        }
+        if slices.len() >= 2 {
+            Some(
+                slices
+                    .into_iter()
+                    .map(|s| {
+                        let mut v = Vec::with_capacity(prefix.len() + s.len());
+                        v.extend_from_slice(prefix);
+                        v.extend_from_slice(s);
+                        v
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn split_compound_set_tokens(tokens: &[String]) -> Option<Vec<Vec<String>>> {
+        if let Some(m_idx) = tokens.iter().position(|t| t == "match") {
+            if tokens.first().map(String::as_str) == Some("security") && m_idx + 2 < tokens.len()
+            {
+                if let Some(parts) = Self::split_attr_tail(
+                    &tokens[..=m_idx],
+                    &tokens[m_idx + 1..],
+                    &[
+                        "source-address",
+                        "destination-address",
+                        "application",
+                        "source-port",
+                        "destination-port",
+                        "protocol",
+                        "from-zone",
+                        "to-zone",
+                    ],
+                ) {
+                    return Some(parts);
+                }
+            }
+        }
+        if tokens.first().map(String::as_str) == Some("applications")
+            && tokens.get(1).map(String::as_str) == Some("application")
+            && tokens.len() > 4
+        {
+            let prefix_end = if tokens.get(3).map(String::as_str) == Some("term")
+                && tokens.len() > 6
+            {
+                5
+            } else {
+                3
+            };
+            return Self::split_attr_tail(
+                &tokens[..prefix_end],
+                &tokens[prefix_end..],
+                &[
+                    "protocol",
+                    "destination-port",
+                    "source-port",
+                    "icmp-type",
+                    "icmp-code",
+                    "inactivity-timeout",
+                    "description",
+                ],
+            );
+        }
+        None
+    }
+
     pub fn would_clobber_protected(&self, tokens: &[String]) -> bool {
+        if let Some(parts) = Self::split_compound_set_tokens(tokens) {
+            return parts.iter().any(|p| self.would_clobber_protected(p));
+        }
         if self.is_path_protected(tokens) {
             return true;
         }
@@ -220,6 +321,12 @@ impl ConfigNode {
 
     pub fn set(&mut self, tokens: &[String]) {
         if tokens.is_empty() || self.would_clobber_protected(tokens) {
+            return;
+        }
+        if let Some(parts) = Self::split_compound_set_tokens(tokens) {
+            for part in parts {
+                self.set(&part);
+            }
             return;
         }
         let mut cur = self;

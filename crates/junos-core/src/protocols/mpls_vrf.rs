@@ -2,13 +2,28 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::Ipv4Addr;
 
-use crate::model::{Device, DeviceId, Ipv4Cidr, RouteNextHop, Topology};
+use crate::model::{Device, DeviceId, Ipv4Cidr, MacAddr, RouteNextHop, Topology};
 use crate::protocols::ospf::discover_l2_peers_v4;
 use crate::protocols::types::{
     DynamicRoute, InstanceType, MplsAction, MplsLfibEntry, RoutingProtocol,
 };
 
 pub fn recompute_vrrp(topo: &mut Topology) {
+    // Snapshot prior VRRP master/IP state so we can flush stale switch MACs on failover.
+    let prev_state: BTreeMap<(DeviceId, String, u8), (bool, Ipv4Addr, MacAddr)> = topo
+        .devices
+        .iter()
+        .flat_map(|(&did, dev)| {
+            dev.vrrp_groups.iter().map(move |v| {
+                (
+                    (did, v.interface.clone(), v.group_id),
+                    (v.is_master, v.master_ip, v.virtual_mac),
+                )
+            })
+        })
+        .collect();
+    let mut changed_vmacs: BTreeSet<MacAddr> = BTreeSet::new();
+
     // Collect all interface VRRP groups per (device, interface)
     let mut all_groups: Vec<(DeviceId, String, u8, Ipv4Addr, u8, Ipv4Addr)> = Vec::new();
     let mut down_groups: Vec<(DeviceId, String, u8)> = Vec::new();
@@ -44,10 +59,21 @@ pub fn recompute_vrrp(topo: &mut Topology) {
             {
                 v.is_master = false;
                 v.master_ip = Ipv4Addr::UNSPECIFIED;
+                if prev_state
+                    .get(&(did, ifn, gid))
+                    .is_some_and(|&(was_m, old_ip, _)| was_m || old_ip != Ipv4Addr::UNSPECIFIED)
+                {
+                    changed_vmacs.insert(v.virtual_mac);
+                }
             }
         }
     }
     if all_groups.is_empty() {
+        if !changed_vmacs.is_empty() {
+            for dev in topo.devices.values_mut() {
+                dev.mac_table.retain(|(_, mac), _| !changed_vmacs.contains(mac));
+            }
+        }
         return;
     }
 
@@ -80,7 +106,19 @@ pub fn recompute_vrrp(topo: &mut Topology) {
             {
                 v.is_master = is_master;
                 v.master_ip = master_ip;
+                if prev_state
+                    .get(&(did, ifn, gid))
+                    .is_none_or(|&(was_m, old_ip, _)| was_m != is_master || old_ip != master_ip)
+                {
+                    changed_vmacs.insert(v.virtual_mac);
+                }
             }
+        }
+    }
+
+    if !changed_vmacs.is_empty() {
+        for dev in topo.devices.values_mut() {
+            dev.mac_table.retain(|(_, mac), _| !changed_vmacs.contains(mac));
         }
     }
 }

@@ -11,7 +11,7 @@ use crate::junos::config_tree::{apply_junos_config, diff_configs, ConfigNode, Ju
 use crate::model::{Device, DeviceId, Ipv4Cidr, Topology};
 use crate::protocols::firewall_policy::evaluate_export_policy;
 use crate::protocols::recompute_control_plane;
-use crate::protocols::types::NatKind;
+use crate::protocols::types::{NatKind, RoutingProtocol};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ConfigEditMode {
@@ -2237,7 +2237,22 @@ fn execute_test(topo: &Topology, dev_id: DeviceId, tokens: &[String]) -> CliOutp
         if !dev.policy_options.statements.contains_key(pol_name) {
             return CliOutput::err(format!("error: policy '{pol_name}' not found"));
         }
-        let res = evaluate_export_policy(&dev.policy_options, pol_name, cidr, None);
+        let source_proto = if dev
+            .primary_l3_ips()
+            .iter()
+            .any(|(_, c)| c.network_cidr() == cidr)
+        {
+            Some(RoutingProtocol::Direct)
+        } else if dev.static_routes.iter().any(|sr| sr.prefix == cidr) {
+            Some(RoutingProtocol::Static)
+        } else {
+            dev.dynamic_routes
+                .iter()
+                .filter(|r| r.vrf.is_none() && r.prefix == cidr)
+                .min_by_key(|r| r.preference)
+                .map(|r| r.protocol)
+        };
+        let res = evaluate_export_policy(&dev.policy_options, pol_name, cidr, source_proto);
         let verdict = if res.accepted { "Accepted" } else { "Rejected" };
         let mut details = vec![format!(
             "Policy {pol_name}, prefix {cidr}: {verdict}"

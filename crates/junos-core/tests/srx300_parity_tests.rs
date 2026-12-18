@@ -583,7 +583,7 @@ fn test_p0_1_return_nat_ttl_flow_counters_and_snat_dnat_combo() {
 
     // Verify return-path NAT decrements TTL on the return packet (simulation mode hop trace)
     engine.mode = SimMode::Simulation;
-    let _ = engine.run_ping(&mut topo, client, "172.16.0.10".parse().unwrap(), 1);
+    let _ = engine.probe_http(&mut topo, client, "172.16.0.10".parse().unwrap(), 80, "/");
     let mut saw_ttl_dec_return = false;
     let mut steps = 0usize;
     while engine.has_pending_events() && steps < 20 {

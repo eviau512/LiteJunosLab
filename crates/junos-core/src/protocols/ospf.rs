@@ -76,13 +76,21 @@ fn parse_ospf_cfg(dev: &Device, vrf: Option<&str>) -> Option<OspfDeviceCfg> {
             if !anode.active {
                 continue;
             }
-            let mut ifs = Vec::new();
+            let mut explicit_ifs: BTreeMap<String, (bool, u32)> = BTreeMap::new();
+            let mut disabled_ifs: BTreeSet<String> = BTreeSet::new();
+            let mut all_cfg: Option<(bool, u32)> = None;
             if let Some(if_root) = anode.children.get("interface").filter(|n| n.active) {
                 for (if_name, inode) in &if_root.children {
-                    if !inode.active || inode.children.get("disable").is_some_and(|n| n.active) {
+                    if !inode.active {
                         continue;
                     }
-                    let phys = crate::protocols::security::normalize_protocol_if_name(if_name);
+                    if inode.children.get("disable").is_some_and(|n| n.active) {
+                        if if_name != "all" {
+                            disabled_ifs
+                                .insert(crate::protocols::security::normalize_protocol_if_name(if_name));
+                        }
+                        continue;
+                    }
                     let passive = inode.children.get("passive").is_some_and(|n| n.active);
                     let cost = inode
                         .children
@@ -91,7 +99,28 @@ fn parse_ospf_cfg(dev: &Device, vrf: Option<&str>) -> Option<OspfDeviceCfg> {
                         .and_then(first_active_key)
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(1);
-                    ifs.push((phys, passive, cost));
+                    if if_name == "all" {
+                        all_cfg = Some((passive, cost));
+                    } else {
+                        let phys = crate::protocols::security::normalize_protocol_if_name(if_name);
+                        explicit_ifs.insert(phys, (passive, cost));
+                    }
+                }
+            }
+            let mut ifs: Vec<(String, bool, u32)> = explicit_ifs
+                .iter()
+                .map(|(phys, &(passive, cost))| (phys.clone(), passive, cost))
+                .collect();
+            if let Some((all_passive, all_cost)) = all_cfg {
+                let mut seen: BTreeSet<String> = explicit_ifs.keys().cloned().collect();
+                for (ifn, iface) in &dev.interfaces {
+                    if iface.routing_instance.as_deref() != vrf || iface.ipv4.is_empty() {
+                        continue;
+                    }
+                    let phys = crate::protocols::security::normalize_protocol_if_name(ifn);
+                    if !disabled_ifs.contains(&phys) && seen.insert(phys.clone()) {
+                        ifs.push((phys, all_passive, all_cost));
+                    }
                 }
             }
             areas.insert(area_id.clone(), ifs);
@@ -301,7 +330,9 @@ fn recompute_ospf_scope(topo: &mut Topology, vrf: Option<&str>) {
                     dest_dev.static_routes.as_slice()
                 };
                 for sr in dest_statics {
-                    let RouteNextHop::Ip(_) = sr.next_hop else {
+                    let (RouteNextHop::Ip(_) | RouteNextHop::Discard | RouteNextHop::Reject) =
+                        sr.next_hop
+                    else {
                         continue;
                     };
                     if local_nets.contains(&sr.prefix) {

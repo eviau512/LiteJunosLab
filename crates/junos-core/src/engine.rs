@@ -4603,6 +4603,7 @@ impl SimEngine {
             return;
         };
         let mut any_sent = false;
+        let mut flooded_lags = std::collections::BTreeSet::new();
         for (name, iface) in &dev.interfaces {
             if iface.is_logical || !iface.is_up() {
                 continue;
@@ -4614,7 +4615,15 @@ impl SimEngine {
             {
                 continue;
             }
-            if let Some(f) = build_egress_l2_frame(&arp_base, iface, vid) {
+            let eff_if = if let Some(ae) = dev.lag_members.get(name) {
+                if !flooded_lags.insert(ae.clone()) {
+                    continue;
+                }
+                dev.interfaces.get(ae).unwrap_or(iface)
+            } else {
+                iface
+            };
+            if let Some(f) = build_egress_l2_frame(&arp_base, eff_if, vid) {
                 any_sent = true;
                 outputs.push((name.clone(), f));
             }
@@ -4680,7 +4689,7 @@ fn build_egress_l2_frame(
             allowed_vlans,
             native_vlan,
         } => {
-            if !allowed_vlans.contains(&vlan_id) {
+            if !allowed_vlans.contains(&vlan_id) && *native_vlan != Some(vlan_id) {
                 return None;
             }
             if *native_vlan == Some(vlan_id) {

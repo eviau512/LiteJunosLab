@@ -158,14 +158,15 @@ pub fn scan_visible_ssids(topo: &Topology) -> Vec<DiscoveredSsid> {
 
 /// Syncs AP adoption for an AP whose `controller_ip` matches an AC's `mgmt_ip`.
 pub fn sync_ap_adoptions(topo: &mut Topology) {
-    let ac_ips: Vec<(DeviceId, Ipv4Addr)> = topo
-        .devices
-        .values()
-        .filter_map(|d| {
-            d.ac.as_ref()
-                .and_then(|ac| ac.mgmt_ip.map(|c| (d.id, c.addr)))
-        })
-        .collect();
+    let mut ac_ips: Vec<(DeviceId, Ipv4Addr)> = Vec::new();
+    for d in topo.devices.values().filter(|d| d.ac.is_some()) {
+        if let Some(mgmt) = d.ac.as_ref().and_then(|ac| ac.mgmt_ip) {
+            ac_ips.push((d.id, mgmt.addr));
+        }
+        for net in d.primary_l3_ips() {
+            ac_ips.push((d.id, net.1.addr));
+        }
+    }
 
     for dev in topo.devices.values_mut() {
         if let Some(ap) = &mut dev.ap {
