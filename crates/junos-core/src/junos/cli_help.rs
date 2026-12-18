@@ -1410,6 +1410,17 @@ pub fn configuration_candidates(
             rel.extend(effective_slice.iter().cloned());
 
             let mut cands = config_hierarchy_candidates(dev, &rel);
+            let has_enter = cands.iter().any(|(k, _)| k == "[Enter]");
+            let needs_enter = match resolved {
+                "show" => true,
+                "activate" | "deactivate" | "delete" | "protect" | "unprotect" => !rel.is_empty(),
+                "edit" => !arg_slice.is_empty(),
+                "set" => !arg_slice.is_empty() && cands.is_empty(),
+                _ => false,
+            };
+            if needs_enter && !has_enter {
+                cands.insert(0, opt("[Enter]", "Execute this command"));
+            }
             if resolved == "annotate" && !arg_slice.is_empty() {
                 cands.push(opt("\"<comment>\"", "Quoted annotation comment text"));
             }

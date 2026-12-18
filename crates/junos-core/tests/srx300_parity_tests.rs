@@ -2428,3 +2428,73 @@ fn test_configure_shared_exclusive_private_modes_and_op_help() {
     let active_set = topo.devices[&r1].junos.as_ref().unwrap().active.render_set(&[]).join("\n");
     assert!(!active_set.contains("shared.local"), "private commit must not commit shared edits");
 }
+
+#[test]
+fn test_edit_context_bare_activate_deactivate_delete_protect_and_enter_help() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let mut sess = CliSession::default();
+
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "configure").is_error);
+
+    // At root `[edit]`, bare activate/deactivate/protect/unprotect/delete still error cleanly
+    for cmd in ["activate", "deactivate", "protect", "unprotect", "delete"] {
+        let out = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, cmd);
+        assert!(out.is_error, "bare '{cmd}' at root must error: {}", out.text);
+    }
+
+    assert!(!execute_cli_line(
+        &mut topo,
+        &mut engine,
+        r1,
+        &mut sess,
+        "set interfaces ge-0/0/0 description uplink"
+    )
+    .is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "edit interfaces ge-0/0/0").is_error);
+
+    // Inside `[edit interfaces ge-0/0/0]`, `?` offers `[Enter]` and leaf `disable ?` offers `[Enter]`
+    let keys = |q: &str| -> Vec<String> {
+        help_cli(topo.devices.get(&r1).unwrap(), &sess, q)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    for q in [
+        "activate ",
+        "deactivate ",
+        "delete ",
+        "protect ",
+        "unprotect ",
+        "show ",
+    ] {
+        let ks = keys(q);
+        assert_eq!(ks.first().map(String::as_str), Some("[Enter]"), "for '{q}': {ks:?}");
+    }
+    assert_eq!(keys("activate disable "), vec!["[Enter]"]);
+    assert_eq!(keys("set disable "), vec!["[Enter]"]);
+
+    // Bare `deactivate` & `activate` operate on `edit_path`
+    let deact = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "deactivate");
+    assert!(!deact.is_error, "bare deactivate failed: {}", deact.text);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top").is_error);
+    let root_show = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show");
+    assert!(root_show.text.contains("inactive: ge-0/0/0"), "{}", root_show.text);
+
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "edit interfaces ge-0/0/0").is_error);
+    let act = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "activate");
+    assert!(!act.is_error, "bare activate failed: {}", act.text);
+    let shown = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show");
+    assert!(!shown.text.contains("inactive:"), "{}", shown.text);
+
+    // Bare `protect` / `unprotect` / `delete` operate on `edit_path`
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "protect").is_error);
+    let del_prot = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "delete");
+    assert!(del_prot.is_error && del_prot.text.contains("protected"), "{}", del_prot.text);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "unprotect").is_error);
+    let del_ok = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "delete");
+    assert!(!del_ok.is_error, "bare delete failed: {}", del_ok.text);
+    let after_del = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show");
+    assert!(after_del.text.contains("Empty"), "{}", after_del.text);
+}

@@ -2642,11 +2642,11 @@ fn execute_configuration(
             CliOutput::ok("")
         }
         "delete" => {
-            if tokens.len() < 2 {
-                return CliOutput::err("error: incomplete 'delete' statement");
-            }
             let mut full = edit_path.clone();
             full.extend(tokens[1..].iter().cloned());
+            if full.is_empty() {
+                return CliOutput::err("error: incomplete 'delete' statement");
+            }
             let cand = effective_candidate_mut(junos, session);
             if cand.is_path_or_descendant_protected(&full) {
                 return CliOutput::err("error: statement is protected");
@@ -2733,15 +2733,12 @@ fn execute_configuration(
             }
         }
         "protect" | "unprotect" => {
-            if tokens.len() < 2 {
-                return CliOutput::err(format!(
-                    "error: missing statement path for '{resolved_cmd}'"
-                ));
-            }
             let mut full = edit_path.clone();
             full.extend(tokens[1..].iter().cloned());
             if full.is_empty() {
-                return CliOutput::err("error: cannot protect root configuration");
+                return CliOutput::err(format!(
+                    "error: missing statement path for '{resolved_cmd}'"
+                ));
             }
             let prot = resolved_cmd == "protect";
             let cand = effective_candidate_mut(junos, session);
@@ -2752,15 +2749,12 @@ fn execute_configuration(
             }
         }
         "deactivate" | "activate" => {
-            if tokens.len() < 2 {
-                return CliOutput::err(format!(
-                    "error: missing statement path for '{resolved_cmd}'"
-                ));
-            }
             let mut full = edit_path.clone();
             full.extend(tokens[1..].iter().cloned());
             if full.is_empty() {
-                return CliOutput::err("error: cannot deactivate root configuration");
+                return CliOutput::err(format!(
+                    "error: missing statement path for '{resolved_cmd}'"
+                ));
             }
             let cand = effective_candidate_mut(junos, session);
             if cand.is_path_or_descendant_protected(&full) {
