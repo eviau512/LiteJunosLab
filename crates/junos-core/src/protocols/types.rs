@@ -196,6 +196,16 @@ pub enum NatKind {
     SourcePat,
     InterfacePat,
     StaticOneToOne,
+    Destination,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NatPool {
+    pub name: String,
+    pub kind: NatKind,
+    pub address: Ipv4Cidr,
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +219,16 @@ pub struct NatRule {
     pub from_zone: Option<String>,
     #[serde(default)]
     pub to_zone: Option<String>,
+    #[serde(default)]
+    pub dst_port: Option<u16>,
+    #[serde(default)]
+    pub translated_port: Option<u16>,
+    #[serde(default)]
+    pub pool_name: Option<String>,
+    #[serde(default)]
+    pub rule_set: Option<String>,
+    #[serde(default)]
+    pub hit_count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,4 +347,13 @@ pub struct JunosDhcpPool {
 pub struct DhcpRelayConfig {
     pub server_ips: Vec<Ipv4Addr>,
     pub interfaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JunosDhcpLease {
+    pub ip: Ipv4Addr,
+    pub mac: MacAddr,
+    pub pool_name: String,
+    pub interface: String,
+    pub state: String,
 }

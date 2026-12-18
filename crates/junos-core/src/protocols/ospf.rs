@@ -156,11 +156,20 @@ fn recompute_ospf_scope(topo: &mut Topology, vrf: Option<&str>) {
                 if uiface.routing_instance.as_deref() != vrf {
                     continue;
                 }
+                if !udev.security.allows_host_inbound_protocol(local_if, "ospf") {
+                    continue;
+                }
                 let peers = discover_l2_peers_v4(topo, uid, local_if);
                 for (vid, v_if, peer_ip) in peers {
                     let Some(vcfg) = cfgs.get(&vid) else {
                         continue;
                     };
+                    if !topo.devices[&vid]
+                        .security
+                        .allows_host_inbound_protocol(&v_if, "ospf")
+                    {
+                        continue;
+                    }
                     if topo.devices[&vid]
                         .interfaces
                         .get(&v_if)

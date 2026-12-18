@@ -7,9 +7,10 @@ use crate::model::{
     SwitchOsMode, SwitchPortMode, VlanConfig,
 };
 use crate::protocols::firewall_policy::{parse_firewall_filters_split, parse_policy_options};
+use crate::protocols::security::{parse_nat_rules_and_pools, parse_security_state};
 use crate::protocols::types::{
-    DhcpRelayConfig, Dot1xPortState, InstanceType, JunosDhcpPool, NatKind, NatRule,
-    PortSecurityConfig, RouteNextHopV6, RoutingInstance, StaticRouteV6, VrrpGroupState,
+    DhcpRelayConfig, Dot1xPortState, InstanceType, JunosDhcpPool, PortSecurityConfig,
+    RouteNextHopV6, RoutingInstance, StaticRouteV6, VrrpGroupState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +20,8 @@ pub struct ConfigNode {
     pub annotation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
 }
 
 impl PartialEq for ConfigNode {
@@ -26,6 +29,8 @@ impl PartialEq for ConfigNode {
         self.children == other.children
             && self.active == other.active
             && self.annotation == other.annotation
+            && self.protected == other.protected
+            && self.ordered_keys() == other.ordered_keys()
     }
 }
 
@@ -44,6 +49,7 @@ impl ConfigNode {
             active: true,
             annotation: None,
             child_order: Vec::new(),
+            protected: false,
         }
     }
 
@@ -72,12 +78,148 @@ impl ConfigNode {
         out
     }
 
+    fn ordered_keys(&self) -> Vec<&str> {
+        self.ordered_children()
+            .into_iter()
+            .map(|(k, _)| k.as_str())
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.children.is_empty()
     }
 
+    pub fn has_protected_descendant(&self) -> bool {
+        self.protected
+            || self
+                .children
+                .values()
+                .any(Self::has_protected_descendant)
+    }
+
+    pub fn is_path_or_descendant_protected(&self, path: &[String]) -> bool {
+        self.is_path_protected(path)
+            || self
+                .get_path(path)
+                .is_some_and(Self::has_protected_descendant)
+    }
+
+    fn is_single_value_parent(parent: &str) -> bool {
+        matches!(
+            parent,
+            "host-name"
+                | "description"
+                | "vlan-id"
+                | "vlan-range"
+                | "l3-interface"
+                | "interface-mode"
+                | "port-mode"
+                | "native-vlan-id"
+                | "preference"
+                | "bridge-priority"
+                | "hello-time"
+                | "max-age"
+                | "forward-delay"
+                | "advertisement-interval"
+                | "hold-multiplier"
+                | "domain-name"
+                | "time-zone"
+                | "device-count"
+                | "metric"
+                | "local-preference"
+                | "peer-as"
+                | "autonomous-system"
+                | "router-id"
+                | "virtual-address"
+                | "priority"
+                | "route-distinguisher"
+                | "vrf-target"
+                | "802.3ad"
+                | "input"
+                | "output"
+                | "instance-type"
+                | "type"
+                | "mtu"
+                | "speed"
+                | "link-mode"
+                | "cluster"
+                | "cost"
+                | "configuration-name"
+                | "revision-level"
+                | "max-hops"
+                | "class"
+                | "uid"
+                | "full-name"
+                | "count"
+                | "low"
+                | "high"
+                | "router"
+                | "network"
+                | "local-address"
+                | "action"
+                | "packet-action"
+                | "default-policy"
+                | "screen"
+                | "ike-policy"
+                | "ipsec-policy"
+                | "bind-interface"
+                | "external-interface"
+                | "mode"
+                | "dh-group"
+                | "encryption-algorithm"
+                | "authentication-algorithm"
+                | "authentication-method"
+                | "lifetime-seconds"
+                | "protocol"
+                | "destination-port"
+                | "source-port"
+                | "inactivity-timeout"
+                | "icmp-type"
+                | "version"
+                | "port"
+        )
+    }
+
+    pub fn would_clobber_protected(&self, tokens: &[String]) -> bool {
+        if self.is_path_protected(tokens) {
+            return true;
+        }
+        let mut cur = self;
+        for (i, tok) in tokens.iter().enumerate() {
+            if tok == "[" {
+                return false;
+            }
+            if i + 1 == tokens.len() && i > 0 {
+                let parent = tokens[i - 1].as_str();
+                if matches!(parent, "mac-limit" | "interface-mac-limit")
+                    && tok.parse::<u32>().is_ok()
+                {
+                    if cur
+                        .children
+                        .iter()
+                        .any(|(k, v)| k.parse::<u32>().is_ok() && v.has_protected_descendant())
+                    {
+                        return true;
+                    }
+                } else if Self::is_single_value_parent(parent)
+                    && cur.children.values().any(Self::has_protected_descendant)
+                {
+                    return true;
+                }
+            }
+            let Some(next) = cur.children.get(tok) else {
+                break;
+            };
+            if next.protected {
+                return true;
+            }
+            cur = next;
+        }
+        false
+    }
+
     pub fn set(&mut self, tokens: &[String]) {
-        if tokens.is_empty() {
+        if tokens.is_empty() || self.would_clobber_protected(tokens) {
             return;
         }
         let mut cur = self;
@@ -93,6 +235,9 @@ impl ConfigNode {
                 let after_close = if end < tokens.len() { end + 1 } else { end };
                 for elem in &tokens[i + 1..end] {
                     if elem == "[" || elem == "]" {
+                        continue;
+                    }
+                    if cur.children.get(elem).is_some_and(|c| c.protected) {
                         continue;
                     }
                     cur.ensure_child_order(elem);
@@ -111,60 +256,7 @@ impl ConfigNode {
                     // Only overwrite sibling numeric limits so subtrees like `action shutdown` survive.
                     cur.children.retain(|k, _| k.parse::<u32>().is_err());
                     cur.child_order.retain(|k| k.parse::<u32>().is_err());
-                } else if matches!(
-                    parent,
-                    "host-name"
-                        | "description"
-                        | "vlan-id"
-                        | "vlan-range"
-                        | "l3-interface"
-                        | "interface-mode"
-                        | "port-mode"
-                        | "native-vlan-id"
-                        | "preference"
-                        | "bridge-priority"
-                        | "hello-time"
-                        | "max-age"
-                        | "forward-delay"
-                        | "advertisement-interval"
-                        | "hold-multiplier"
-                        | "domain-name"
-                        | "time-zone"
-                        | "device-count"
-                        | "metric"
-                        | "local-preference"
-                        | "peer-as"
-                        | "autonomous-system"
-                        | "router-id"
-                        | "virtual-address"
-                        | "priority"
-                        | "route-distinguisher"
-                        | "vrf-target"
-                        | "802.3ad"
-                        | "input"
-                        | "output"
-                        | "instance-type"
-                        | "type"
-                        | "mtu"
-                        | "speed"
-                        | "link-mode"
-                        | "cluster"
-                        | "cost"
-                        | "configuration-name"
-                        | "revision-level"
-                        | "max-hops"
-                        | "class"
-                        | "uid"
-                        | "full-name"
-                        | "count"
-                        | "low"
-                        | "high"
-                        | "router"
-                        | "network"
-                        | "local-address"
-                        | "action"
-                        | "packet-action"
-                ) {
+                } else if Self::is_single_value_parent(parent) {
                     cur.children.clear();
                     cur.child_order.clear();
                 }
@@ -175,6 +267,13 @@ impl ConfigNode {
     }
 
     pub fn delete(&mut self, tokens: &[String]) -> bool {
+        if tokens.is_empty() || self.is_path_or_descendant_protected(tokens) {
+            return false;
+        }
+        self.delete_inner(tokens)
+    }
+
+    fn delete_inner(&mut self, tokens: &[String]) -> bool {
         if tokens.is_empty() {
             return false;
         }
@@ -186,7 +285,7 @@ impl ConfigNode {
             return removed;
         }
         if let Some(child) = self.children.get_mut(&tokens[0]) {
-            let removed = child.delete(&tokens[1..]);
+            let removed = child.delete_inner(&tokens[1..]);
             if child.children.is_empty() {
                 self.children.remove(&tokens[0]);
                 self.child_order.retain(|k| k != &tokens[0]);
@@ -212,7 +311,165 @@ impl ConfigNode {
         Some(cur)
     }
 
+    pub fn is_path_protected(&self, path: &[String]) -> bool {
+        if self.protected {
+            return true;
+        }
+        let mut cur = self;
+        for seg in path {
+            let Some(next) = cur.children.get(seg) else {
+                return false;
+            };
+            if next.protected {
+                return true;
+            }
+            cur = next;
+        }
+        false
+    }
+
+    pub fn set_protected(&mut self, path: &[String], protected: bool) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        if let Some(node) = self.get_path_mut(path) {
+            node.protected = protected;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn insert_relative(
+        &mut self,
+        path: &[String],
+        before: bool,
+        target: &str,
+    ) -> Result<(), String> {
+        if path.is_empty() {
+            return Err("error: missing statement path for 'insert'".into());
+        }
+        let (parent_path, item_key) = (&path[..path.len() - 1], &path[path.len() - 1]);
+        if self.is_path_protected(parent_path) || self.is_path_protected(path) {
+            return Err("error: statement is protected".into());
+        }
+        let Some(parent) = self.get_path_mut(parent_path) else {
+            return Err("warning: statement not found".into());
+        };
+        if !parent.children.contains_key(item_key) {
+            return Err(format!("error: statement '{item_key}' not found"));
+        }
+        if !parent.children.contains_key(target) {
+            return Err(format!("error: target statement '{target}' not found"));
+        }
+        if item_key == target {
+            return Ok(());
+        }
+        // Populate child_order with all existing keys before reordering
+        let all_keys: Vec<String> = parent.children.keys().cloned().collect();
+        for k in all_keys {
+            parent.ensure_child_order(&k);
+        }
+        parent.child_order.retain(|k| k != item_key);
+        let pos = parent
+            .child_order
+            .iter()
+            .position(|k| k == target)
+            .unwrap_or(parent.child_order.len());
+        let insert_idx = if before { pos } else { pos + 1 };
+        parent.child_order.insert(insert_idx, item_key.clone());
+        Ok(())
+    }
+
+    pub fn replace_pattern(
+        &mut self,
+        edit_path: &[String],
+        old: &str,
+        new: &str,
+    ) -> Result<usize, String> {
+        if old.is_empty() {
+            return Err("error: empty search pattern".into());
+        }
+        if self.is_path_protected(edit_path) {
+            return Err("error: cannot replace inside protected statement".into());
+        }
+        let Some(sub) = self.get_path_mut(edit_path) else {
+            return Err("warning: statement not found".into());
+        };
+        if let Some(prot_key) = sub.find_protected_matching_key(old) {
+            return Err(format!("error: statement '{prot_key}' is protected"));
+        }
+        Ok(sub.replace_pattern_recursive(old, new))
+    }
+
+    fn find_protected_matching_key(&self, pat: &str) -> Option<String> {
+        for (k, c) in &self.children {
+            if c.protected && (k.contains(pat) || c.has_matching_key_recursive(pat)) {
+                return Some(k.clone());
+            }
+            if let Some(sub) = c.find_protected_matching_key(pat) {
+                return Some(sub);
+            }
+        }
+        None
+    }
+
+    fn replace_pattern_recursive(&mut self, old: &str, new: &str) -> usize {
+        let mut count = 0usize;
+        let ordered_keys: Vec<String> = self
+            .ordered_children()
+            .into_iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut new_children = BTreeMap::new();
+        let mut new_order = Vec::new();
+        for key in ordered_keys {
+            let mut child = self.children.remove(&key).unwrap();
+            count += child.replace_pattern_recursive(old, new);
+            let updated_key = if key.contains(old) {
+                count += 1;
+                key.replace(old, new)
+            } else {
+                key
+            };
+            if !new_order.iter().any(|k| k == &updated_key) {
+                new_order.push(updated_key.clone());
+            }
+            if let Some(existing) = new_children.get_mut(&updated_key) {
+                Self::merge_nodes(existing, child);
+            } else {
+                new_children.insert(updated_key, child);
+            }
+        }
+        self.children = new_children;
+        self.child_order = new_order;
+        count
+    }
+
+    fn has_matching_key_recursive(&self, pat: &str) -> bool {
+        for (k, c) in &self.children {
+            if k.contains(pat) || c.has_matching_key_recursive(pat) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn merge_nodes(dst: &mut ConfigNode, src: ConfigNode) {
+        for (k, v) in src.ordered_children() {
+            dst.ensure_child_order(k);
+            if let Some(existing) = dst.children.get_mut(k) {
+                Self::merge_nodes(existing, v.clone());
+            } else {
+                dst.children.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
     pub fn set_active(&mut self, path: &[String], active: bool) -> bool {
+        if self.is_path_or_descendant_protected(path) {
+            return false;
+        }
         if let Some(node) = self.get_path_mut(path) {
             node.active = active;
             true
@@ -301,7 +558,7 @@ impl ConfigNode {
             }
             return;
         }
-        for (k, child) in &self.children {
+        for (k, child) in self.ordered_children() {
             if !child.active {
                 continue;
             }
@@ -326,7 +583,7 @@ impl ConfigNode {
             }
             return;
         }
-        for (k, child) in &self.children {
+        for (k, child) in self.ordered_children() {
             let mut next = prefix.to_vec();
             next.push(k.clone());
             child.collect_set_lines(&next, out);
@@ -350,20 +607,109 @@ impl ConfigNode {
         out
     }
 
+    pub fn render_with_inheritance(&self, path: &[String]) -> String {
+        let mut expanded = self.clone();
+        if let Some(groups) = self.children.get("groups").filter(|n| n.active) {
+            Self::expand_apply_groups(&mut expanded, groups);
+        }
+        expanded.render_hierarchical(path)
+    }
+
+    fn expand_apply_groups(node: &mut ConfigNode, groups: &ConfigNode) {
+        if let Some(ag) = node.children.get("apply-groups").filter(|n| n.active).cloned() {
+            for (gname, gc) in ag.ordered_children() {
+                if !gc.active {
+                    continue;
+                }
+                if let Some(gnode) = groups.children.get(gname).filter(|n| n.active) {
+                    Self::merge_nodes(node, gnode.clone());
+                }
+            }
+        }
+        for child in node.children.values_mut() {
+            Self::expand_apply_groups(child, groups);
+        }
+    }
+
+    pub fn render_xml(&self, path: &[String]) -> String {
+        let Some(node) = self.get_path(path) else {
+            return String::new();
+        };
+        let mut out = String::from("<configuration>\n");
+        let mut cur = self;
+        let mut wrapper_tags: Vec<(usize, String, String)> = Vec::new();
+        for (idx, seg) in path.iter().enumerate() {
+            cur = cur.children.get(seg).expect("path already verified");
+            let mut attrs = String::new();
+            if !cur.active {
+                attrs.push_str(" inactive=\"inactive\"");
+            }
+            if cur.protected {
+                attrs.push_str(" protect=\"protect\"");
+            }
+            let tag = sanitize_xml_tag(seg);
+            let pad = "    ".repeat(idx + 1);
+            out.push_str(&format!("{pad}<{tag}{attrs}>\n"));
+            wrapper_tags.push((idx + 1, tag, pad));
+        }
+        Self::render_node_xml(node, path.len() + 1, &mut out);
+        for (_, tag, pad) in wrapper_tags.into_iter().rev() {
+            out.push_str(&format!("{pad}</{tag}>\n"));
+        }
+        out.push_str("</configuration>\n");
+        out
+    }
+
+    fn render_node_xml(node: &ConfigNode, indent: usize, out: &mut String) {
+        let pad = "    ".repeat(indent);
+        for (k, child) in node.ordered_children() {
+            let mut attrs = String::new();
+            if !child.active {
+                attrs.push_str(" inactive=\"inactive\"");
+            }
+            if child.protected {
+                attrs.push_str(" protect=\"protect\"");
+            }
+            let tag = sanitize_xml_tag(k);
+            if child.children.is_empty() {
+                out.push_str(&format!("{pad}<{tag}{attrs}/>\n"));
+            } else if child.children.len() == 1 {
+                let (ck, cc) = child.children.iter().next().unwrap();
+                if cc.children.is_empty() && cc.active && !cc.protected {
+                    out.push_str(&format!("{pad}<{tag}{attrs}>{}</{tag}>\n", escape_xml(ck)));
+                } else {
+                    out.push_str(&format!("{pad}<{tag}{attrs}>\n"));
+                    Self::render_node_xml(child, indent + 1, out);
+                    out.push_str(&format!("{pad}</{tag}>\n"));
+                }
+            } else {
+                out.push_str(&format!("{pad}<{tag}{attrs}>\n"));
+                Self::render_node_xml(child, indent + 1, out);
+                out.push_str(&format!("{pad}</{tag}>\n"));
+            }
+        }
+    }
+
     fn render_node_indented(node: &ConfigNode, indent: usize, out: &mut String) {
         let pad = "    ".repeat(indent);
-        for (k, child) in &node.children {
+        for (k, child) in node.ordered_children() {
             if let Some(ann) = &child.annotation {
                 out.push_str(&format!("{pad}/* {ann} */\n"));
             }
-            let prefix = if child.active { "" } else { "inactive: " };
+            let mut prefix = String::new();
+            if !child.active {
+                prefix.push_str("inactive: ");
+            }
+            if child.protected {
+                prefix.push_str("protect: ");
+            }
             let qk = quote_config_token(k);
             if child.children.is_empty() {
                 out.push_str(&format!("{pad}{prefix}{qk};\n"));
             } else if child.children.len() == 1 {
                 // Keep Junos concise leaf-pair formatting where natural
                 let (ck, cc) = child.children.iter().next().unwrap();
-                if cc.children.is_empty() && cc.active && cc.annotation.is_none() {
+                if cc.children.is_empty() && cc.active && !cc.protected && cc.annotation.is_none() {
                     let qck = quote_config_token(ck);
                     out.push_str(&format!("{pad}{prefix}{qk} {qck};\n"));
                 } else {
@@ -378,6 +724,30 @@ impl ConfigNode {
             }
         }
     }
+}
+
+fn sanitize_xml_tag(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("item_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +767,8 @@ pub struct JunosConfigState {
     pub active_commit: Option<RollbackEntry>,
     pub rescue: Option<ConfigNode>,
     pub commit_confirmed_remaining: Option<u32>,
+    #[serde(default)]
+    pub saved_files: BTreeMap<String, String>,
 }
 
 impl JunosConfigState {
@@ -415,6 +787,7 @@ impl JunosConfigState {
             active_commit: None,
             rescue: None,
             commit_confirmed_remaining: None,
+            saved_files: BTreeMap::new(),
         }
     }
 
@@ -585,22 +958,73 @@ impl JunosConfigState {
 pub fn diff_configs(old: &ConfigNode, new: &ConfigNode) -> String {
     let old_lines: Vec<String> = old.render_set(&[]);
     let new_lines: Vec<String> = new.render_set(&[]);
+
+    // Trim matching prefix & suffix before computing LCS on the differing span.
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < old_lines.len()
+        && prefix + suffix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let a = &old_lines[prefix..old_lines.len() - suffix];
+    let b = &new_lines[prefix..new_lines.len() - suffix];
+    if a.is_empty() && b.is_empty() {
+        return String::new();
+    }
+
+    let m = a.len();
+    let n = b.len();
     let mut diffs = Vec::new();
-    for line in &old_lines {
-        if !new_lines.contains(line) {
+    if m.saturating_mul(n) <= 250_000 {
+        let mut dp = vec![vec![0usize; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if a[i] == b[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if a[i] == b[j] {
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                diffs.push(format!("- {}", a[i]));
+                i += 1;
+            } else {
+                diffs.push(format!("+ {}", b[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            diffs.push(format!("- {}", a[i]));
+            i += 1;
+        }
+        while j < n {
+            diffs.push(format!("+ {}", b[j]));
+            j += 1;
+        }
+    } else {
+        for line in a {
             diffs.push(format!("- {line}"));
         }
-    }
-    for line in &new_lines {
-        if !old_lines.contains(line) {
+        for line in b {
             diffs.push(format!("+ {line}"));
         }
     }
-    if diffs.is_empty() {
-        String::new()
-    } else {
-        diffs.join("\n")
-    }
+    diffs.join("\n")
 }
 
 /// Compiles `device.junos.active` into live interfaces, VLANs, and static routes.
@@ -798,8 +1222,8 @@ pub fn apply_junos_config(device: &mut Device) {
                 continue;
             }
 
-            // SVI: irb unit X (ELS) or vlan unit X (Legacy)
-            if if_name == "irb" || if_name == "vlan" {
+            // SVI: irb unit X (ELS) or vlan unit X (Legacy) or st0 tunnel unit X
+            if if_name == "irb" || if_name == "vlan" || if_name == "st0" {
                 if let Some(unit_node) = if_node.children.get("unit").filter(|n| n.active) {
                     for (unit_str, u_node) in &unit_node.children {
                         if !u_node.active {
@@ -1191,8 +1615,32 @@ pub fn apply_junos_config(device: &mut Device) {
     }
     device.routing_instances = instances;
 
-    // 7. Parse security NAT (source PAT / static 1:1)
-    device.nat_rules = parse_nat_rules(active);
+    // 7. Parse security zones, address-books, applications, policies, NAT, screen, IKE/IPsec
+    let (nat_rules, nat_pools) = parse_nat_rules_and_pools(active);
+    device.nat_rules = nat_rules;
+    let prev_sessions = std::mem::take(&mut device.security.flow_sessions);
+    let prev_next_sid = device.security.next_session_id;
+    let prev_dnat_rev = std::mem::take(&mut device.security.dnat_reverse);
+    let prev_logs = std::mem::take(&mut device.security.security_logs);
+    let mut new_sec = parse_security_state(active);
+    new_sec.nat_pools = nat_pools;
+    new_sec.flow_sessions = prev_sessions;
+    new_sec.next_session_id = prev_next_sid;
+    new_sec.dnat_reverse = prev_dnat_rev;
+    new_sec.security_logs = prev_logs;
+    // Ensure st0.<n> interfaces bound to IPsec VPNs exist even if not declared under [edit interfaces]
+    for vpn in new_sec.ipsec_vpns.values() {
+        if let Some(bind_if) = &vpn.bind_interface {
+            if bind_if.starts_with("st0.") && !device.interfaces.contains_key(bind_if) {
+                let mac = MacAddr::for_interface(device.id, next_mac_idx);
+                next_mac_idx += 1;
+                let mut st = Interface::new_logical(bind_if, mac);
+                st.link_up = false;
+                device.interfaces.insert(bind_if.clone(), st);
+            }
+        }
+    }
+    device.security = new_sec;
 
     // 8. Parse Port Security & 802.1X & DHCP server/relay & PoE
     device.port_security = parse_port_security(active);
@@ -1471,148 +1919,6 @@ fn parse_unit_vrrp(unit_node: &ConfigNode, if_name: &str) -> Vec<VrrpGroupState>
         }
     }
     out
-}
-
-fn parse_nat_rules(active: &ConfigNode) -> Vec<NatRule> {
-    let mut rules = Vec::new();
-    let Some(nat) = active
-        .get_path(&["security".into(), "nat".into()])
-        .filter(|n| n.active)
-    else {
-        return rules;
-    };
-
-    // Source NAT: `security nat source rule-set <rs> [from/to zone] rule <r> match source-address <cidr>` + `then source-nat interface [<ip>]` or `pool`
-    let mut pools: BTreeMap<String, Ipv4Addr> = BTreeMap::new();
-    if let Some(src) = nat.children.get("source").filter(|n| n.active) {
-        if let Some(pn) = src.children.get("pool").filter(|n| n.active) {
-            for (pname, pnode) in &pn.children {
-                if !pnode.active {
-                    continue;
-                }
-                if let Some(addr_str) = pnode
-                    .children
-                    .get("address")
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                {
-                    if let Ok(ip) = addr_str.split('/').next().unwrap_or(addr_str).parse::<Ipv4Addr>() {
-                        pools.insert(pname.clone(), ip);
-                    }
-                }
-            }
-        }
-        if let Some(rs) = src.children.get("rule-set").filter(|n| n.active) {
-            for rset in rs.children.values().filter(|n| n.active) {
-                let from_zone = rset
-                    .get_path(&["from".into(), "zone".into()])
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                    .cloned();
-                let to_zone = rset
-                    .get_path(&["to".into(), "zone".into()])
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                    .cloned();
-                if let Some(rn) = rset.children.get("rule").filter(|n| n.active) {
-                    for (rname, rnode) in &rn.children {
-                        if !rnode.active {
-                            continue;
-                        }
-                        let src_match = rnode
-                            .get_path(&["match".into(), "source-address".into()])
-                            .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|s| s.parse::<Ipv4Cidr>().ok())
-                            .unwrap_or(Ipv4Cidr {
-                                addr: Ipv4Addr::UNSPECIFIED,
-                                prefix_len: 0,
-                            });
-                        let iface_node = rnode
-                            .get_path(&["then".into(), "source-nat".into(), "interface".into()])
-                            .filter(|n| n.active);
-                        let pool_or_addr_ip = rnode
-                            .get_path(&["then".into(), "source-nat".into(), "pool".into()])
-                            .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|pn| pools.get(pn).copied().or_else(|| pn.parse::<Ipv4Addr>().ok()))
-                            .or_else(|| {
-                                rnode
-                                    .get_path(&["then".into(), "source-nat".into(), "address".into()])
-                                    .filter(|n| n.active)
-                                    .and_then(first_active_key)
-                                    .and_then(|s| s.parse::<Ipv4Addr>().ok())
-                            });
-                        if let Some(tip) = pool_or_addr_ip {
-                            rules.push(NatRule {
-                                name: rname.clone(),
-                                kind: NatKind::SourcePat,
-                                src_match,
-                                translated_ip: tip,
-                                dst_match: None,
-                                from_zone: from_zone.clone(),
-                                to_zone: to_zone.clone(),
-                            });
-                        } else if let Some(inode) = iface_node {
-                            let override_ip = first_active_key(inode)
-                                .and_then(|s| s.parse::<Ipv4Addr>().ok())
-                                .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                            rules.push(NatRule {
-                                name: rname.clone(),
-                                kind: NatKind::InterfacePat,
-                                src_match,
-                                translated_ip: override_ip,
-                                dst_match: None,
-                                from_zone: from_zone.clone(),
-                                to_zone: to_zone.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Static 1:1 NAT
-    if let Some(st) = nat.children.get("static").filter(|n| n.active) {
-        if let Some(rs) = st.children.get("rule-set").filter(|n| n.active) {
-            for rset in rs.children.values().filter(|n| n.active) {
-                if let Some(rn) = rset.children.get("rule").filter(|n| n.active) {
-                    for (rname, rnode) in &rn.children {
-                        if !rnode.active {
-                            continue;
-                        }
-                        let pub_ip = rnode
-                            .get_path(&["match".into(), "destination-address".into()])
-                            .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|s| s.split('/').next().unwrap_or(s).parse::<Ipv4Addr>().ok());
-                        let priv_ip = rnode
-                            .get_path(&["then".into(), "static-nat".into(), "prefix".into()])
-                            .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|s| s.split('/').next().unwrap_or(s).parse::<Ipv4Addr>().ok());
-                        if let (Some(ext), Some(int_ip)) = (pub_ip, priv_ip) {
-                            rules.push(NatRule {
-                                name: rname.clone(),
-                                kind: NatKind::StaticOneToOne,
-                                src_match: Ipv4Cidr {
-                                    addr: int_ip,
-                                    prefix_len: 32,
-                                },
-                                translated_ip: ext,
-                                dst_match: None,
-                                from_zone: None,
-                                to_zone: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    rules
 }
 
 fn parse_port_security(active: &ConfigNode) -> BTreeMap<String, PortSecurityConfig> {
@@ -1949,6 +2255,7 @@ fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String])
         active: node.active,
         annotation: node.annotation.clone(),
         child_order: Vec::new(),
+        protected: node.protected,
     };
     for (k, child) in node.ordered_children() {
         let mut child_path = path.to_vec();

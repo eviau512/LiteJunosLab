@@ -4,6 +4,31 @@ use crate::junos::config_tree::apply_junos_config;
 use crate::model::Topology;
 use crate::protocols::types::{NatKind, NatRule};
 
+fn nat_zone_matches(
+    rule_zone: Option<&str>,
+    iface: Option<&str>,
+    resolved_zone: Option<&str>,
+) -> bool {
+    let Some(rz) = rule_zone else {
+        return true;
+    };
+    if rz.eq_ignore_ascii_case("any") {
+        return true;
+    }
+    if let Some(z) = resolved_zone {
+        return z == rz;
+    }
+    if let Some(ifn) = iface {
+        if ifn == rz {
+            return true;
+        }
+        if rz.starts_with("ge-") && ifn.starts_with("ge-") && rz != ifn {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn apply_source_nat(
     rules: &[NatRule],
     src_ip: Ipv4Addr,
@@ -11,39 +36,70 @@ pub fn apply_source_nat(
     in_if: Option<&str>,
     out_if: Option<&str>,
 ) -> Option<Ipv4Addr> {
-    for r in rules {
+    apply_source_nat_with_zones(rules, src_ip, egress_if_ip, in_if, out_if, None, None)
+        .map(|(ip, _)| ip)
+}
+
+pub fn apply_source_nat_with_zones(
+    rules: &[NatRule],
+    src_ip: Ipv4Addr,
+    egress_if_ip: Option<Ipv4Addr>,
+    in_if: Option<&str>,
+    out_if: Option<&str>,
+    in_zone: Option<&str>,
+    out_zone: Option<&str>,
+) -> Option<(Ipv4Addr, usize)> {
+    for (idx, r) in rules.iter().enumerate() {
         if !matches!(
             r.kind,
             NatKind::SourcePat | NatKind::InterfacePat | NatKind::StaticOneToOne
         ) {
             continue;
         }
-        if let Some(fz) = &r.from_zone {
-            if let Some(iif) = in_if {
-                if fz != iif && !fz.eq_ignore_ascii_case("any") {
-                    // When zones are configured by interface or zone name, only skip if it explicitly names a different interface
-                    if iif.starts_with("ge-") && fz.starts_with("ge-") && fz != iif {
-                        continue;
-                    }
-                }
-            }
+        if !nat_zone_matches(r.from_zone.as_deref(), in_if, in_zone) {
+            continue;
         }
-        if let Some(tz) = &r.to_zone {
-            if let Some(oif) = out_if {
-                if tz != oif && !tz.eq_ignore_ascii_case("any") && tz.starts_with("ge-") {
-                    continue;
-                }
-            }
+        if !nat_zone_matches(r.to_zone.as_deref(), out_if, out_zone) {
+            continue;
         }
         if r.src_match.contains(src_ip) {
             if r.kind == NatKind::InterfacePat && r.translated_ip.is_unspecified() {
                 if let Some(ip) = egress_if_ip {
-                    return Some(ip);
+                    return Some((ip, idx));
                 }
             } else if !r.translated_ip.is_unspecified() {
-                return Some(r.translated_ip);
+                return Some((r.translated_ip, idx));
             }
         }
+    }
+    None
+}
+
+pub fn apply_destination_nat(
+    rules: &[NatRule],
+    dst_ip: Ipv4Addr,
+    dst_port: Option<u16>,
+    in_if: Option<&str>,
+    in_zone: Option<&str>,
+) -> Option<(Ipv4Addr, Option<u16>, usize)> {
+    for (idx, r) in rules.iter().enumerate() {
+        if r.kind != NatKind::Destination {
+            continue;
+        }
+        if !nat_zone_matches(r.from_zone.as_deref(), in_if, in_zone) {
+            continue;
+        }
+        if let Some(dm) = r.dst_match {
+            if !dm.contains(dst_ip) {
+                continue;
+            }
+        }
+        if let Some(dp) = r.dst_port {
+            if dst_port != Some(dp) {
+                continue;
+            }
+        }
+        return Some((r.translated_ip, r.translated_port, idx));
     }
     None
 }

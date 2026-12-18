@@ -606,7 +606,8 @@ pub fn recompute_bgp(topo: &mut Topology) {
             });
             let reachable = local_src_valid
                 && pid.is_some_and(|p| {
-                    resolve_igp_next_hop(udev, ncfg.peer_ip).is_some()
+                    resolve_igp_next_hop(udev, ncfg.peer_ip)
+                        .is_some_and(|(uif, _)| udev.security.allows_host_inbound_protocol(&uif, "bgp"))
                         && cfgs.get(&p).is_some_and(|pcfg| {
                             let pdev = &topo.devices[&p];
                             pcfg.neighbors.iter().any(|pn| {
@@ -617,7 +618,9 @@ pub fn recompute_bgp(topo: &mut Topology) {
                                             || udev.global_l3_ips().iter().any(|(_, c)| c.addr == pn.peer_ip),
                                             |la| la == pn.peer_ip,
                                         )
-                                    && resolve_igp_next_hop(pdev, pn.peer_ip).is_some()
+                                    && resolve_igp_next_hop(pdev, pn.peer_ip).is_some_and(|(pif, _)| {
+                                        pdev.security.allows_host_inbound_protocol(&pif, "bgp")
+                                    })
                             })
                         })
                 });

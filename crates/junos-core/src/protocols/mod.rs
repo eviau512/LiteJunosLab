@@ -2,6 +2,7 @@ pub mod bgp_isis;
 pub mod firewall_policy;
 pub mod mpls_vrf;
 pub mod ospf;
+pub mod security;
 pub mod services;
 pub mod stp_lag;
 pub mod types;
@@ -33,4 +34,5 @@ pub fn recompute_control_plane(topo: &mut Topology) {
     bgp_isis::recompute_bgp(topo);
     mpls_vrf::recompute_vrrp(topo);
     mpls_vrf::recompute_ldp_mpls_and_l3vpn(topo);
+    security::recompute_ipsec_sas(topo);
 }

@@ -6,10 +6,11 @@ use std::str::FromStr;
 
 use crate::host::{DnsRecord, HostState};
 use crate::junos::{apply_junos_config, JunosConfigState};
+use crate::protocols::security::SecurityState;
 use crate::protocols::types::{
     BgpPeerState, DhcpRelayConfig, Dot1xPortState, DynamicRoute, FirewallFilter, IsisAdjacency,
-    JunosDhcpPool, LldpNeighbor, MplsLfibEntry, NatRule, OspfNeighbor, PolicyOptions,
-    PortSecurityConfig, RipNeighbor, RoutingInstance, StaticRouteV6, StpPortState,
+    JunosDhcpLease, JunosDhcpPool, LldpNeighbor, MplsLfibEntry, NatRule, OspfNeighbor,
+    PolicyOptions, PortSecurityConfig, RipNeighbor, RoutingInstance, StaticRouteV6, StpPortState,
     VrrpGroupState,
 };
 use crate::wireless::{AcControllerState, AcStyle, ApState, WirelessSecurity, WlanProfile};
@@ -536,7 +537,11 @@ pub struct Device {
     #[serde(skip)]
     pub junos_dhcp_pools: Vec<JunosDhcpPool>,
     #[serde(skip)]
+    pub junos_dhcp_leases: BTreeMap<MacAddr, JunosDhcpLease>,
+    #[serde(skip)]
     pub dhcp_relay: Option<DhcpRelayConfig>,
+    #[serde(skip)]
+    pub security: SecurityState,
     pub junos: Option<JunosConfigState>,
     pub ac: Option<AcControllerState>,
     pub ap: Option<ApState>,
@@ -675,7 +680,9 @@ impl Device {
             port_security: BTreeMap::new(),
             dot1x_ports: BTreeMap::new(),
             junos_dhcp_pools: Vec::new(),
+            junos_dhcp_leases: BTreeMap::new(),
             dhcp_relay: None,
+            security: SecurityState::default(),
             junos,
             ac,
             ap,
@@ -1021,6 +1028,7 @@ impl Topology {
                     && !iface.name.starts_with("vlan.")
                     && !iface.name.starts_with("lo0")
                     && !iface.name.starts_with("ae")
+                    && !iface.name.starts_with("st0.")
                 {
                     if let Some(base) = iface.name.split('.').next() {
                         if let Some(&up) = parent_up.get(base) {

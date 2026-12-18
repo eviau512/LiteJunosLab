@@ -16,10 +16,13 @@ use crate::packet::{
     ETHERTYPE_EAPOL, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_LLDP, ETHERTYPE_MPLS,
 };
 use crate::protocols::firewall_policy::{evaluate_junos_firewall_v4, evaluate_junos_firewall_v6};
-use crate::protocols::services::{apply_destination_static_nat, apply_source_nat};
+use crate::protocols::security::SecurityPolicyAction;
+use crate::protocols::services::{
+    apply_destination_nat, apply_destination_static_nat, apply_source_nat_with_zones,
+};
 use crate::protocols::types::{
-    FirewallActionKind, FirewallMatchProto, LldpNeighbor, MplsAction, RouteNextHopV6,
-    RoutingProtocol, StpState,
+    FirewallActionKind, FirewallMatchProto, JunosDhcpLease, LldpNeighbor, MplsAction, NatKind,
+    RouteNextHopV6, RoutingProtocol, StpState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,7 +542,9 @@ impl SimEngine {
             });
             if got_reply.is_some() {
                 received += 1;
-                lines.push(format!("Reply from {dst_ip}: time=1ms"));
+                lines.push(format!(
+                    "64 bytes from {dst_ip}: icmp_seq={seq} hlim=64 time=1.2 ms"
+                ));
             } else {
                 lines.push("Request timed out.".into());
             }
@@ -670,6 +675,18 @@ impl SimEngine {
         max_hops: u8,
         source_ip: Option<Ipv4Addr>,
     ) -> TracerouteResult {
+        self.run_traceroute_in_vrf_with_source(topo, src_dev, dst_ip, max_hops, None, source_ip)
+    }
+
+    pub fn run_traceroute_in_vrf_with_source(
+        &mut self,
+        topo: &mut Topology,
+        src_dev: DeviceId,
+        dst_ip: Ipv4Addr,
+        max_hops: u8,
+        vrf: Option<&str>,
+        source_ip: Option<Ipv4Addr>,
+    ) -> TracerouteResult {
         let pkt_src = source_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
         if self.mode == SimMode::Simulation {
             let pkt = Ipv4Packet {
@@ -679,7 +696,7 @@ impl SimEngine {
                 protocol: 1,
                 payload: L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x2000, seq: 1 }),
             };
-            let _ = self.originate_ip_packet(topo, src_dev, pkt);
+            let _ = self.originate_ip_packet_in_vrf(topo, src_dev, vrf, pkt);
             return TracerouteResult {
                 target: dst_ip,
                 hops: Vec::new(),
@@ -702,7 +719,7 @@ impl SimEngine {
                     seq: ttl as u16,
                 }),
             };
-            if self.originate_ip_packet(topo, src_dev, pkt).is_err() {
+            if self.originate_ip_packet_in_vrf(topo, src_dev, vrf, pkt).is_err() {
                 hops.push(TracerouteHop {
                     ttl,
                     responder: None,
@@ -783,12 +800,29 @@ impl SimEngine {
             .find(|(d, _, _)| *d == src_dev)
             .copied()
         {
-            if let Some(target_dev) = topo.devices.values().find(|d| {
-                (d.kind.is_ac() || d.host.as_ref().is_some_and(|h| h.services.http_enabled))
-                    && d.primary_l3_ips()
-                        .iter()
-                        .any(|(_, cidr)| cidr.addr == responder_ip)
-            }) {
+            let find_http_dev = |ip: Ipv4Addr| {
+                topo.devices.values().find(|d| {
+                    (d.kind.is_ac() || d.host.as_ref().is_some_and(|h| h.services.http_enabled))
+                        && d.primary_l3_ips().iter().any(|(_, cidr)| cidr.addr == ip)
+                })
+            };
+            let nat_translated_ip = topo.devices.values().find_map(|d| {
+                d.nat_rules.iter().find_map(|r| match r.kind {
+                    NatKind::Destination
+                        if r.dst_match.is_some_and(|dm| dm.contains(responder_ip))
+                            && r.dst_port.is_none_or(|dp| dp == port) =>
+                    {
+                        Some(r.translated_ip)
+                    }
+                    NatKind::StaticOneToOne if r.translated_ip == responder_ip => {
+                        Some(r.src_match.addr)
+                    }
+                    _ => None,
+                })
+            });
+            if let Some(target_dev) = find_http_dev(responder_ip)
+                .or_else(|| nat_translated_ip.and_then(find_http_dev))
+            {
                 return HttpProbeResult::Reachable {
                     ac_device_id: target_dev.id,
                     ac_name: target_dev.name.clone(),
@@ -2545,10 +2579,11 @@ impl SimEngine {
                                     && v.interface == logical_if
                                     && v.virtual_ip == arp.target_ip
                             })
-                            || dev
-                                .nat_rules
-                                .iter()
-                                .any(|n| n.translated_ip == arp.target_ip);
+                            || dev.nat_rules.iter().any(|n| {
+                                (n.kind != NatKind::Destination && n.translated_ip == arp.target_ip)
+                                    || (n.kind == NatKind::Destination
+                                        && n.dst_match.is_some_and(|dm| dm.contains(arp.target_ip)))
+                            });
                         let reply_mac = dev
                             .vrrp_groups
                             .iter()
@@ -2706,6 +2741,20 @@ impl SimEngine {
 
                 // Handle broadcast DHCP packets on client/server PCs & Junos DHCP Server / Relay
                 if let L3Payload::Dhcp(dhcp) = &ip.payload {
+                    if matches!(dhcp.op, DhcpOp::Discover | DhcpOp::Request | DhcpOp::Release) {
+                        let dhcp_allowed = dev.security.allows_host_inbound_service(logical_if, "dhcp")
+                            || (dev.dhcp_relay.is_some()
+                                && dev.security.allows_host_inbound_service(logical_if, "bootp"));
+                        if !dhcp_allowed {
+                            let msg = format!(
+                                "Security zone host-inbound-traffic denied 'dhcp' on {logical_if} ({} -> {})",
+                                ip.src_ip, ip.dst_ip
+                            );
+                            decisions.push(msg.clone());
+                            *dropped_reason = Some(msg);
+                            return;
+                        }
+                    }
                     match dhcp.op {
                         DhcpOp::Discover => {
                             let iface_ip = dev
@@ -2741,12 +2790,21 @@ impl SimEngine {
                                             .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u32));
                                         let offset = mac_hash % (high_u - low_u + 1);
                                         let offer_ip = Ipv4Addr::from(low_u + offset);
-                                        return Some((
-                                            offer_ip,
-                                            pool.network.prefix_len,
-                                            pool.router.or(iface_ip),
-                                            pool.dns,
-                                        ));
+                                        let pool_name = pool.name.clone();
+                                        let prefix_len = pool.network.prefix_len;
+                                        let router = pool.router.or(iface_ip);
+                                        let dns = pool.dns;
+                                        mdev.junos_dhcp_leases.insert(
+                                            dhcp.client_mac,
+                                            JunosDhcpLease {
+                                                ip: offer_ip,
+                                                mac: dhcp.client_mac,
+                                                pool_name,
+                                                interface: logical_if.to_string(),
+                                                state: "offered".into(),
+                                            },
+                                        );
+                                        return Some((offer_ip, prefix_len, router, dns));
                                     }
                                     None
                                 });
@@ -2844,6 +2902,30 @@ impl SimEngine {
                                     .iter()
                                     .any(|(_, c)| Some(c.addr) == dhcp.server_ip);
                             if host_srv || junos_srv {
+                                if junos_srv {
+                                    if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                        if let Some(lease) = mdev.junos_dhcp_leases.get_mut(&dhcp.client_mac) {
+                                            lease.state = "bound".into();
+                                        } else if let Some(offered) = dhcp.offered_ip {
+                                            let pool_name = mdev
+                                                .junos_dhcp_pools
+                                                .iter()
+                                                .find(|p| p.network.contains(offered))
+                                                .map(|p| p.name.clone())
+                                                .unwrap_or_else(|| "default".into());
+                                            mdev.junos_dhcp_leases.insert(
+                                                dhcp.client_mac,
+                                                JunosDhcpLease {
+                                                    ip: offered,
+                                                    mac: dhcp.client_mac,
+                                                    pool_name,
+                                                    interface: logical_if.to_string(),
+                                                    state: "bound".into(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                                 let srv_ip = iface_ip
                                     .or_else(|| {
                                         dev.primary_l3_ips().first().map(|(_, c)| c.addr)
@@ -2968,7 +3050,16 @@ impl SimEngine {
                     }
                 }
 
-                // Reverse NAT check for inbound reply packets returning from WAN
+                // Reverse NAT check for inbound/return reply packets
+                let (_l3_proto, l3_sp, l3_dp) = extract_l3_ports(&ip.payload);
+                let in_zone = dev
+                    .security
+                    .zone_name_for_interface(logical_if)
+                    .map(str::to_string);
+                let wire_src_ip = ip.src_ip;
+                let wire_dst_ip = ip.dst_ip;
+                let wire_sp = l3_sp;
+                let wire_dp = l3_dp;
                 let mut nat_rewritten: Option<Ipv4Packet> = None;
                 if !is_inbound_request(&ip.payload) {
                     if let Some(&orig_src) = dev.nat_sessions.get(&(ip.dst_ip, ip.src_ip)) {
@@ -2980,32 +3071,70 @@ impl SimEngine {
                         ));
                         nat_rewritten = Some(p);
                     }
-                }
-                if let Some(fwd) = nat_rewritten {
-                    if let Err(reason) =
-                        self.forward_ip_from_device(topo, dev, fwd, decisions, outputs)
-                    {
-                        *dropped_reason = Some(reason);
+                    let post_snat_dst = nat_rewritten.as_ref().map(|p| p.dst_ip).unwrap_or(ip.dst_ip);
+                    let dnat_rev = dev
+                        .security
+                        .dnat_reverse
+                        .get(&(ip.src_ip, l3_sp, post_snat_dst))
+                        .or_else(|| dev.security.dnat_reverse.get(&(ip.src_ip, 0, post_snat_dst)))
+                        .copied();
+                    if let Some((vip_ip, vip_port)) = dnat_rev {
+                        let mut p = nat_rewritten.take().unwrap_or_else(|| ip.clone());
+                        let old_src = p.src_ip;
+                        p.src_ip = vip_ip;
+                        if vip_port != 0 && vip_port != l3_sp {
+                            rewrite_l3_ports(&mut p.payload, Some(vip_port), None);
+                        }
+                        decisions.push(format!(
+                            "Destination NAT reverse translation: {old_src} -> {vip_ip}"
+                        ));
+                        nat_rewritten = Some(p);
                     }
-                    return;
                 }
+                let is_return_nat = nat_rewritten.is_some();
 
-                // Static 1:1 DNAT on inbound packets to external translated IP
-                if let Some(inside_ip) = apply_destination_static_nat(&dev.nat_rules, ip.dst_ip) {
-                    let mut fwd = ip.clone();
-                    fwd.dst_ip = inside_ip;
-                    fwd.ttl = fwd.ttl.saturating_sub(1);
-                    decisions.push(format!(
-                        "Static NAT DNAT {} -> {inside_ip}",
-                        ip.dst_ip
-                    ));
-                    if let Err(reason) =
-                        self.forward_ip_from_device(topo, dev, fwd, decisions, outputs)
-                    {
-                        *dropped_reason = Some(reason);
+                // Static 1:1 DNAT or Destination NAT on inbound packets
+                let mut effective_ip = nat_rewritten.unwrap_or_else(|| ip.clone());
+                let mut dnat_applied: Option<(Ipv4Addr, Option<Ipv4Addr>, Option<u16>)> = None;
+                let mut pending_dnat: Option<(usize, Ipv4Addr, u16, Ipv4Addr, Ipv4Addr, u16)> = None;
+                if !is_return_nat {
+                    if let Some(inside_ip) = apply_destination_static_nat(&dev.nat_rules, ip.dst_ip) {
+                        effective_ip.dst_ip = inside_ip;
+                        decisions.push(format!(
+                            "Static NAT DNAT {} -> {inside_ip}",
+                            ip.dst_ip
+                        ));
+                        dnat_applied = Some((ip.dst_ip, Some(inside_ip), None));
+                    } else if is_inbound_request(&ip.payload) && !dev.nat_rules.is_empty() {
+                        if let Some((inside_ip, opt_tport, rule_idx)) = apply_destination_nat(
+                            &dev.nat_rules,
+                            ip.dst_ip,
+                            (l3_dp != 0).then_some(l3_dp),
+                            Some(logical_if),
+                            in_zone.as_deref(),
+                        ) {
+                            effective_ip.dst_ip = inside_ip;
+                            if let Some(tp) = opt_tport {
+                                rewrite_l3_ports(&mut effective_ip.payload, None, Some(tp));
+                            }
+                            pending_dnat = Some((
+                                rule_idx,
+                                inside_ip,
+                                opt_tport.unwrap_or(l3_dp),
+                                ip.src_ip,
+                                ip.dst_ip,
+                                l3_dp,
+                            ));
+                            decisions.push(format!(
+                                "Destination NAT {} -> {inside_ip}{}",
+                                ip.dst_ip,
+                                opt_tport.map(|p| format!(":{p}")).unwrap_or_default()
+                            ));
+                            dnat_applied = Some((ip.dst_ip, Some(inside_ip), opt_tport));
+                        }
                     }
-                    return;
                 }
+                let ip = &effective_ip;
 
                 // Check if destination IP is one of this device's local IPs (within ingress VRF scope) or active VRRP Master VIP
                 let is_local_ip = dev
@@ -3018,6 +3147,18 @@ impl SimEngine {
                         .any(|v| v.is_master && v.virtual_ip == ip.dst_ip);
 
                 if is_local_ip {
+                    // Enforce SRX zone host-inbound-traffic when configured on this zone/interface
+                    if let Some(svc) = host_inbound_service_for_payload(&ip.payload) {
+                        if !dev.security.allows_host_inbound_service(logical_if, svc) {
+                            let msg = format!(
+                                "Security zone host-inbound-traffic denied '{svc}' on {logical_if} ({} -> {})",
+                                ip.src_ip, ip.dst_ip
+                            );
+                            decisions.push(msg.clone());
+                            *dropped_reason = Some(msg);
+                            return;
+                        }
+                    }
                     // Enforce Junos lo0 RE input filter if configured
                     if let Some(fname) =
                         dev.interfaces.get("lo0").and_then(|i| i.filter_input.as_ref())
@@ -3405,36 +3546,246 @@ impl SimEngine {
                     .get(logical_if)
                     .and_then(|i| i.routing_instance.as_deref());
 
-                // Source NAT on transit traffic if configured
-                if !dev.nat_rules.is_empty() {
-                    let (out_if_name, egress_if_ip) = match resolve_route(dev, ingress_vrf, fwd.dst_ip)
-                    {
-                        Some(RouteResolution::Forward(r)) => {
-                            let ip = dev
-                                .interfaces
-                                .get(&r.egress_if)
-                                .and_then(|i| i.ipv4.first())
-                                .map(|c| c.addr);
-                            (Some(r.egress_if), ip)
+                let (out_if_name, egress_if_ip) = match resolve_route(dev, ingress_vrf, fwd.dst_ip) {
+                    Some(RouteResolution::Forward(r)) => {
+                        let eip = dev
+                            .interfaces
+                            .get(&r.egress_if)
+                            .and_then(|i| i.ipv4.first())
+                            .map(|c| c.addr);
+                        (Some(r.egress_if), eip)
+                    }
+                    _ => (None, None),
+                };
+                let out_zone = out_if_name
+                    .as_deref()
+                    .and_then(|oif| dev.security.zone_name_for_interface(oif))
+                    .map(str::to_string);
+
+                let (fwd_proto, fwd_sp, fwd_dp) = extract_l3_ports(&fwd.payload);
+                let orig_src_ip = fwd.src_ip;
+                let mut matched_policy_name = String::from("packet-mode");
+                let mut nat_src_ip = None;
+                let is_return_session = !is_inbound_request(&fwd.payload)
+                    && dev
+                        .security
+                        .find_matching_flow_session(
+                            wire_src_ip,
+                            wire_dst_ip,
+                            fwd_proto,
+                            wire_sp,
+                            wire_dp,
+                        )
+                        .is_some();
+
+                // SRX Security Policy enforcement (only when `security policies` are configured)
+                if dev.security.has_security_policies {
+                    if is_return_session {
+                        decisions.push(format!(
+                            "Security flow session matched return traffic {} -> {}",
+                            fwd.src_ip, fwd.dst_ip
+                        ));
+                    } else if let (Some(fz), Some(tz)) = (in_zone.as_deref(), out_zone.as_deref()) {
+                        let eval = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                            mdev.security.evaluate_policies(
+                                fz,
+                                tz,
+                                fwd.src_ip,
+                                fwd.dst_ip,
+                                fwd_proto,
+                                fwd_sp,
+                                fwd_dp,
+                                true,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some((pol_name, action, log_init)) = eval {
+                            matched_policy_name = pol_name.clone();
+                            if action != SecurityPolicyAction::Permit {
+                                let msg = format!(
+                                    "Security policy '{pol_name}' {} ({fz} -> {tz}) {} -> {}",
+                                    action.label(),
+                                    fwd.src_ip,
+                                    fwd.dst_ip
+                                );
+                                decisions.push(msg.clone());
+                                *dropped_reason = Some(msg);
+                                if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                    if log_init {
+                                        mdev.security.security_logs.push(format!(
+                                            "RT_FLOW_SESSION_DENY: policy={pol_name} {fz}->{tz} {} -> {}",
+                                            fwd.src_ip, fwd.dst_ip
+                                        ));
+                                    }
+                                }
+                                if action == SecurityPolicyAction::Reject
+                                    && !matches!(
+                                        fwd.payload,
+                                        L3Payload::Icmp(
+                                            IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded
+                                        )
+                                    )
+                                {
+                                    let src_ip = dev
+                                        .interfaces
+                                        .get(logical_if)
+                                        .and_then(|i| i.ipv4.first())
+                                        .map(|c| c.addr)
+                                        .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+                                        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                                    if !src_ip.is_unspecified() {
+                                        let unreach = Ipv4Packet {
+                                            src_ip,
+                                            dst_ip: fwd.src_ip,
+                                            ttl: 64,
+                                            protocol: 1,
+                                            payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
+                                        };
+                                        let _ = self.forward_ip_from_device_in_vrf(
+                                            topo,
+                                            dev,
+                                            ingress_vrf,
+                                            unreach,
+                                            decisions,
+                                            outputs,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
+                            decisions.push(format!(
+                                "Security policy '{pol_name}' permit ({fz} -> {tz})"
+                            ));
+                            if log_init {
+                                if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                    mdev.security.security_logs.push(format!(
+                                        "RT_FLOW_SESSION_CREATE: policy={pol_name} {fz}->{tz} {} -> {}",
+                                        fwd.src_ip, fwd.dst_ip
+                                    ));
+                                }
+                            }
                         }
-                        _ => (None, None),
-                    };
-                    if let Some(snat_ip) = apply_source_nat(
+                    } else if in_zone.is_none() || (out_if_name.is_some() && out_zone.is_none()) {
+                        let fz_label = in_zone.as_deref().unwrap_or("none");
+                        let tz_label = out_zone.as_deref().unwrap_or("none");
+                        let msg = format!(
+                            "Security policy denied transit traffic ({fz_label} -> {tz_label}) {} -> {}: unbound security zone",
+                            fwd.src_ip, fwd.dst_ip
+                        );
+                        decisions.push(msg.clone());
+                        *dropped_reason = Some(msg);
+                        return;
+                    }
+                }
+
+                // Commit Destination NAT hit count and reverse state only after security policy permits
+                if out_if_name.is_some() {
+                    if let Some((rule_idx, inside_ip, inside_port, orig_src, vip_ip, vip_port)) =
+                        pending_dnat
+                    {
+                        if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                            if let Some(r) = mdev.nat_rules.get_mut(rule_idx) {
+                                r.hit_count += 1;
+                            }
+                            mdev.security
+                                .dnat_reverse
+                                .insert((inside_ip, inside_port, orig_src), (vip_ip, vip_port));
+                        }
+                    }
+                }
+
+                // Source NAT on new transit flows if configured
+                if !is_return_nat && !is_return_session && !dev.nat_rules.is_empty() {
+                    if let Some((snat_ip, rule_idx)) = apply_source_nat_with_zones(
                         &dev.nat_rules,
                         fwd.src_ip,
                         egress_if_ip,
                         Some(logical_if),
                         out_if_name.as_deref(),
+                        in_zone.as_deref(),
+                        out_zone.as_deref(),
                     ) {
                         let orig_src = fwd.src_ip;
                         fwd.src_ip = snat_ip;
+                        nat_src_ip = Some(snat_ip);
                         if let Some(mdev) = topo.devices.get_mut(&dev.id) {
                             mdev.nat_sessions.insert((snat_ip, fwd.dst_ip), orig_src);
+                            if let Some(r) = mdev.nat_rules.get_mut(rule_idx) {
+                                r.hit_count += 1;
+                            }
                         }
                         decisions.push(format!(
                             "Source NAT translated {} -> {}",
                             orig_src, snat_ip
                         ));
+                    }
+                }
+
+                // Record or update security flow session when security policies or zones are configured
+                if (dev.security.has_security_policies || !dev.security.zones.is_empty())
+                    && out_if_name.is_some()
+                {
+                    if let (Some(fz), Some(tz), Some(oif)) = (
+                        in_zone.as_deref(),
+                        out_zone.as_deref(),
+                        out_if_name.as_deref(),
+                    ) {
+                        if !is_inbound_request(&fwd.payload) {
+                            if is_return_session || is_return_nat {
+                                if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                    if mdev
+                                        .security
+                                        .find_matching_flow_session(
+                                            wire_src_ip,
+                                            wire_dst_ip,
+                                            fwd_proto,
+                                            wire_sp,
+                                            wire_dp,
+                                        )
+                                        .is_some()
+                                    {
+                                        mdev.security.record_flow_session(
+                                            logical_if,
+                                            oif,
+                                            fz,
+                                            tz,
+                                            wire_src_ip,
+                                            wire_dst_ip,
+                                            wire_sp,
+                                            wire_dp,
+                                            None,
+                                            None,
+                                            None,
+                                            fwd_proto,
+                                            &matched_policy_name,
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            let (sess_dst, sess_nat_dst, sess_nat_dport) = match dnat_applied {
+                                Some((orig_d, nat_d, nat_dp)) => (orig_d, nat_d, nat_dp),
+                                None => (fwd.dst_ip, None, None),
+                            };
+                            if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                mdev.security.record_flow_session(
+                                    logical_if,
+                                    oif,
+                                    fz,
+                                    tz,
+                                    orig_src_ip,
+                                    sess_dst,
+                                    fwd_sp,
+                                    l3_dp,
+                                    nat_src_ip,
+                                    sess_nat_dst,
+                                    sess_nat_dport,
+                                    fwd_proto,
+                                    &matched_policy_name,
+                                );
+                            }
+                        }
                     }
                 }
                 decisions.push(format!(
@@ -4280,6 +4631,16 @@ pub fn format_routing_table_filtered(
     table: Option<&str>,
     filter: Option<&str>,
 ) -> String {
+    format_routing_table_with_options(dev, table, filter, None)
+}
+
+/// Formats a routing table with optional prefix/IP and protocol filters (`show route protocol <proto>`).
+pub fn format_routing_table_with_options(
+    dev: &Device,
+    table: Option<&str>,
+    filter: Option<&str>,
+    protocol_filter: Option<&str>,
+) -> String {
     let v4_cidr_filter = filter.and_then(|s| s.parse::<Ipv4Cidr>().ok());
     let v4_ip_filter = if v4_cidr_filter.is_none() {
         filter.and_then(|s| s.parse::<Ipv4Addr>().ok())
@@ -4383,16 +4744,36 @@ pub fn format_routing_table_filtered(
                 .or_default()
                 .push(c);
         }
-        let dest_count = grouped.len();
-        let route_count: usize = grouped.values().map(Vec::len).sum();
-        let mut active_count = 0usize;
-        let mut body = Vec::new();
-        for (_, mut group) in grouped {
+        let mut selected: BTreeMap<(u128, u8), Vec<(RouteCandidateV6, bool)>> = BTreeMap::new();
+        for (k, mut group) in grouped {
             group.sort_by_key(|c| (!c.active_eligible, c.preference));
             let mut active_assigned = false;
-            for (idx, c) in group.into_iter().enumerate() {
-                let marker = if c.active_eligible && !active_assigned {
+            let mut items = Vec::with_capacity(group.len());
+            for c in group {
+                let is_act = if c.active_eligible && !active_assigned {
                     active_assigned = true;
+                    true
+                } else {
+                    false
+                };
+                if protocol_filter.is_none_or(|pf| c.proto.eq_ignore_ascii_case(pf)) {
+                    items.push((c, is_act));
+                }
+            }
+            if !items.is_empty() {
+                selected.insert(k, items);
+            }
+        }
+        if selected.is_empty() {
+            return "inet6.0: 0 destinations, 0 routes".into();
+        }
+        let dest_count = selected.len();
+        let route_count: usize = selected.values().map(Vec::len).sum();
+        let mut active_count = 0usize;
+        let mut body = Vec::new();
+        for (_, group) in selected {
+            for (idx, (c, is_act)) in group.into_iter().enumerate() {
+                let marker = if is_act {
                     active_count += 1;
                     '*'
                 } else {
@@ -4416,7 +4797,7 @@ pub fn format_routing_table_filtered(
     }
 
     if tname == "mpls.0" {
-        if dev.mpls_lfib.is_empty() {
+        if dev.mpls_lfib.is_empty() || protocol_filter.is_some_and(|pf| !pf.eq_ignore_ascii_case("mpls")) {
             return "mpls.0: 0 destinations, 0 routes".into();
         }
         let n = dev.mpls_lfib.len();
@@ -4446,6 +4827,9 @@ pub fn format_routing_table_filtered(
     }
 
     if tname == "inet.3" {
+        if protocol_filter.is_some_and(|pf| !pf.eq_ignore_ascii_case("ldp")) {
+            return "inet.3: 0 destinations, 0 routes".into();
+        }
         let mut ldp_routes: Vec<_> = dev
             .dynamic_routes
             .iter()
@@ -4620,16 +5004,36 @@ pub fn format_routing_table_filtered(
             .or_default()
             .push(c);
     }
-    let dest_count = grouped.len();
-    let route_count: usize = grouped.values().map(Vec::len).sum();
-    let mut active_count = 0usize;
-    let mut out = String::new();
-    for (_, mut group) in grouped {
+    let mut selected: BTreeMap<(u32, u8), Vec<(RouteCandidateV4, bool)>> = BTreeMap::new();
+    for (k, mut group) in grouped {
         group.sort_by_key(|c| (!c.active_eligible, c.preference, c.metric));
         let mut active_assigned = false;
-        for (idx, c) in group.into_iter().enumerate() {
-            let marker = if c.active_eligible && !active_assigned {
+        let mut items = Vec::with_capacity(group.len());
+        for c in group {
+            let is_act = if c.active_eligible && !active_assigned {
                 active_assigned = true;
+                true
+            } else {
+                false
+            };
+            if protocol_filter.is_none_or(|pf| c.proto.eq_ignore_ascii_case(pf)) {
+                items.push((c, is_act));
+            }
+        }
+        if !items.is_empty() {
+            selected.insert(k, items);
+        }
+    }
+    if selected.is_empty() {
+        return format!("{tname}: 0 destinations, 0 routes");
+    }
+    let dest_count = selected.len();
+    let route_count: usize = selected.values().map(Vec::len).sum();
+    let mut active_count = 0usize;
+    let mut out = String::new();
+    for (_, group) in selected {
+        for (idx, (c, is_act)) in group.into_iter().enumerate() {
+            let marker = if is_act {
                 active_count += 1;
                 '*'
             } else {
@@ -5187,6 +5591,82 @@ fn is_inbound_request(payload: &L3Payload) -> bool {
         L3Payload::ServiceProbe { is_reply, .. } => !is_reply,
         L3Payload::Dhcp(_) | L3Payload::Ndp { .. } => false,
         L3Payload::Capwap { op, .. } => op == "Join-Request",
+    }
+}
+
+fn extract_l3_ports(payload: &L3Payload) -> (u8, u16, u16) {
+    match payload {
+        L3Payload::Icmp(_) => (1, 0, 0),
+        L3Payload::Ndp { .. } => (58, 0, 0),
+        L3Payload::HttpProbe {
+            src_port, dst_port, ..
+        } => (6, *src_port, *dst_port),
+        L3Payload::Dns(d) => match d.op {
+            DnsOp::Query | DnsOp::Register => (17, 5353, 53),
+            DnsOp::Response => (17, 53, 5353),
+        },
+        L3Payload::Dhcp(_) => (17, 68, 67),
+        L3Payload::Capwap { .. } => (17, 5246, 5246),
+        L3Payload::ServiceProbe {
+            proto,
+            src_port,
+            dst_port,
+            ..
+        } => (if proto.is_udp() { 17 } else { 6 }, *src_port, *dst_port),
+    }
+}
+
+fn rewrite_l3_ports(
+    payload: &mut L3Payload,
+    new_src_port: Option<u16>,
+    new_dst_port: Option<u16>,
+) {
+    match payload {
+        L3Payload::HttpProbe {
+            src_port, dst_port, ..
+        }
+        | L3Payload::ServiceProbe {
+            src_port, dst_port, ..
+        } => {
+            if let Some(sp) = new_src_port {
+                *src_port = sp;
+            }
+            if let Some(dp) = new_dst_port {
+                *dst_port = dp;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn host_inbound_service_for_payload(payload: &L3Payload) -> Option<&'static str> {
+    match payload {
+        L3Payload::Icmp(IcmpPacket::EchoRequest { .. }) => Some("ping"),
+        L3Payload::Icmp(_) => None,
+        L3Payload::HttpProbe {
+            is_reply: false,
+            dst_port,
+            ..
+        } => Some(if *dst_port == 443 { "https" } else { "http" }),
+        L3Payload::Dns(d) if matches!(d.op, DnsOp::Query | DnsOp::Register) => Some("dns"),
+        L3Payload::Dhcp(d) if matches!(d.op, DhcpOp::Discover | DhcpOp::Request) => Some("dhcp"),
+        L3Payload::ServiceProbe {
+            proto,
+            is_reply: false,
+            dst_port,
+            ..
+        } => match proto {
+            ServiceProto::Ssh => Some("ssh"),
+            ServiceProto::Telnet => Some("telnet"),
+            ServiceProto::Ftp => Some("ftp"),
+            ServiceProto::Tftp => Some("tftp"),
+            ServiceProto::Snmp => Some("snmp"),
+            ServiceProto::Smtp => Some("smtp"),
+            ServiceProto::Tcp if *dst_port == 80 => Some("http"),
+            ServiceProto::Tcp if *dst_port == 443 => Some("https"),
+            _ => Some("any-service"),
+        },
+        _ => None,
     }
 }
 
