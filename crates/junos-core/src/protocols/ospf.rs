@@ -312,6 +312,7 @@ fn recompute_ospf_scope(topo: &mut Topology, vrf: Option<&str>) {
                                 as_path: Vec::new(),
                                 local_pref: 100,
                                 med: 0,
+                                ecmp_next_hops: Vec::new(),
                             },
                         );
                     }
@@ -359,6 +360,7 @@ fn recompute_ospf_scope(topo: &mut Topology, vrf: Option<&str>) {
                                 as_path: Vec::new(),
                                 local_pref: 100,
                                 med: 0,
+                                ecmp_next_hops: Vec::new(),
                             });
                             break;
                         }

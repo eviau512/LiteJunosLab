@@ -1,9 +1,10 @@
 use egui::{ColorImage, Context, SizeHint, TextureFilter, TextureHandle, TextureOptions};
-use junos_core::DeviceKind;
+use junos_core::{DeviceKind, SwitchOsMode};
 
 const SVG_ROUTER: &[u8] = include_bytes!("../../../assets/icons/router.svg");
 const SVG_L2SW: &[u8] = include_bytes!("../../../assets/icons/l2sw.svg");
 const SVG_L3SW: &[u8] = include_bytes!("../../../assets/icons/l3sw.svg");
+const SVG_L3SW_LEGACY: &[u8] = include_bytes!("../../../assets/icons/l3sw_legacy.svg");
 const SVG_WLC_CLASSIC: &[u8] = include_bytes!("../../../assets/icons/wlc_classic.svg");
 const SVG_MIST_AC: &[u8] = include_bytes!("../../../assets/icons/mist_ac.svg");
 const SVG_AP: &[u8] = include_bytes!("../../../assets/icons/ap.svg");
@@ -14,6 +15,7 @@ pub struct IconSet {
     pub router: TextureHandle,
     pub l2sw: TextureHandle,
     pub l3sw: TextureHandle,
+    pub l3sw_legacy: TextureHandle,
     pub wlc_classic: TextureHandle,
     pub mist_ac: TextureHandle,
     pub ap: TextureHandle,
@@ -27,6 +29,7 @@ impl IconSet {
             router: load_svg_texture(ctx, "icon_router", SVG_ROUTER),
             l2sw: load_svg_texture(ctx, "icon_l2sw", SVG_L2SW),
             l3sw: load_svg_texture(ctx, "icon_l3sw", SVG_L3SW),
+            l3sw_legacy: load_svg_texture(ctx, "icon_l3sw_legacy", SVG_L3SW_LEGACY),
             wlc_classic: load_svg_texture(ctx, "icon_wlc_classic", SVG_WLC_CLASSIC),
             mist_ac: load_svg_texture(ctx, "icon_mist_ac", SVG_MIST_AC),
             ap: load_svg_texture(ctx, "icon_ap", SVG_AP),
@@ -44,6 +47,13 @@ impl IconSet {
             DeviceKind::MistAc => &self.mist_ac,
             DeviceKind::WirelessAp => &self.ap,
             DeviceKind::Pc => &self.pc,
+        }
+    }
+
+    pub fn for_device_with_mode(&self, kind: DeviceKind, os_mode: SwitchOsMode) -> &TextureHandle {
+        match (kind, os_mode) {
+            (DeviceKind::L3Switch, SwitchOsMode::Legacy) => &self.l3sw_legacy,
+            _ => self.for_device(kind),
         }
     }
 
@@ -84,7 +94,7 @@ fn load_svg_texture(ctx: &Context, name: &str, bytes: &[u8]) -> TextureHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::load_app_icon;
+    use super::{load_app_icon, SVG_L3SW, SVG_L3SW_LEGACY};
 
     #[test]
     fn test_load_app_icon_returns_valid_rgba() {
@@ -92,5 +102,14 @@ mod tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn test_l3sw_els_and_legacy_svgs_are_distinct() {
+        let els = std::str::from_utf8(SVG_L3SW).expect("valid utf8 SVG");
+        let legacy = std::str::from_utf8(SVG_L3SW_LEGACY).expect("valid utf8 SVG");
+        assert!(els.contains("<svg"));
+        assert!(legacy.contains("<svg"));
+        assert_ne!(els, legacy);
     }
 }

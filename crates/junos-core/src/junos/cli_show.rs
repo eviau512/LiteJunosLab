@@ -2412,8 +2412,17 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             }
             let st = if p.established { "Established" } else { "Active" };
             let typ = if p.is_ibgp { "Internal" } else { "External" };
+            let fam_list = if p.families.is_empty() {
+                "inet-unicast".to_string()
+            } else {
+                p.families.join(", ")
+            };
+            let mh_note = p
+                .multihop_ttl
+                .map(|t| format!(", Multihop TTL: {t}"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "Peer: {} AS {} Local AS {} Type: {} State: {}\n  Group: {}, Accepted prefixes: {}, RR Cluster: {}\n",
+                "Peer: {} AS {} Local AS {} Type: {} State: {}\n  Group: {}, Accepted prefixes: {}, RR Cluster: {}, NLRI: {}{}\n",
                 p.peer_ip,
                 p.peer_as,
                 p.local_as,
@@ -2421,7 +2430,9 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                 st,
                 p.group,
                 p.received_prefixes,
-                p.cluster_id.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
+                p.cluster_id.map(|c| c.to_string()).unwrap_or_else(|| "none".into()),
+                fam_list,
+                mh_note,
             ));
         }
         if out.is_empty() {
@@ -2443,10 +2454,15 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         dev.bgp_peers.len()
     );
     for p in &dev.bgp_peers {
-        let st = if p.established {
-            format!("Establ ({} pfx)", p.received_prefixes)
+        let fam_note = if p.families.iter().any(|f| f != "inet-unicast") {
+            format!(" [{}]", p.families.join(","))
         } else {
-            "Active".into()
+            String::new()
+        };
+        let st = if p.established {
+            format!("Establ ({} pfx){fam_note}", p.received_prefixes)
+        } else {
+            format!("Active{fam_note}")
         };
         out.push_str(&format!(
             "{:<24} {:<7} 10      10      0      0     00:05:00    {st}\n",
@@ -4728,11 +4744,19 @@ fn show_policy(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             if let Some(p) = term.from_protocol {
                 out.push_str(&format!("    from protocol {}\n", p.junos_name()));
             }
+            if let Some(ifn) = &term.from_interface {
+                out.push_str(&format!("    from interface {ifn}\n"));
+            }
             if let Some(pl) = &term.from_prefix_list {
                 out.push_str(&format!("    from prefix-list {pl}\n"));
             }
-            for rf in &term.from_route_filters {
-                out.push_str(&format!("    from route-filter {rf}\n"));
+            for (rf, mode) in &term.from_route_filters {
+                let m = match mode {
+                    crate::protocols::types::RouteFilterMatch::Exact => "exact",
+                    crate::protocols::types::RouteFilterMatch::OrLonger => "orlonger",
+                    crate::protocols::types::RouteFilterMatch::Longer => "longer",
+                };
+                out.push_str(&format!("    from route-filter {rf} {m}\n"));
             }
             if let Some(lp) = term.local_pref {
                 out.push_str(&format!("    then local-preference {lp}\n"));
@@ -4742,6 +4766,9 @@ fn show_policy(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             }
             if term.next_hop_self {
                 out.push_str("    then next-hop self\n");
+            }
+            if term.load_balance_per_packet {
+                out.push_str("    then load-balance per-packet\n");
             }
             if let Some(acc) = term.accept {
                 out.push_str(&format!("    then {}\n", if acc { "accept" } else { "reject" }));

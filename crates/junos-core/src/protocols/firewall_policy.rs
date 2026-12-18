@@ -5,7 +5,7 @@ use crate::junos::config_tree::ConfigNode;
 use crate::model::{Ipv4Cidr, Ipv6Cidr};
 use crate::protocols::types::{
     FirewallActionKind, FirewallFilter, FirewallMatchProto, FirewallTerm, PolicyOptions,
-    PolicyStatement, PolicyTerm, RoutingProtocol,
+    PolicyStatement, PolicyTerm, RouteFilterMatch, RoutingProtocol,
 };
 
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
@@ -89,6 +89,11 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
                 };
             }
         }
+        if let Some(if_n) = from.children.get("interface").filter(|n| n.active) {
+            if let Some(ifn) = first_active_key(if_n) {
+                term.from_interface = Some(crate::protocols::security::normalize_protocol_if_name(ifn));
+            }
+        }
         if let Some(pl_n) = from.children.get("prefix-list").filter(|n| n.active) {
             term.from_prefix_list = first_active_key(pl_n).cloned();
         }
@@ -98,7 +103,14 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
                     continue;
                 }
                 if let Ok(cidr) = k.parse::<Ipv4Cidr>() {
-                    term.from_route_filters.push(cidr);
+                    let match_mode = if c.children.get("exact").is_some_and(|n| n.active) {
+                        RouteFilterMatch::Exact
+                    } else if c.children.get("longer").is_some_and(|n| n.active) {
+                        RouteFilterMatch::Longer
+                    } else {
+                        RouteFilterMatch::OrLonger
+                    };
+                    term.from_route_filters.push((cidr, match_mode));
                 }
             }
         }
@@ -131,6 +143,14 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
         {
             term.next_hop_self = true;
         }
+        if then
+            .children
+            .get("load-balance")
+            .filter(|n| n.active)
+            .is_some_and(|n| n.children.get("per-packet").is_some_and(|p| p.active))
+        {
+            term.load_balance_per_packet = true;
+        }
         if then.children.get("accept").is_some_and(|n| n.active) {
             term.accept = Some(true);
         } else if then.children.get("reject").is_some_and(|n| n.active) {
@@ -146,6 +166,7 @@ pub struct PolicyEvalOutcome {
     pub local_pref: Option<u32>,
     pub metric: Option<u32>,
     pub next_hop_self: bool,
+    pub load_balance_per_packet: bool,
 }
 
 pub fn evaluate_export_policy(
@@ -154,23 +175,41 @@ pub fn evaluate_export_policy(
     prefix: Ipv4Cidr,
     source_proto: Option<RoutingProtocol>,
 ) -> PolicyEvalOutcome {
+    evaluate_export_policy_with_if(opts, policy_name, prefix, source_proto, None)
+}
+
+pub fn evaluate_export_policy_with_if(
+    opts: &PolicyOptions,
+    policy_name: &str,
+    prefix: Ipv4Cidr,
+    source_proto: Option<RoutingProtocol>,
+    source_if: Option<&str>,
+) -> PolicyEvalOutcome {
     let Some(stmt) = opts.statements.get(policy_name) else {
         return PolicyEvalOutcome {
             accepted: false,
             local_pref: None,
             metric: None,
             next_hop_self: false,
+            load_balance_per_packet: false,
         };
     };
 
     let mut local_pref = None;
     let mut metric = None;
     let mut next_hop_self = false;
+    let mut load_balance_per_packet = false;
     let mut matched_any = false;
 
     for term in &stmt.terms {
         if let Some(req_proto) = term.from_protocol {
             if source_proto != Some(req_proto) {
+                continue;
+            }
+        }
+        if let Some(req_if) = &term.from_interface {
+            let norm_src = source_if.map(crate::protocols::security::normalize_protocol_if_name);
+            if norm_src.as_deref() != Some(req_if.as_str()) {
                 continue;
             }
         }
@@ -189,10 +228,17 @@ pub fn evaluate_export_policy(
             }
         }
         if !term.from_route_filters.is_empty()
-            && !term
-                .from_route_filters
-                .iter()
-                .any(|c| c.contains(prefix.addr) && prefix.prefix_len >= c.prefix_len)
+            && !term.from_route_filters.iter().any(|(c, mode)| match mode {
+                RouteFilterMatch::Exact => {
+                    c.network_cidr() == prefix.network_cidr() && c.prefix_len == prefix.prefix_len
+                }
+                RouteFilterMatch::OrLonger => {
+                    c.contains(prefix.addr) && prefix.prefix_len >= c.prefix_len
+                }
+                RouteFilterMatch::Longer => {
+                    c.contains(prefix.addr) && prefix.prefix_len > c.prefix_len
+                }
+            })
         {
             continue;
         }
@@ -207,12 +253,16 @@ pub fn evaluate_export_policy(
         if term.next_hop_self {
             next_hop_self = true;
         }
+        if term.load_balance_per_packet {
+            load_balance_per_packet = true;
+        }
         if let Some(acc) = term.accept {
             return PolicyEvalOutcome {
                 accepted: acc,
                 local_pref,
                 metric,
                 next_hop_self,
+                load_balance_per_packet,
             };
         }
     }
@@ -222,6 +272,7 @@ pub fn evaluate_export_policy(
         local_pref,
         metric,
         next_hop_self,
+        load_balance_per_packet,
     }
 }
 

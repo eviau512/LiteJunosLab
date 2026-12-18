@@ -1565,7 +1565,7 @@ impl SimEngine {
             return Err("Destination is a local interface on this host".into());
         }
 
-        let route = match resolve_route(dev, vrf, pkt.dst_ip) {
+        let route = match resolve_route_with_hash(dev, vrf, pkt.dst_ip, compute_flow_hash(&pkt)) {
             Some(RouteResolution::Forward(r)) => r,
             Some(RouteResolution::Discard) => {
                 return Err("Packet discarded by static discard route".into());
@@ -4190,7 +4190,7 @@ impl SimEngine {
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
     ) -> Result<(), String> {
-        let route = match resolve_route(dev, vrf, pkt.dst_ip) {
+        let route = match resolve_route_with_hash(dev, vrf, pkt.dst_ip, compute_flow_hash(&pkt)) {
             Some(RouteResolution::Forward(r)) => r,
             Some(RouteResolution::Discard) => {
                 decisions.push(format!(
@@ -4707,13 +4707,38 @@ fn build_egress_l2_frame(
 }
 
 fn physical_if_name(name: &str) -> &str {
-    if is_svi_if(name) || name == "lo0" || name.starts_with("st0.") {
+    if is_svi_if(name) || name == "lo0" || name.starts_with("lo0.") || name.starts_with("st0.") {
         return name;
     }
     name.split('.').next().unwrap_or(name)
 }
 
+fn compute_flow_hash(pkt: &Ipv4Packet) -> u64 {
+    let (proto, sp, dp) = extract_l3_ports(&pkt.payload);
+    let mut h: u64 = 0x517cc1b727220a95;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x9e3779b97f4a7c15);
+        *acc ^= *acc >> 30;
+    };
+    mix(&mut h, u32::from(pkt.src_ip) as u64);
+    mix(&mut h, u32::from(pkt.dst_ip) as u64);
+    mix(&mut h, proto as u64);
+    mix(&mut h, sp as u64);
+    mix(&mut h, dp as u64);
+    h
+}
+
 fn resolve_route(dev: &Device, vrf: Option<&str>, dst_ip: Ipv4Addr) -> Option<RouteResolution> {
+    resolve_route_with_hash(dev, vrf, dst_ip, 0)
+}
+
+fn resolve_route_with_hash(
+    dev: &Device,
+    vrf: Option<&str>,
+    dst_ip: Ipv4Addr,
+    flow_hash: u64,
+) -> Option<RouteResolution> {
     // 1. Unified Longest Prefix Match + lowest preference across Direct (pref 0), Static, and Dynamic routes
     let mut best: Option<(u8, u32, RouteResolution)> = None;
 
@@ -4805,10 +4830,15 @@ fn resolve_route(dev: &Device, vrf: Option<&str>, dst_ip: Ipv4Addr) -> Option<Ro
         if dr.vrf.as_deref() != vrf || !dr.prefix.contains(dst_ip) {
             continue;
         }
-        // Only resolve transport via direct reachability (or fallback to specified egress_if)
-        let mut nh_route = resolve_direct_only(dev, None, dr.next_hop_ip)
-            .or_else(|| {
-                let iface = dev.interfaces.get(&dr.egress_if).filter(|i| i.is_up())?;
+        let mut cand_hops: Vec<(Ipv4Addr, &str)> = vec![(dr.next_hop_ip, dr.egress_if.as_str())];
+        if dev.ecmp_load_balance && !dr.ecmp_next_hops.is_empty() {
+            for (enh, eif) in &dr.ecmp_next_hops {
+                cand_hops.push((*enh, eif.as_str()));
+            }
+        }
+        let resolve_hop = |nh_ip: Ipv4Addr, eif: &str| -> Option<RouteMatch> {
+            resolve_direct_only(dev, None, nh_ip).or_else(|| {
+                let iface = dev.interfaces.get(eif).filter(|i| i.is_up())?;
                 let src_ip = iface
                     .ipv4
                     .first()
@@ -4816,17 +4846,23 @@ fn resolve_route(dev: &Device, vrf: Option<&str>, dst_ip: Ipv4Addr) -> Option<Ro
                     .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
                     .unwrap_or(Ipv4Addr::UNSPECIFIED);
                 Some(RouteMatch {
-                    egress_if: dr.egress_if.clone(),
-                    next_hop_ip: dr.next_hop_ip,
+                    egress_if: eif.to_string(),
+                    next_hop_ip: nh_ip,
                     egress_vlan: iface_egress_vlan(dev, iface),
                     src_ip,
                     mpls_push_labels: Vec::new(),
                 })
-            });
-        let Some(mut route_m) = nh_route.take() else {
-            continue;
+            })
         };
-        route_m.next_hop_ip = dr.next_hop_ip;
+        let mut resolved_matches: Vec<RouteMatch> = cand_hops
+            .into_iter()
+            .filter_map(|(nh, eif)| resolve_hop(nh, eif))
+            .collect();
+        if resolved_matches.is_empty() {
+            continue;
+        }
+        let idx = (flow_hash as usize) % resolved_matches.len();
+        let mut route_m = resolved_matches.swap_remove(idx);
         route_m.mpls_push_labels = dr.mpls_push_labels.clone();
         // Prefer L3Vpn VRF source IP from VRF interface if inside VRF
         if vrf.is_some() {
@@ -5162,7 +5198,7 @@ pub fn format_routing_table_with_options(
         active_eligible: bool,
         proto: &'static str,
         metric_note: String,
-        hop_line: String,
+        hop_lines: Vec<String>,
     }
     let mut cands: Vec<RouteCandidateV4> = Vec::new();
     for iface in dev.interfaces.values() {
@@ -5178,7 +5214,7 @@ pub fn format_routing_table_with_options(
                 active_eligible: true,
                 proto: "Direct",
                 metric_note: String::new(),
-                hop_line: format!("> via {}", iface.name),
+                hop_lines: vec![format!("> via {}", iface.name)],
             });
             let host_cidr = Ipv4Cidr {
                 addr: cidr.addr,
@@ -5191,7 +5227,7 @@ pub fn format_routing_table_with_options(
                 active_eligible: true,
                 proto: "Local",
                 metric_note: String::new(),
-                hop_line: format!("  Local via {}", iface.name),
+                hop_lines: vec![format!("  Local via {}", iface.name)],
             });
         }
     }
@@ -5218,7 +5254,7 @@ pub fn format_routing_table_with_options(
             active_eligible: reachable,
             proto: "Static",
             metric_note: String::new(),
-            hop_line: format!("> {}", r.next_hop),
+            hop_lines: vec![format!("> {}", r.next_hop)],
         });
     }
     for dr in &dev.dynamic_routes {
@@ -5239,6 +5275,14 @@ pub fn format_routing_table_with_options(
             let asns: Vec<String> = dr.as_path.iter().map(|a| a.to_string()).collect();
             format!(", AS path: {} I", asns.join(" "))
         };
+        let mut hop_lines = vec![format!(
+            "> to {} via {}{push_note}{as_note}",
+            dr.next_hop_ip, dr.egress_if
+        )];
+        for (enh, eif) in &dr.ecmp_next_hops {
+            let prefix_mark = if dev.ecmp_load_balance { ">" } else { " " };
+            hop_lines.push(format!("{prefix_mark} to {enh} via {eif}{push_note}{as_note}"));
+        }
         cands.push(RouteCandidateV4 {
             prefix: dr.prefix,
             preference: dr.preference,
@@ -5246,10 +5290,7 @@ pub fn format_routing_table_with_options(
             active_eligible: reachable,
             proto: dr.protocol.junos_name(),
             metric_note: format!(", metric {}", dr.metric),
-            hop_line: format!(
-                "> to {} via {}{push_note}{as_note}",
-                dr.next_hop_ip, dr.egress_if
-            ),
+            hop_lines,
         });
     }
 
@@ -5322,9 +5363,12 @@ pub fn format_routing_table_with_options(
                 String::new()
             };
             out.push_str(&format!(
-                "{:<19}{marker}[{}/{}] 00:05:00{}\n                    {}\n",
-                pfx_col, c.proto, c.preference, c.metric_note, c.hop_line
+                "{:<19}{marker}[{}/{}] 00:05:00{}\n",
+                pfx_col, c.proto, c.preference, c.metric_note
             ));
+            for hl in c.hop_lines {
+                out.push_str(&format!("                    {hl}\n"));
+            }
         }
     }
     format!(

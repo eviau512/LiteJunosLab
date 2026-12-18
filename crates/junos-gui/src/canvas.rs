@@ -316,7 +316,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
         }
 
         let img_rect = Rect::from_center_size(center, Vec2::splat(icon_size));
-        let tex = app.icons.for_device(dev.kind);
+        let tex = app.icons.for_device_with_mode(dev.kind, dev.os_mode);
         painter.image(
             tex.id(),
             img_rect,

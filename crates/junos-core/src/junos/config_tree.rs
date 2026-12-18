@@ -177,6 +177,10 @@ impl ConfigNode {
                 | "icmp-type"
                 | "version"
                 | "port"
+                | "ttl"
+                | "loops"
+                | "load-balance"
+                | "local-as"
         )
     }
 
@@ -1639,7 +1643,9 @@ pub fn apply_junos_config(device: &mut Device) {
                             sub.filter_output = fo4;
                             sub.filter_input_v6 = fi6;
                             sub.filter_output_v6 = fo6;
-                            if let Some(v) = vid {
+                            if if_name == "lo0" {
+                                sub.port_mode = SwitchPortMode::Routed;
+                            } else if let Some(v) = vid {
                                 sub.port_mode = SwitchPortMode::Access { vlan_id: v };
                             }
                             vrrp_groups.extend(parse_unit_vrrp(u_node, &sub_name));
@@ -1695,6 +1701,23 @@ pub fn apply_junos_config(device: &mut Device) {
     device.firewall_filters = fw4;
     device.firewall_filters_v6 = fw6;
     device.policy_options = parse_policy_options(active);
+    device.ecmp_load_balance = active
+        .get_path(&[
+            "routing-options".into(),
+            "forwarding-table".into(),
+            "export".into(),
+        ])
+        .filter(|n| n.active)
+        .is_some_and(|exp| {
+            exp.children.iter().any(|(pname, pnode)| {
+                pnode.active
+                    && device
+                        .policy_options
+                        .statements
+                        .get(pname)
+                        .is_some_and(|st| st.terms.iter().any(|t| t.load_balance_per_packet))
+            })
+        });
 
     // 6. Parse routing-instances (virtual-router / vrf)
     let mut instances = BTreeMap::new();

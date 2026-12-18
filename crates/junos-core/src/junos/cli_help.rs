@@ -2340,14 +2340,41 @@ fn protocols_candidates(
             }
             if rel.len() == 4 && rel[2] == "group" {
                 return vec![
+                    opt("as-override", "Override peer AS with local AS"),
                     opt("cluster", "Route reflector cluster ID"),
                     opt("export", "Export policy name"),
+                    opt("family", "Protocol family for BGP group"),
                     opt("import", "Import policy name"),
                     opt("local-address", "Local BGP session source IP"),
                     opt("local-as", "Local AS override"),
+                    opt("loops", "Allow local AS loops in AS path"),
+                    opt("multihop", "Configure eBGP multihop"),
+                    opt("multipath", "Allow BGP ECMP multipath"),
                     opt("neighbor", "BGP neighbor IPv4 address"),
                     opt("peer-as", "Peer autonomous system"),
                     opt("type", "Peer type (internal | external)"),
+                ];
+            }
+            if rel.len() == 5 && rel[2] == "group" && rel[4] == "family" {
+                return vec![
+                    opt("evpn", "EVPN NLRI"),
+                    opt("inet", "IPv4 NLRI"),
+                    opt("inet-vpn", "L3VPN IPv4 NLRI"),
+                ];
+            }
+            if rel.len() == 6 && rel[2] == "group" && rel[4] == "family" && rel[5] == "evpn" {
+                return vec![opt("signaling", "Enable EVPN signaling")];
+            }
+            if rel.len() == 6 && rel[2] == "group" && rel[4] == "family" && rel[5] == "inet" {
+                return vec![opt("unicast", "IPv4 unicast")];
+            }
+            if rel.len() == 5 && rel[2] == "group" && rel[4] == "multipath" {
+                return vec![opt("multiple-as", "Allow ECMP across distinct AS paths")];
+            }
+            if rel.len() == 5 && rel[2] == "group" && rel[4] == "multihop" {
+                return vec![
+                    opt("no-nexthop-change", "Preserve BGP next-hop over eBGP multihop"),
+                    opt("ttl", "Multihop IP TTL value"),
                 ];
             }
             if rel.len() == 5 && rel[2] == "group" && rel[4] == "type" {
@@ -2529,6 +2556,7 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
     }
     if rel.last().is_some_and(|s| s == "from") {
         return vec![
+            opt("interface", "Match direct route source interface"),
             opt("prefix-list", "Match named prefix-list"),
             opt("protocol", "Match source protocol (direct | static | ospf | isis | rip | bgp)"),
             opt("route-filter", "Match prefix range"),
@@ -2537,11 +2565,15 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
     if rel.last().is_some_and(|s| s == "then") {
         return vec![
             opt("accept", "Accept matching route"),
+            opt("load-balance", "Configure forwarding-table load-balance"),
             opt("local-preference", "Set BGP local preference"),
             opt("metric", "Set IGP/MED metric"),
             opt("next-hop", "Override next-hop (self)"),
             opt("reject", "Reject matching route"),
         ];
+    }
+    if rel.last().is_some_and(|s| s == "load-balance") {
+        return vec![opt("per-packet", "Per-flow ECMP load balancing")];
     }
     Vec::new()
 }
@@ -3882,10 +3914,14 @@ fn routing_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Stri
     if rel.len() == 1 {
         return vec![
             opt("autonomous-system", "Local BGP autonomous system number"),
+            opt("forwarding-table", "Forwarding table options (ECMP export)"),
             opt("rib", "Routing table options (e.g. inet6.0)"),
             opt("router-id", "Global router ID"),
             opt("static", "Static routes"),
         ];
+    }
+    if rel.len() == 2 && rel[1] == "forwarding-table" {
+        return vec![opt("export", "Forwarding table export policy")];
     }
     if rel.len() == 2 && rel[1] == "static" {
         return vec![opt("route", "Static route prefix")];

@@ -382,6 +382,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                 as_path: Vec::new(),
                 local_pref: 100,
                 med: 0,
+                ecmp_next_hops: Vec::new(),
             });
         }
     }
@@ -487,6 +488,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                                 as_path: Vec::new(),
                                 local_pref: 100,
                                 med: 0,
+                                ecmp_next_hops: Vec::new(),
                             });
                         }
                     }

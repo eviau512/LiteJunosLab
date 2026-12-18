@@ -69,6 +69,8 @@ pub struct DynamicRoute {
     pub as_path: Vec<u32>,
     pub local_pref: u32,
     pub med: u32,
+    #[serde(default)]
+    pub ecmp_next_hops: Vec<(Ipv4Addr, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,15 +158,27 @@ pub struct FirewallFilter {
     pub terms: Vec<FirewallTerm>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RouteFilterMatch {
+    Exact,
+    #[default]
+    OrLonger,
+    Longer,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PolicyTerm {
     pub name: String,
     pub from_protocol: Option<RoutingProtocol>,
+    #[serde(default)]
+    pub from_interface: Option<String>,
     pub from_prefix_list: Option<String>,
-    pub from_route_filters: Vec<Ipv4Cidr>,
+    pub from_route_filters: Vec<(Ipv4Cidr, RouteFilterMatch)>,
     pub local_pref: Option<u32>,
     pub metric: Option<u32>,
     pub next_hop_self: bool,
+    #[serde(default)]
+    pub load_balance_per_packet: bool,
     pub accept: Option<bool>,
 }
 
@@ -303,6 +317,10 @@ pub struct BgpPeerState {
     pub received_prefixes: usize,
     pub export_policy: Option<String>,
     pub cluster_id: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub families: Vec<String>,
+    #[serde(default)]
+    pub multihop_ttl: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

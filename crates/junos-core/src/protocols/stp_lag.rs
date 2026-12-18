@@ -263,6 +263,11 @@ fn switch_adjacencies(
             }
             if matches!(iface.port_mode, SwitchPortMode::Routed)
                 && !dev.lag_members.contains_key(&iface.name)
+                || dev
+                    .lag_members
+                    .get(&iface.name)
+                    .and_then(|ae| dev.interfaces.get(ae))
+                    .is_some_and(|a| matches!(a.port_mode, SwitchPortMode::Routed))
             {
                 continue;
             }
@@ -422,6 +427,11 @@ pub fn recompute_stp(topo: &mut Topology) {
                 }
                 if matches!(iface.port_mode, SwitchPortMode::Routed)
                     && !dev.lag_members.contains_key(&iface.name)
+                    || dev
+                        .lag_members
+                        .get(&iface.name)
+                        .and_then(|ae| dev.interfaces.get(ae))
+                        .is_some_and(|a| matches!(a.port_mode, SwitchPortMode::Routed))
                 {
                     continue;
                 }

@@ -1,0 +1,12 @@
+# LiteJunosLab EVPN-VXLAN / IP Fabric / Apstra Roadmap
+
+This roadmap captures the architecture-audited 5-phase plan for adding Juniper Data Center (**JNCIS-DC / JNCIP-DC**) EVPN-VXLAN emulation to LiteJunosLab while keeping `.jlab` v1 serialization backward compatible and EX2200 Legacy isolated.
+
+| Phase | Scope | Status | Verification |
+| :--- | :--- | :--- | :--- |
+| **Phase 1** | **IP Fabric Underlay + BGP/ECMP Base**: Two-phase BGP convergence (Underlay → Overlay), eBGP TTL=1 & `multihop [ttl N] [no-nexthop-change]`, `multipath [multiple-as]`, `as-override`, `loops`, `family evpn signaling`, `from interface` / `route-filter exact\|orlonger`, `forwarding-table export ... load-balance per-packet` ECMP forwarding & `show route` rendering, routed LAG STP & `lo0.X` fixes | **Implemented** | [`crates/junos-core/tests/ip_fabric_ecmp_tests.rs`](../crates/junos-core/tests/ip_fabric_ecmp_tests.rs) |
+| **Phase 2** | **EVPN-VXLAN L2 Extension (Type-2 + Type-3)**: `default-switch` (`switch-options vtep-source-interface`, `route-distinguisher`, `vrf-target`, `protocols evpn encapsulation vxlan`, `extended-vni-list`, `vlans ... vxlan vni`), `L3Payload::Vxlan { vni, inner }` (UDP/4789) + Packet Inspector, pure-L2 ARP snooping + incremental Type-2 sync, Type-3 IMET ingress replication, `show evpn database` / `bgp.evpn.0` | Planned | — |
+| **Phase 3A** | **Distributed Gateway & ERB / CRB (Asymmetric IRB)**: ERB Anycast IRB (`irb.X mac ...` + `default-gateway no-gateway-community`) and CRB/VGA (`virtual-gateway-address`, `virtual-gateway-v4-mac`, `virtual-gateway-accept-data`) | Planned | — |
+| **Phase 3B** | **EVPN Type-5 + Symmetric IRB (L3-VNI)**: VRF-isolated runtime ARP table (`#[serde(skip)]`), per-Leaf RMAC, `routing-instances <VRF> protocols evpn ip-prefix-routes` (`advertise direct-nexthop`, `encapsulation vxlan`, `vni <L3-VNI>`), overlapping-subnet multi-tenant isolation | Planned | — |
+| **Phase 4** | **ESI-LAG Multihoming (Type-1 / Type-4)**: `interfaces aeX esi <10-byte-id> all-active\|single-active` + LACP `system-id`, `aeX` flow-hash member selection + multi-homed STP exemption, Type-4 DF election, VXLAN **Local Bias Split-Horizon**, Mass Withdraw failover | Planned | — |
+| **Optional** | **Lightweight Apstra Intent Layer**: GUI Fabric Intent & IBA-style Drift Validation (BGP session symmetry, ECMP path count, VNI/GW/ESI consistency checks) + DC built-in labs | Planned | — |

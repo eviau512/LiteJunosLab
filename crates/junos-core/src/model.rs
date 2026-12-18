@@ -519,6 +519,8 @@ pub struct Device {
     #[serde(skip)]
     pub policy_options: PolicyOptions,
     #[serde(skip)]
+    pub ecmp_load_balance: bool,
+    #[serde(skip)]
     pub vrrp_groups: Vec<VrrpGroupState>,
     #[serde(skip)]
     pub nat_rules: Vec<NatRule>,
@@ -674,6 +676,7 @@ impl Device {
             firewall_filters_v6: BTreeMap::new(),
             firewall_counters: BTreeMap::new(),
             policy_options: PolicyOptions::default(),
+            ecmp_load_balance: false,
             vrrp_groups: Vec::new(),
             nat_rules: Vec::new(),
             nat_sessions: BTreeMap::new(),

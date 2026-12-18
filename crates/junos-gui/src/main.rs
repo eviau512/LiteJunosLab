@@ -318,11 +318,19 @@ impl eframe::App for LabApp {
                                 },
                             ),
                             (
-                                "L3 Switch",
-                                "EX-L3 · ELS/Legacy",
+                                "L3 Switch (ELS)",
+                                "EX-L3 · Modern ELS",
                                 PaletteItem {
                                     kind: DeviceKind::L3Switch,
                                     os_mode: SwitchOsMode::Els,
+                                },
+                            ),
+                            (
+                                "L3 Switch (Legacy)",
+                                "EX-L3 · Non-ELS",
+                                PaletteItem {
+                                    kind: DeviceKind::L3Switch,
+                                    os_mode: SwitchOsMode::Legacy,
                                 },
                             ),
                         ],
@@ -383,7 +391,9 @@ impl eframe::App for LabApp {
                                         ui.set_min_width(155.0);
                                         ui.horizontal(|ui| {
                                             ui.add(egui::Image::from_texture((
-                                                self.icons.for_device(item.kind).id(),
+                                                self.icons
+                                                    .for_device_with_mode(item.kind, item.os_mode)
+                                                    .id(),
                                                 egui::vec2(26.0, 26.0),
                                             )));
                                             ui.vertical(|ui| {
