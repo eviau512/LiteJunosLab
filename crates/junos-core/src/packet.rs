@@ -34,6 +34,8 @@ pub struct EthernetFrame {
     pub mpls_labels: Vec<MplsLabel>,
     pub ethertype: u16,
     pub payload: L2Payload,
+    #[serde(default)]
+    pub l3_data_bytes: Option<u16>,
 }
 
 impl EthernetFrame {
@@ -53,6 +55,7 @@ impl EthernetFrame {
             mpls_labels: Vec::new(),
             ethertype,
             payload,
+            l3_data_bytes: None,
         }
     }
 

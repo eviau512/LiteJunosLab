@@ -45,11 +45,7 @@ pub fn recompute_isis(topo: &mut Topology) {
                 if !c.active || c.children.get("disable").is_some_and(|n| n.active) {
                     continue;
                 }
-                let phys = if name.starts_with("irb.") || name.starts_with("vlan.") {
-                    name.clone()
-                } else {
-                    name.split('.').next().unwrap_or(name).to_string()
-                };
+                let phys = crate::protocols::security::normalize_protocol_if_name(name);
                 let passive = c.children.get("passive").is_some_and(|n| n.active);
                 let mut metric = c
                     .children
@@ -183,11 +179,7 @@ pub fn recompute_isis(topo: &mut Topology) {
             let dest_dev = &topo.devices[&did];
             let dest_ifs = &isis_ifs[&did];
             for (ifn, cidr) in dest_dev.global_l3_ips() {
-                let phys = if ifn.starts_with("irb.") || ifn.starts_with("vlan.") {
-                    ifn.as_str()
-                } else {
-                    ifn.split('.').next().unwrap_or(&ifn)
-                };
+                let phys = crate::protocols::security::normalize_protocol_if_name(&ifn);
                 if !dest_ifs.iter().any(|di| di.if_name == phys) {
                     continue;
                 }
@@ -242,7 +234,7 @@ pub fn recompute_rip(topo: &mut Topology) {
             if let Some(nroot) = gnode.children.get("neighbor").filter(|n| n.active) {
                 for (nname, nc) in &nroot.children {
                     if nc.active {
-                        ifs.push(nname.split('.').next().unwrap_or(nname).to_string());
+                        ifs.push(crate::protocols::security::normalize_protocol_if_name(nname));
                     }
                 }
             }
@@ -674,8 +666,19 @@ pub fn recompute_bgp(topo: &mut Topology) {
             );
         }
         for sr in &dev.static_routes {
-            let nh_opt = match sr.next_hop {
-                RouteNextHop::Ip(nh) => resolve_igp_direct(dev, nh).map(|_| nh),
+            let nh_opt = match &sr.next_hop {
+                RouteNextHop::Ip(nh) => resolve_igp_direct(dev, *nh).map(|_| *nh),
+                RouteNextHop::Interface(ifn) => dev
+                    .interfaces
+                    .get(ifn)
+                    .filter(|i| i.is_up())
+                    .map(|i| {
+                        i.ipv4
+                            .first()
+                            .map(|c| c.addr)
+                            .or_else(|| dev.global_l3_ips().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+                    }),
                 RouteNextHop::Discard | RouteNextHop::Reject => dev
                     .global_l3_ips()
                     .first()

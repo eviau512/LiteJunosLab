@@ -195,8 +195,10 @@ pub struct VrrpGroupState {
 pub enum NatKind {
     SourcePat,
     InterfacePat,
+    SourceOff,
     StaticOneToOne,
     Destination,
+    DestinationOff,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

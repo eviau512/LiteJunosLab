@@ -369,6 +369,8 @@ pub struct Interface {
     pub link_mode: Option<String>,
     #[serde(default)]
     pub poe_disabled: bool,
+    #[serde(default)]
+    pub proxy_arp: bool,
 }
 
 impl Interface {
@@ -395,6 +397,7 @@ impl Interface {
             speed: None,
             link_mode: None,
             poe_disabled: false,
+            proxy_arp: false,
         }
     }
 
@@ -421,6 +424,7 @@ impl Interface {
             speed: None,
             link_mode: None,
             poe_disabled: false,
+            proxy_arp: false,
         }
     }
 
@@ -443,6 +447,7 @@ pub struct VlanConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteNextHop {
     Ip(Ipv4Addr),
+    Interface(String),
     Discard,
     Reject,
 }
@@ -451,6 +456,7 @@ impl fmt::Display for RouteNextHop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ip(ip) => write!(f, "to {ip}"),
+            Self::Interface(ifn) => write!(f, "via {ifn}"),
             Self::Discard => write!(f, "Discard"),
             Self::Reject => write!(f, "Reject"),
         }

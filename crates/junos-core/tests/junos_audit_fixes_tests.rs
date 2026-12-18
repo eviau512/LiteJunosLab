@@ -1,10 +1,13 @@
+use std::net::Ipv4Addr;
+
 use junos_core::protocols::firewall_policy::evaluate_export_policy;
 use junos_core::protocols::recompute_control_plane;
 use junos_core::protocols::stp_lag::parse_bridge_priority;
 use junos_core::{
     advance_commit_confirmed_timers, execute_cli_line, execute_pc_command_full, help_cli,
     load_from_string, save_to_string, CliSession, DeviceId, DeviceKind, HostState,
-    Ipv6ConfigMode, MacAddr, SimEngine, SwitchOsMode, SwitchPortMode, Topology,
+    Ipv6ConfigMode, L2Payload, MacAddr, SimEngine, SimMode, SwitchOsMode, SwitchPortMode,
+    Topology,
 };
 
 fn enter_cfg(topo: &mut Topology, engine: &mut SimEngine, dev: DeviceId, sess: &mut CliSession) {
@@ -181,7 +184,7 @@ fn test_p0_5_source_nat_interface_and_show_security_no_debug_fmt() {
     );
 
     let mut sess = CliSession::default();
-    let sec = execute_cli_line(&mut topo, &mut engine, fw, &mut sess, "show security");
+    let sec = execute_cli_line(&mut topo, &mut engine, fw, &mut sess, "show security nat");
     assert!(sec.text.contains("source interface"), "{}", sec.text);
     assert!(sec.text.contains("egress-interface"), "{}", sec.text);
     assert!(!sec.text.contains("SourcePat") && !sec.text.contains("InterfacePat"));
@@ -691,6 +694,34 @@ fn test_audit_static_one_to_one_nat_bidirectional() {
 
     let outbound = engine.run_ping(&mut topo, pc_in, "203.0.113.50".parse().unwrap(), 1);
     assert_eq!(outbound.received, 1, "Outbound static 1:1 SNAT ping failed");
+
+    // Verify outbound wire src_ip on untrust link (ge-0/0/1) is the Static 1:1 VIP 203.0.113.100
+    engine.mode = SimMode::Simulation;
+    let _ = engine.run_ping(&mut topo, pc_in, "203.0.113.50".parse().unwrap(), 1);
+    let mut outbound_wire_src: Option<Ipv4Addr> = None;
+    let mut steps = 0usize;
+    while engine.has_pending_events() && steps < 20 {
+        for rec in engine.step_simulation(&mut topo) {
+            if rec.device_id == fw {
+                for (out_if, frame) in &rec.outputs {
+                    if out_if == "ge-0/0/1" {
+                        if let L2Payload::Ipv4(ip) = &frame.payload {
+                            if ip.dst_ip == "203.0.113.50".parse::<Ipv4Addr>().unwrap() {
+                                outbound_wire_src = Some(ip.src_ip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        steps += 1;
+    }
+    engine.mode = SimMode::Realtime;
+    assert_eq!(
+        outbound_wire_src,
+        Some("203.0.113.100".parse().unwrap()),
+        "Outbound static 1:1 NAT must translate src_ip to VIP 203.0.113.100 on untrust wire"
+    );
     assert!(
         topo.devices[&fw]
             .nat_rules

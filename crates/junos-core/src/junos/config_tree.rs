@@ -496,6 +496,9 @@ impl ConfigNode {
             .cloned()
             .ok_or_else(|| "warning: statement not found".to_string())?;
         let dst = resolve_relative_target(src, rhs);
+        if self.is_path_or_descendant_protected(&dst) {
+            return Err("error: statement is protected".into());
+        }
         self.insert_path(&dst, cloned);
         Ok(())
     }
@@ -507,6 +510,9 @@ impl ConfigNode {
         let dst = resolve_relative_target(src, rhs);
         if dst == src {
             return Ok(());
+        }
+        if self.is_path_or_descendant_protected(src) || self.is_path_or_descendant_protected(&dst) {
+            return Err("error: statement is protected".into());
         }
         let cloned = self
             .get_path(src)
@@ -1064,6 +1070,7 @@ pub fn apply_junos_config(device: &mut Device) {
         iface.speed = None;
         iface.link_mode = None;
         iface.poe_disabled = false;
+        iface.proxy_arp = false;
         iface.port_mode = if device.kind.is_switch() {
             SwitchPortMode::Access { vlan_id: 1 }
         } else {
@@ -1234,6 +1241,7 @@ pub fn apply_junos_config(device: &mut Device) {
                         next_mac_idx += 1;
                         let mut svi = Interface::new_logical(&svi_name, mac);
                         svi.admin_up = !u_node.children.get("disable").is_some_and(|n| n.active);
+                        svi.proxy_arp = u_node.children.get("proxy-arp").is_some_and(|n| n.active);
                         if let Some(desc) = u_node
                             .children
                             .get("description")
@@ -1336,6 +1344,9 @@ pub fn apply_junos_config(device: &mut Device) {
                     if unit_id == "0" {
                         if u_node.children.get("disable").is_some_and(|n| n.active) {
                             iface.admin_up = false;
+                        }
+                        if u_node.children.get("proxy-arp").is_some_and(|n| n.active) {
+                            iface.proxy_arp = true;
                         }
                         if let Some(desc) = u_node
                             .children
@@ -1456,6 +1467,7 @@ pub fn apply_junos_config(device: &mut Device) {
                                 .or_else(|| unit_id.parse::<u16>().ok());
                             let mut sub = Interface::new_logical(&sub_name, iface.mac);
                             sub.admin_up = !u_node.children.get("disable").is_some_and(|n| n.active);
+                            sub.proxy_arp = u_node.children.get("proxy-arp").is_some_and(|n| n.active);
                             if let Some(desc) = u_node
                                 .children
                                 .get("description")
@@ -1552,11 +1564,7 @@ pub fn apply_junos_config(device: &mut Device) {
             if let Some(ifn) = rnode.children.get("interface").filter(|n| n.active) {
                 for (k, c) in &ifn.children {
                     if c.active {
-                        let base = if k.ends_with(".0") {
-                            k.trim_end_matches(".0").to_string()
-                        } else {
-                            k.clone()
-                        };
+                        let base = crate::protocols::security::normalize_protocol_if_name(k);
                         ifs.push(base.clone());
                         if let Some(dev_if) = device.interfaces.get_mut(&base) {
                             dev_if.routing_instance = Some(rname.clone());
@@ -1640,6 +1648,15 @@ pub fn apply_junos_config(device: &mut Device) {
             }
         }
     }
+    for (rname, ri) in &device.routing_instances {
+        for ifn in &ri.interfaces {
+            if let Some(dev_if) = device.interfaces.get_mut(ifn) {
+                if dev_if.routing_instance.is_none() {
+                    dev_if.routing_instance = Some(rname.clone());
+                }
+            }
+        }
+    }
     device.security = new_sec;
 
     // 8. Parse Port Security & 802.1X & DHCP server/relay & PoE
@@ -1701,6 +1718,12 @@ fn parse_static_routes_from_node(st: &ConfigNode) -> Vec<StaticRoute> {
                     routes.push(StaticRoute {
                         prefix,
                         next_hop: RouteNextHop::Ip(ip),
+                        preference: pref,
+                    });
+                } else if !nh_str.is_empty() {
+                    routes.push(StaticRoute {
+                        prefix,
+                        next_hop: RouteNextHop::Interface(nh_str.clone()),
                         preference: pref,
                     });
                 }
@@ -2117,6 +2140,62 @@ fn parse_junos_dhcp_pools(active: &ConfigNode) -> Vec<JunosDhcpPool> {
             dns,
         });
     }
+    // Also parse legacy `system services dhcp pool <cidr>` for backwards compatibility
+    if let Some(legacy_pools) = active
+        .get_path(&["system".into(), "services".into(), "dhcp".into(), "pool".into()])
+        .filter(|n| n.active)
+    {
+        for (cidr_str, pnode) in &legacy_pools.children {
+            if !pnode.active {
+                continue;
+            }
+            let Ok(network) = cidr_str.parse::<Ipv4Cidr>() else {
+                continue;
+            };
+            let mut low = Ipv4Addr::from(network.network_u32() + 10);
+            let mut high = Ipv4Addr::from(network.network_u32() + 200);
+            if let Some(ar) = pnode.children.get("address-range").filter(|n| n.active) {
+                if let Some(l) = ar
+                    .children
+                    .get("low")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+                    .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                {
+                    low = l;
+                }
+                if let Some(h) = ar
+                    .children
+                    .get("high")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+                    .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                {
+                    high = h;
+                }
+            }
+            let router = pnode
+                .children
+                .get("router")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+                .and_then(|s| s.parse::<Ipv4Addr>().ok());
+            let dns = pnode
+                .children
+                .get("name-server")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+                .and_then(|s| s.parse::<Ipv4Addr>().ok());
+            pools.push(JunosDhcpPool {
+                name: format!("legacy-{cidr_str}"),
+                network,
+                low,
+                high,
+                router,
+                dns,
+            });
+        }
+    }
     pools
 }
 
@@ -2486,10 +2565,27 @@ fn validate_active_semantics(root: &ConfigNode, _is_switch: bool) -> Result<(), 
                     }
                     if let Some(nh) = rnode.children.get("next-hop").filter(|n| n.active) {
                         for (nh_s, nhc) in &nh.children {
-                            if nhc.active && nh_s.parse::<Ipv4Addr>().is_err() {
-                                return Err(format!(
-                                    "error: invalid IPv4 next-hop '{nh_s}' for static route {pfx}"
-                                ));
+                            if !nhc.active {
+                                continue;
+                            }
+                            if nh_s.parse::<Ipv4Addr>().is_err() {
+                                let is_if_nh = nh_s.starts_with("st0.")
+                                    || nh_s.starts_with("ge-")
+                                    || nh_s.starts_with("xe-")
+                                    || nh_s.starts_with("et-")
+                                    || nh_s.starts_with("irb.")
+                                    || nh_s.starts_with("vlan.")
+                                    || nh_s.starts_with("ae")
+                                    || nh_s == "lo0"
+                                    || nh_s.starts_with("lo0.")
+                                    || root
+                                        .get_path(&["interfaces".into(), nh_s.split('.').next().unwrap_or(nh_s).into()])
+                                        .is_some_and(|n| n.active);
+                                if !is_if_nh {
+                                    return Err(format!(
+                                        "error: invalid IPv4 next-hop '{nh_s}' for static route {pfx}"
+                                    ));
+                                }
                             }
                         }
                     }

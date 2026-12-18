@@ -4,14 +4,19 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::engine::{
     format_routing_table_for, format_routing_table_with_options,
 };
-use crate::junos::cli::{resolve_command_name, syntax_caret, CliOutput, CliSession, PipeStage};
+use crate::junos::cli::{
+    has_config_only_pipe_stage, resolve_command_name, syntax_caret, CliOutput, CliSession,
+    PipeStage,
+};
 use crate::junos::cli_help::matches_prefix;
 use crate::junos::config_tree::{diff_configs, ConfigNode};
 use crate::model::{
     Device, DeviceId, DeviceKind, Interface, Ipv4Cidr, Ipv6Cidr, SwitchOsMode, SwitchPortMode,
     Topology,
 };
-use crate::protocols::security::{normalize_zone_if_name, SecurityPolicyRule};
+use crate::protocols::security::{
+    normalize_zone_if_name, parse_protocol_name_or_num, protocol_label, SecurityPolicyRule,
+};
 use crate::protocols::stp_lag::parse_bridge_priority;
 use crate::protocols::types::{MplsAction, NatKind, RoutingProtocol, StpState};
 
@@ -71,9 +76,31 @@ pub(super) fn execute_show(
         }
     };
 
+    if has_config_only_pipe_stage(stages) {
+        let allow_cfg_pipe = resolved == "configuration"
+            || (resolved == "system"
+                && args.get(1).is_some_and(|s| {
+                    let low = s.to_ascii_lowercase();
+                    matches_prefix(&low, "configuration") || matches_prefix(&low, "rollback")
+                }));
+        if !allow_cfg_pipe {
+            return CliOutput::err(
+                "error: '| display ...' and '| compare' are only valid with configuration commands",
+            );
+        }
+    }
+
     match resolved {
-        "version" => show_version(dev),
+        "version" => {
+            if args.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show version' argument"));
+            }
+            show_version(dev)
+        }
         "cli" => {
+            if args.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show cli' argument"));
+            }
             let prompt_line = session
                 .custom_prompt
                 .as_deref()
@@ -96,42 +123,27 @@ pub(super) fn execute_show(
         "lldp" => show_lldp(topo, dev, tokens, arg_start + 1),
         "chassis" => show_chassis(dev, tokens, arg_start + 1),
         "poe" => show_poe(dev, tokens, arg_start + 1),
-        "arp" => show_arp(dev),
+        "arp" => {
+            if args.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show arp' argument"));
+            }
+            show_arp(dev)
+        }
         "route" => show_route(dev, tokens, arg_start + 1),
         "ospf" => show_ospf(dev, tokens, arg_start + 1),
         "bgp" => show_bgp(dev, tokens, arg_start + 1),
         "isis" => show_isis(dev, tokens, arg_start + 1),
-        "rip" => {
-            if args.len() > 1 {
-                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show rip' argument"));
-            }
-            show_rip(dev)
-        }
-        "vrrp" => {
-            if args.len() > 1 {
-                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show vrrp' argument"));
-            }
-            show_vrrp(dev)
-        }
-        "firewall" => {
-            if args.len() > 1 {
-                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show firewall' argument"));
-            }
-            show_firewall(dev)
-        }
-        "lacp" => {
-            if args.len() > 1 && !matches_prefix(&args[1].to_ascii_lowercase(), "interfaces") {
-                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show lacp' argument"));
-            }
-            show_lacp(dev)
-        }
-        "ldp" => show_ldp(dev, &args[1..]),
+        "rip" => show_rip(dev, tokens, arg_start + 1),
+        "vrrp" => show_vrrp(dev, tokens, arg_start + 1),
+        "firewall" => show_firewall(dev, tokens, arg_start + 1),
+        "lacp" => show_lacp(dev, tokens, arg_start + 1),
+        "ldp" => show_ldp(dev, tokens, arg_start + 1),
         "mpls" => show_mpls(dev, tokens, arg_start + 1),
         "security" => show_security(dev, tokens, arg_start + 1),
         "ipv6" => show_ipv6(dev, tokens, arg_start + 1),
         "dot1x" => show_dot1x(dev, tokens, arg_start + 1),
-        "policy" => show_policy(dev, &args[1..]),
-        "log" => show_log(dev, &args[1..]),
+        "policy" => show_policy(dev, tokens, arg_start + 1),
+        "log" => show_log(dev, tokens, arg_start + 1),
         "dhcp" => show_dhcp(dev, tokens, arg_start + 1),
         "system" => show_system(dev, session, tokens, arg_start + 1, stages),
         _ => CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show' argument")),
@@ -219,7 +231,18 @@ fn show_configuration(dev: &Device, path: &[String], stages: Option<&[PipeStage]
                         let Some(entry) = j.rollbacks.get(*n - 1) else {
                             return CliOutput::err(format!("error: rollback {n} not found"));
                         };
-                        diff_configs(&entry.config, &j.active)
+                        let empty = ConfigNode::default();
+                        let a = if path.is_empty() {
+                            &entry.config
+                        } else {
+                            entry.config.get_path(path).unwrap_or(&empty)
+                        };
+                        let c = if path.is_empty() {
+                            &j.active
+                        } else {
+                            j.active.get_path(path).unwrap_or(&empty)
+                        };
+                        diff_configs(a, c)
                     }
                 };
                 return CliOutput::ok(if d.is_empty() {
@@ -275,30 +298,34 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
     let mut mode = "default";
     let mut filter_if: Option<&str> = None;
 
+    const IF_MODES: &[&str] = &[
+        "brief",
+        "descriptions",
+        "detail",
+        "extensive",
+        "media",
+        "statistics",
+        "terse",
+    ];
     for (idx, arg) in args.iter().enumerate() {
         let low = arg.to_ascii_lowercase();
-        if matches_prefix(&low, "terse") {
-            mode = "terse";
-        } else if matches_prefix(&low, "brief") {
-            mode = "brief";
-        } else if matches_prefix(&low, "descriptions") {
-            mode = "descriptions";
-        } else if matches_prefix(&low, "extensive") {
-            mode = "extensive";
-        } else if matches_prefix(&low, "detail") {
-            mode = "detail";
-        } else if matches_prefix(&low, "media") {
-            mode = "media";
-        } else if matches_prefix(&low, "statistics") {
-            mode = "detail";
-        } else if filter_if.is_none() {
-            filter_if = Some(arg.as_str());
-        } else {
-            return CliOutput::err(syntax_caret(
-                tokens,
-                arg_start + idx,
-                "unknown 'show interfaces' argument",
-            ));
+        match resolve_command_name(&low, IF_MODES) {
+            Ok("terse") => mode = "terse",
+            Ok("brief") => mode = "brief",
+            Ok("descriptions") => mode = "descriptions",
+            Ok("extensive") => mode = "extensive",
+            Ok("detail" | "statistics") => mode = "detail",
+            Ok("media") => mode = "media",
+            Ok(_) => unreachable!(),
+            Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+            Err(_) if filter_if.is_none() => filter_if = Some(arg.as_str()),
+            Err(_) => {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + idx,
+                    "unknown 'show interfaces' argument",
+                ));
+            }
         }
     }
 
@@ -722,14 +749,37 @@ fn show_ethernet_switching(dev: &Device, tokens: &[String], arg_start: usize) ->
         return CliOutput::err("error: incomplete 'show ethernet-switching' command");
     }
     let sub = args[0].to_ascii_lowercase();
+    let resolved_es = match resolve_command_name(
+        &sub,
+        &["interfaces", "mac-learning-log", "statistics", "table"],
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start,
+                "unknown 'show ethernet-switching' argument",
+            ));
+        }
+    };
 
-    if matches_prefix(&sub, "interfaces") {
-        return show_eth_sw_interfaces(dev, &args[1..]);
+    if resolved_es == "interfaces" {
+        return show_eth_sw_interfaces(dev, tokens, arg_start + 1);
     }
-    if matches_prefix(&sub, "table") {
-        return show_eth_sw_table(dev, &args[1..]);
+    if resolved_es == "table" {
+        return show_eth_sw_table(dev, tokens, arg_start + 1);
     }
-    if matches_prefix(&sub, "mac-learning-log") {
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show ethernet-switching' argument",
+        ));
+    }
+    if resolved_es == "mac-learning-log" {
         if dev.mac_table.is_empty() {
             return CliOutput::ok("No MAC learning log entries.");
         }
@@ -749,7 +799,7 @@ fn show_ethernet_switching(dev: &Device, tokens: &[String], arg_start: usize) ->
         }
         return CliOutput::ok(out);
     }
-    if matches_prefix(&sub, "statistics") {
+    if resolved_es == "statistics" {
         let mut rx_total = 0u64;
         let mut tx_total = 0u64;
         for iface in dev.interfaces.values().filter(|i| !i.is_logical) {
@@ -769,20 +819,29 @@ fn show_ethernet_switching(dev: &Device, tokens: &[String], arg_start: usize) ->
     ))
 }
 
-fn show_eth_sw_interfaces(dev: &Device, args: &[String]) -> CliOutput {
+fn show_eth_sw_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let mut mode = "brief";
     let mut filter_if: Option<&str> = None;
 
-    for arg in args {
+    for (idx, arg) in args.iter().enumerate() {
         let low = arg.to_ascii_lowercase();
-        if matches_prefix(&low, "brief") {
-            mode = "brief";
-        } else if matches_prefix(&low, "detail") {
-            mode = "detail";
-        } else if matches_prefix(&low, "summary") {
-            mode = "summary";
-        } else {
-            filter_if = Some(arg.split('.').next().unwrap_or(arg.as_str()));
+        match resolve_command_name(&low, &["brief", "detail", "summary"]) {
+            Ok("brief") => mode = "brief",
+            Ok("detail") => mode = "detail",
+            Ok("summary") => mode = "summary",
+            Ok(_) => unreachable!(),
+            Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+            Err(_) if filter_if.is_none() => {
+                filter_if = Some(arg.split('.').next().unwrap_or(arg.as_str()));
+            }
+            Err(_) => {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + idx,
+                    "unknown 'show ethernet-switching interfaces' argument",
+                ));
+            }
         }
     }
 
@@ -1011,7 +1070,8 @@ fn show_eth_sw_interfaces(dev: &Device, args: &[String]) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_eth_sw_table(dev: &Device, args: &[String]) -> CliOutput {
+fn show_eth_sw_table(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let mut mode = "brief";
     let mut filter_vlan: Option<u16> = None;
     let mut filter_if: Option<String> = None;
@@ -1019,14 +1079,17 @@ fn show_eth_sw_table(dev: &Device, args: &[String]) -> CliOutput {
     let mut i = 0;
     while i < args.len() {
         let low = args[i].to_ascii_lowercase();
-        if matches_prefix(&low, "brief") {
-            mode = "brief";
-        } else if matches_prefix(&low, "detail") || matches_prefix(&low, "extensive") {
-            mode = "detail";
-        } else if matches_prefix(&low, "summary") {
-            mode = "summary";
-        } else if matches_prefix(&low, "vlan") {
-            if let Some(vtok) = args.get(i + 1) {
+        match resolve_command_name(
+            &low,
+            &["brief", "detail", "extensive", "interface", "summary", "vlan"],
+        ) {
+            Ok("brief") => mode = "brief",
+            Ok("detail" | "extensive") => mode = "detail",
+            Ok("summary") => mode = "summary",
+            Ok("vlan") => {
+                let Some(vtok) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing VLAN name or ID after 'vlan'");
+                };
                 filter_vlan = vtok
                     .parse::<u16>()
                     .ok()
@@ -1036,10 +1099,21 @@ fn show_eth_sw_table(dev: &Device, args: &[String]) -> CliOutput {
                 }
                 i += 1;
             }
-        } else if matches_prefix(&low, "interface") {
-            if let Some(itok) = args.get(i + 1) {
+            Ok("interface") => {
+                let Some(itok) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing interface name after 'interface'");
+                };
                 filter_if = Some(itok.split('.').next().unwrap_or(itok.as_str()).to_string());
                 i += 1;
+            }
+            Ok(_) => unreachable!(),
+            Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+            Err(_) => {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + i,
+                    "unknown 'show ethernet-switching table' argument",
+                ));
             }
         }
         i += 1;
@@ -1149,7 +1223,21 @@ fn show_eth_sw_table(dev: &Device, args: &[String]) -> CliOutput {
 
 fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+    }
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "bridge".into());
+    let resolved = match resolve_command_name(&sub, &["bridge", "interface", "mstp", "statistics"]) {
+        Ok(v) => v,
+        Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+        Err(_) => {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start,
+                "unknown 'show spanning-tree' argument",
+            ));
+        }
+    };
     let base_mac = dev
         .interfaces
         .values()
@@ -1159,7 +1247,7 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
 
     let (proto_name, prio, hello, max_age, fwd_delay) = detect_stp_params(dev);
 
-    if matches_prefix(&sub, "bridge") || matches_prefix(&sub, "mstp") {
+    if resolved == "bridge" || resolved == "mstp" {
         let root_id = dev
             .stp_ports
             .values()
@@ -1183,7 +1271,7 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
         ));
     }
 
-    if matches_prefix(&sub, "interface") {
+    if resolved == "interface" {
         let compact_mac = base_mac.replace(':', "");
         let mut out = String::from(
             "Spanning tree interface parameters for instance 0\n\n\
@@ -1233,7 +1321,7 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
         return CliOutput::ok(out);
     }
 
-    if matches_prefix(&sub, "statistics") {
+    if resolved == "statistics" {
         let mut out = String::from("Interface    BPDUs Transmitted    BPDUs Received\n");
         for iface in dev
             .interfaces
@@ -1245,11 +1333,7 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
         return CliOutput::ok(out);
     }
 
-    CliOutput::err(syntax_caret(
-        tokens,
-        arg_start,
-        "unknown 'show spanning-tree' argument",
-    ))
+    unreachable!()
 }
 
 fn detect_stp_params(dev: &Device) -> (&'static str, String, String, String, String) {
@@ -1298,6 +1382,13 @@ fn detect_stp_params(dev: &Device) -> (&'static str, String, String, String, Str
 fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show lldp' argument",
+        ));
+    }
     let lldp_disabled = dev
         .junos
         .as_ref()
@@ -1429,8 +1520,42 @@ fn show_system(
         return CliOutput::err("error: incomplete 'show system' command");
     }
     let sub = args[0].to_ascii_lowercase();
+    let resolved_sys = match resolve_command_name(
+        &sub,
+        &[
+            "alarms",
+            "commit",
+            "configuration",
+            "processes",
+            "rollback",
+            "services",
+            "storage",
+            "uptime",
+            "users",
+        ],
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show system' argument"));
+        }
+    };
 
-    if matches_prefix(&sub, "uptime") {
+    if matches!(
+        resolved_sys,
+        "uptime" | "users" | "storage" | "commit" | "alarms" | "processes"
+    ) && args.len() > 1
+    {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show system' argument",
+        ));
+    }
+
+    if resolved_sys == "uptime" {
         let last_commit = dev
             .junos
             .as_ref()
@@ -1447,7 +1572,7 @@ fn show_system(
              12:00AM  up 5 mins, 1 user, load averages: 0.02, 0.04, 0.05"
         ));
     }
-    if matches_prefix(&sub, "users") {
+    if resolved_sys == "users" {
         return CliOutput::ok(format!(
             "fpc0:\n\
              --------------------------------------------------------------------------\n\
@@ -1457,7 +1582,7 @@ fn show_system(
             session.user
         ));
     }
-    if matches_prefix(&sub, "storage") {
+    if resolved_sys == "storage" {
         return CliOutput::ok(
             "fpc0:\n\
              --------------------------------------------------------------------------\n\
@@ -1467,7 +1592,7 @@ fn show_system(
              /dev/da0s4d              62M        80K        57M        0%  /config",
         );
     }
-    if matches_prefix(&sub, "commit") {
+    if resolved_sys == "commit" {
         let Some(j) = &dev.junos else {
             return CliOutput::ok("No commit history.");
         };
@@ -1504,10 +1629,10 @@ fn show_system(
         }
         return CliOutput::ok(lines.join("\n"));
     }
-    if matches_prefix(&sub, "alarms") {
+    if resolved_sys == "alarms" {
         return CliOutput::ok("No alarms currently active");
     }
-    if matches_prefix(&sub, "processes") {
+    if resolved_sys == "processes" {
         return CliOutput::ok(
             "  PID TT  STAT      TIME COMMAND\n\
                  1 ??  ILs    0:01.02 /sbin/init\n\
@@ -1518,22 +1643,60 @@ fn show_system(
                988 ??  Ss     0:01.40 /usr/sbin/iked -N",
         );
     }
-    if matches_prefix(&sub, "services") {
+    if resolved_sys == "services" {
         if args.get(1).is_some_and(|s| matches_prefix(&s.to_ascii_lowercase(), "dhcp")) {
             return show_dhcp(dev, tokens, arg_start + 2);
         }
+        if args.len() > 1 {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 1,
+                "unknown 'show system services' argument",
+            ));
+        }
         return CliOutput::ok("System services: ssh, netconf, web-management");
     }
-    if matches_prefix(&sub, "configuration") {
+    if resolved_sys == "configuration" {
         return show_configuration(dev, &args[1..], stages);
     }
-    if matches_prefix(&sub, "rollback") {
+    if resolved_sys == "rollback" {
         let Some(j) = &dev.junos else {
             return CliOutput::err("error: no Junos config");
         };
-        if args.get(1).is_some_and(|a| a == "compare") {
-            let a = args.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
-            let b = args.get(3).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("compare")) {
+            if args.len() > 4 {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + 4,
+                    "unexpected argument",
+                ));
+            }
+            let a = match args.get(2) {
+                None => 1,
+                Some(s) => match s.parse::<usize>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return CliOutput::err(syntax_caret(
+                            tokens,
+                            arg_start + 2,
+                            "invalid rollback index",
+                        ));
+                    }
+                },
+            };
+            let b = match args.get(3) {
+                None => 0,
+                Some(s) => match s.parse::<usize>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return CliOutput::err(syntax_caret(
+                            tokens,
+                            arg_start + 3,
+                            "invalid rollback index",
+                        ));
+                    }
+                },
+            };
             let cfg_a = if a == 0 {
                 Some(&j.active)
             } else {
@@ -1550,8 +1713,26 @@ fn show_system(
             }
             return CliOutput::err("error: rollback index not found");
         }
-        let idx = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        let want_set = stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplaySet)));
+        if args.len() > 2 {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 2,
+                "unknown 'show system rollback' argument",
+            ));
+        }
+        let idx = match args.get(1) {
+            None => 0,
+            Some(s) => match s.parse::<usize>() {
+                Ok(v) => v,
+                Err(_) => {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + 1,
+                        "invalid rollback index",
+                    ));
+                }
+            },
+        };
         let node_opt = if idx == 0 {
             Some(&j.active)
         } else {
@@ -1559,8 +1740,13 @@ fn show_system(
         };
         return match node_opt {
             Some(cfg) => {
-                if want_set {
+                if stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplaySet))) {
                     CliOutput::ok(cfg.render_set(&[]).join("\n"))
+                } else if stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplayXml))) {
+                    let xml = cfg.render_xml(&[]);
+                    CliOutput::ok(if xml.is_empty() { "<configuration/>".into() } else { xml })
+                } else if stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplayInheritance))) {
+                    CliOutput::ok(cfg.render_with_inheritance(&[]))
                 } else {
                     CliOutput::ok(cfg.render_hierarchical(&[]))
                 }
@@ -1576,6 +1762,13 @@ fn show_chassis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput 
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     if args.is_empty() {
         return CliOutput::err("error: incomplete 'show chassis' command");
+    }
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show chassis' argument",
+        ));
     }
     let sub = args[0].to_ascii_lowercase();
     let model = effective_hw_model(dev);
@@ -1654,33 +1847,40 @@ fn show_chassis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput 
 
 fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+    }
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "controller".into());
-    if matches_prefix(&sub, "controller") {
+    let resolved = match resolve_command_name(&sub, &["controller", "interface"]) {
+        Ok(v) => v,
+        Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+        Err(_) => {
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show poe' argument"));
+        }
+    };
+    if resolved == "controller" {
         return CliOutput::ok(
             "Controller  Maximum   Power         Guard    Management   Status\n\
              index       power     consumption   band     mode\n\
              0           100.00W   0.00W         0W       Class        AT_MODE",
         );
     }
-    if matches_prefix(&sub, "interface") {
-        let mut out = String::from(
-            "Interface    Admin       Oper    Max        Priority       Power          Class\n\
-             \x20            status      status  power                     consumption\n",
-        );
-        for iface in dev.interfaces.values().filter(|i| !i.is_logical) {
-            let adm = if iface.poe_disabled {
-                "Disabled"
-            } else {
-                "Enabled"
-            };
-            out.push_str(&format!(
-                "{:<12} {:<11} OFF     15.4W      Low            0.0W           not-applicable\n",
-                iface.name, adm
-            ));
-        }
-        return CliOutput::ok(out);
+    let mut out = String::from(
+        "Interface    Admin       Oper    Max        Priority       Power          Class\n\
+         \x20            status      status  power                     consumption\n",
+    );
+    for iface in dev.interfaces.values().filter(|i| !i.is_logical) {
+        let adm = if iface.poe_disabled {
+            "Disabled"
+        } else {
+            "Enabled"
+        };
+        out.push_str(&format!(
+            "{:<12} {:<11} OFF     15.4W      Low            0.0W           not-applicable\n",
+            iface.name, adm
+        ));
     }
-    CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show poe' argument"))
+    CliOutput::ok(out)
 }
 
 fn show_arp(dev: &Device) -> CliOutput {
@@ -1736,113 +1936,139 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     const VALID_PROTOS: &[&str] = &[
         "bgp", "direct", "isis", "ldp", "local", "mpls", "ospf", "rip", "static",
     ];
+    const ROUTE_FLAGS: &[&str] = &[
+        "brief",
+        "detail",
+        "extensive",
+        "forwarding-table",
+        "instance",
+        "protocol",
+        "summary",
+        "table",
+        "terse",
+    ];
 
     let mut i = 0usize;
     while i < args.len() {
         let low = args[i].to_ascii_lowercase();
-        if matches_prefix(&low, "table") {
-            let Some(tname) = args.get(i + 1) else {
-                return CliOutput::err("error: missing table name after 'table'");
-            };
-            if !is_known_routing_table(dev, tname) {
-                return CliOutput::err(syntax_caret(
-                    tokens,
-                    arg_start + i + 1,
-                    "unknown routing table",
-                ));
-            }
-            table = Some(tname.clone());
-            i += 2;
-        } else if matches_prefix(&low, "protocol") {
-            let Some(p) = args.get(i + 1) else {
-                return CliOutput::err("error: missing protocol name after 'protocol'");
-            };
-            let plow = p.to_ascii_lowercase();
-            let resolved_p = match resolve_command_name(&plow, VALID_PROTOS) {
-                Ok(rp) => rp,
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        return CliOutput::err(e);
-                    }
-                    return CliOutput::err(syntax_caret(
-                        tokens,
-                        arg_start + i + 1,
-                        "unknown routing protocol",
-                    ));
-                }
-            };
-            proto_filter = Some(match resolved_p {
-                "isis" => "IS-IS".to_string(),
-                "bgp" => "BGP".to_string(),
-                "ospf" => "OSPF".to_string(),
-                "rip" => "RIP".to_string(),
-                "ldp" => "LDP".to_string(),
-                "mpls" => "MPLS".to_string(),
-                "direct" => "Direct".to_string(),
-                "local" => "Local".to_string(),
-                "static" => "Static".to_string(),
-                other => other.to_string(),
-            });
-            i += 2;
-        } else if matches_prefix(&low, "summary") {
-            summary = true;
-            i += 1;
-        } else if matches_prefix(&low, "terse") {
-            terse = true;
-            i += 1;
-        } else if matches_prefix(&low, "detail") || matches_prefix(&low, "extensive") {
-            detail = true;
-            i += 1;
-        } else if matches_prefix(&low, "brief") {
-            i += 1;
-        } else if matches_prefix(&low, "instance") {
-            let Some(inst) = args.get(i + 1) else {
-                let names: Vec<_> = dev.routing_instances.keys().cloned().collect();
-                return CliOutput::ok(if names.is_empty() {
-                    "No routing-instances configured.".into()
-                } else {
-                    format!("Configured routing-instances:\n  {}", names.join("\n  "))
-                });
-            };
-            if !dev.routing_instances.contains_key(inst) {
-                return CliOutput::err(syntax_caret(
-                    tokens,
-                    arg_start + i + 1,
-                    "unknown routing instance",
-                ));
-            }
-            table = Some(format!("{inst}.inet.0"));
-            i += 2;
-        } else if matches_prefix(&low, "forwarding-table") {
-            if i + 1 < args.len() {
-                return CliOutput::err(syntax_caret(
-                    tokens,
-                    arg_start + i + 1,
-                    "unknown 'show route forwarding-table' argument",
-                ));
-            }
-            let mut out = format_routing_table_for(dev, Some("inet.0"));
-            if !dev.mpls_lfib.is_empty() {
-                out.push('\n');
-                out.push_str(&format_routing_table_for(dev, Some("mpls.0")));
-            }
-            return CliOutput::ok(out);
-        } else if args[i].parse::<Ipv4Cidr>().is_ok()
+        if args[i].parse::<Ipv4Cidr>().is_ok()
             || args[i].parse::<Ipv4Addr>().is_ok()
             || args[i].parse::<Ipv6Cidr>().is_ok()
             || args[i].parse::<Ipv6Addr>().is_ok()
         {
             prefix_filter = Some(args[i].clone());
             i += 1;
-        } else if table.is_none() && is_known_routing_table(dev, &args[i]) {
-            table = Some(args[i].clone());
-            i += 1;
-        } else {
-            return CliOutput::err(syntax_caret(
-                tokens,
-                arg_start + i,
-                "unknown 'show route' argument",
-            ));
+            continue;
+        }
+        match resolve_command_name(&low, ROUTE_FLAGS) {
+            Ok("table") => {
+                let Some(tname) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing table name after 'table'");
+                };
+                if !is_known_routing_table(dev, tname) {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "unknown routing table",
+                    ));
+                }
+                table = Some(tname.clone());
+                i += 2;
+            }
+            Ok("protocol") => {
+                let Some(p) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing protocol name after 'protocol'");
+                };
+                let plow = p.to_ascii_lowercase();
+                let resolved_p = match resolve_command_name(&plow, VALID_PROTOS) {
+                    Ok(rp) => rp,
+                    Err(e) => {
+                        if e.contains("ambiguous") {
+                            return CliOutput::err(e);
+                        }
+                        return CliOutput::err(syntax_caret(
+                            tokens,
+                            arg_start + i + 1,
+                            "unknown routing protocol",
+                        ));
+                    }
+                };
+                proto_filter = Some(match resolved_p {
+                    "isis" => "IS-IS".to_string(),
+                    "bgp" => "BGP".to_string(),
+                    "ospf" => "OSPF".to_string(),
+                    "rip" => "RIP".to_string(),
+                    "ldp" => "LDP".to_string(),
+                    "mpls" => "MPLS".to_string(),
+                    "direct" => "Direct".to_string(),
+                    "local" => "Local".to_string(),
+                    "static" => "Static".to_string(),
+                    other => other.to_string(),
+                });
+                i += 2;
+            }
+            Ok("summary") => {
+                summary = true;
+                i += 1;
+            }
+            Ok("terse") => {
+                terse = true;
+                i += 1;
+            }
+            Ok("detail" | "extensive") => {
+                detail = true;
+                i += 1;
+            }
+            Ok("brief") => {
+                i += 1;
+            }
+            Ok("instance") => {
+                let Some(inst) = args.get(i + 1) else {
+                    let names: Vec<_> = dev.routing_instances.keys().cloned().collect();
+                    return CliOutput::ok(if names.is_empty() {
+                        "No routing-instances configured.".into()
+                    } else {
+                        format!("Configured routing-instances:\n  {}", names.join("\n  "))
+                    });
+                };
+                if !dev.routing_instances.contains_key(inst) {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "unknown routing instance",
+                    ));
+                }
+                table = Some(format!("{inst}.inet.0"));
+                i += 2;
+            }
+            Ok("forwarding-table") => {
+                if i + 1 < args.len() {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "unknown 'show route forwarding-table' argument",
+                    ));
+                }
+                let mut out = format_routing_table_for(dev, Some("inet.0"));
+                if !dev.mpls_lfib.is_empty() {
+                    out.push('\n');
+                    out.push_str(&format_routing_table_for(dev, Some("mpls.0")));
+                }
+                return CliOutput::ok(out);
+            }
+            Ok(_) => unreachable!(),
+            Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+            Err(_) if table.is_none() && is_known_routing_table(dev, &args[i]) => {
+                table = Some(args[i].clone());
+                i += 1;
+            }
+            Err(_) => {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + i,
+                    "unknown 'show route' argument",
+                ));
+            }
         }
     }
 
@@ -1986,77 +2212,185 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
 
 fn show_ospf(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
-    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "neighbor".into());
-    if matches_prefix(&sub, "route") {
-        let ospf_routes: Vec<_> = dev
-            .dynamic_routes
-            .iter()
-            .filter(|r| r.protocol == RoutingProtocol::Ospf)
-            .collect();
-        if ospf_routes.is_empty() {
-            return CliOutput::ok("Topology default Route Table:\n(no OSPF routes)");
-        }
-        let mut out = String::from("Topology default Route Table:\nPrefix              Path  Metric  Next-hop        Via\n");
-        for r in ospf_routes {
-            out.push_str(&format!(
-                "{:<19} Intra {:<7} {:<15} {}\n",
-                r.prefix.to_string(),
-                r.metric,
-                r.next_hop_ip,
-                r.egress_if
-            ));
-        }
-        return CliOutput::ok(out);
-    }
-    if matches_prefix(&sub, "database") {
-        let mut out = String::from("    OSPF link state database, Area 0.0.0.0\nType       ID               Adv Rtr          Metric\n");
-        for n in &dev.ospf_neighbors {
-            out.push_str(&format!(
-                "Router     {:<16} {:<16} 1\n",
-                n.neighbor_id, n.neighbor_id
-            ));
-        }
-        if dev.ospf_neighbors.is_empty() {
-            out.push_str("(no OSPF LSAs learned)\n");
-        }
-        return CliOutput::ok(out);
-    }
-    if matches_prefix(&sub, "interface") {
-        let mut out = String::from("Interface           State   Area            Neighbor Count\n");
-        for n in &dev.ospf_neighbors {
-            out.push_str(&format!(
-                "{:<19} PtToPt  {:<15} 1\n",
-                n.interface, n.area
-            ));
-        }
-        return CliOutput::ok(out);
-    }
-    if !matches_prefix(&sub, "neighbor") {
-        return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show ospf' argument"));
-    }
-    if dev.ospf_neighbors.is_empty() {
-        return CliOutput::ok("Address          Interface              State           ID               Pri  Dead");
-    }
-    let mut out = String::from("Address          Interface              State           ID               Pri  Dead\n");
-    for n in &dev.ospf_neighbors {
-        out.push_str(&format!(
-            "{:<16} {:<22} {:<15} {:<16} 128    38\n",
-            n.neighbor_ip, n.interface, n.state, n.neighbor_id
+    let Some(first) = args.first() else {
+        return CliOutput::err("error: incomplete 'show ospf' command");
+    };
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show ospf' argument",
         ));
     }
-    CliOutput::ok(out)
+    let sub = first.to_ascii_lowercase();
+    const OSPF_SUBS: &[&str] = &[
+        "backup",
+        "context-identifier",
+        "database",
+        "interface",
+        "io-statistics",
+        "log",
+        "neighbor",
+        "overview",
+        "route",
+        "statistics",
+    ];
+    let resolved = match resolve_command_name(&sub, OSPF_SUBS) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show ospf' argument"));
+        }
+    };
+    match resolved {
+        "route" => {
+            let ospf_routes: Vec<_> = dev
+                .dynamic_routes
+                .iter()
+                .filter(|r| r.protocol == RoutingProtocol::Ospf)
+                .collect();
+            if ospf_routes.is_empty() {
+                return CliOutput::ok("Topology default Route Table:\n(no OSPF routes)");
+            }
+            let mut out = String::from(
+                "Topology default Route Table:\nPrefix              Path  Metric  Next-hop        Via\n",
+            );
+            for r in ospf_routes {
+                out.push_str(&format!(
+                    "{:<19} Intra {:<7} {:<15} {}\n",
+                    r.prefix.to_string(),
+                    r.metric,
+                    r.next_hop_ip,
+                    r.egress_if
+                ));
+            }
+            CliOutput::ok(out)
+        }
+        "database" => {
+            let mut out = String::from(
+                "    OSPF link state database, Area 0.0.0.0\nType       ID               Adv Rtr          Metric\n",
+            );
+            for n in &dev.ospf_neighbors {
+                out.push_str(&format!(
+                    "Router     {:<16} {:<16} 1\n",
+                    n.neighbor_id, n.neighbor_id
+                ));
+            }
+            if dev.ospf_neighbors.is_empty() {
+                out.push_str("(no OSPF LSAs learned)\n");
+            }
+            CliOutput::ok(out)
+        }
+        "interface" => {
+            let mut out = String::from("Interface           State   Area            Neighbor Count\n");
+            for n in &dev.ospf_neighbors {
+                out.push_str(&format!(
+                    "{:<19} PtToPt  {:<15} 1\n",
+                    n.interface, n.area
+                ));
+            }
+            CliOutput::ok(out)
+        }
+        "overview" => {
+            let rid = dev
+                .primary_l3_ips()
+                .first()
+                .map(|(_, c)| c.addr.to_string())
+                .unwrap_or_else(|| "0.0.0.0".into());
+            CliOutput::ok(format!(
+                "Instance: master\n  Router ID: {rid}\n  Neighbors: {}\n  OSPF routes: {}",
+                dev.ospf_neighbors.len(),
+                dev.dynamic_routes
+                    .iter()
+                    .filter(|r| r.protocol == RoutingProtocol::Ospf)
+                    .count()
+            ))
+        }
+        "statistics" | "io-statistics" => CliOutput::ok(format!(
+            "OSPF statistics:\n  Hello packets: {}\n  LSA updates: {}\n  Active neighbors: {}",
+            dev.ospf_neighbors.len() * 12,
+            dev.ospf_neighbors.len() * 4,
+            dev.ospf_neighbors.len()
+        )),
+        "log" => CliOutput::ok("OSPF SPF log:\n  SPF runs: 1, Last run: 00:05:00 ago"),
+        "backup" | "context-identifier" => {
+            CliOutput::ok(format!("OSPF {resolved}: none configured."))
+        }
+        "neighbor" => {
+            if dev.ospf_neighbors.is_empty() {
+                return CliOutput::ok(
+                    "Address          Interface              State           ID               Pri  Dead",
+                );
+            }
+            let mut out = String::from(
+                "Address          Interface              State           ID               Pri  Dead\n",
+            );
+            for n in &dev.ospf_neighbors {
+                out.push_str(&format!(
+                    "{:<16} {:<22} {:<15} {:<16} 128    38\n",
+                    n.neighbor_ip, n.interface, n.state, n.neighbor_id
+                ));
+            }
+            CliOutput::ok(out)
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
-    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "summary".into());
-    if !matches_prefix(&sub, "neighbor") && !matches_prefix(&sub, "summary") {
-        return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show bgp' argument"));
+    let sub = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "summary".into());
+    const BGP_SUBS: &[&str] = &["bmp", "group", "neighbor", "replication", "summary"];
+    let resolved = match resolve_command_name(&sub, BGP_SUBS) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show bgp' argument"));
+        }
+    };
+    if resolved != "neighbor" && args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show bgp' argument",
+        ));
     }
     if dev.bgp_peers.is_empty() {
         return CliOutput::ok("BGP is not running (no peers configured)");
     }
-    if matches_prefix(&sub, "neighbor") {
+    if resolved == "group" {
+        let mut out = String::from("Group                Type       Peers   Established\n");
+        let groups: BTreeSet<&str> = dev.bgp_peers.iter().map(|p| p.group.as_str()).collect();
+        for g in groups {
+            let peers: Vec<_> = dev.bgp_peers.iter().filter(|p| p.group == g).collect();
+            let est = peers.iter().filter(|p| p.established).count();
+            let typ = if peers.first().is_some_and(|p| p.is_ibgp) {
+                "Internal"
+            } else {
+                "External"
+            };
+            out.push_str(&format!("{g:<20} {typ:<10} {:<7} {est}\n", peers.len()));
+        }
+        return CliOutput::ok(out);
+    }
+    if resolved == "bmp" || resolved == "replication" {
+        return CliOutput::ok(format!("BGP {resolved}: inactive"));
+    }
+    if resolved == "neighbor" {
+        if args.len() > 2 {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 2,
+                "unknown 'show bgp neighbor' argument",
+            ));
+        }
         let filter_ip: Option<IpAddr> = if let Some(ip_s) = args.get(1) {
             match ip_s.parse::<IpAddr>() {
                 Ok(ip) => Some(ip),
@@ -2124,28 +2458,153 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
 
 fn show_isis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
-    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "adjacency".into());
-    if matches_prefix(&sub, "database") {
-        let mut out = String::from("IS-IS level 2 link-state database:\nLSP ID                      Metric   Interface\n");
-        for a in &dev.isis_adjacencies {
-            out.push_str(&format!("{:<27} {:<8} {}\n", a.system_name, a.metric, a.interface));
-        }
-        return CliOutput::ok(out);
-    }
-    if !matches_prefix(&sub, "adjacency") {
-        return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show isis' argument"));
-    }
-    let mut out = String::from("Interface             System         L State        Hold (secs)\n");
-    for a in &dev.isis_adjacencies {
-        out.push_str(&format!(
-            "{:<21} {:<14} 2 {:<12} 24\n",
-            a.interface, a.system_name, a.state
+    let sub = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "adjacency".into());
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show isis' argument",
         ));
     }
-    CliOutput::ok(out)
+    const ISIS_SUBS: &[&str] = &[
+        "adjacency",
+        "authentication",
+        "backup",
+        "context-identifier",
+        "database",
+        "hostname",
+        "interface",
+        "overview",
+        "route",
+        "spf",
+        "statistics",
+    ];
+    let resolved = match resolve_command_name(&sub, ISIS_SUBS) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show isis' argument"));
+        }
+    };
+    match resolved {
+        "database" => {
+            let mut out = String::from(
+                "IS-IS level 2 link-state database:\nLSP ID                      Metric   Interface\n",
+            );
+            for a in &dev.isis_adjacencies {
+                out.push_str(&format!(
+                    "{:<27} {:<8} {}\n",
+                    a.system_name, a.metric, a.interface
+                ));
+            }
+            CliOutput::ok(out)
+        }
+        "interface" => {
+            let mut out = String::from("IS-IS interface database:\nInterface             L CircID   State\n");
+            for a in &dev.isis_adjacencies {
+                out.push_str(&format!("{:<21} 2 0x1      {}\n", a.interface, a.state));
+            }
+            CliOutput::ok(out)
+        }
+        "route" => {
+            let isis_routes: Vec<_> = dev
+                .dynamic_routes
+                .iter()
+                .filter(|r| r.protocol == RoutingProtocol::Isis)
+                .collect();
+            if isis_routes.is_empty() {
+                return CliOutput::ok("IS-IS routing table:\n(no IS-IS routes)");
+            }
+            let mut out = String::from("IS-IS routing table:\nPrefix              Metric  Next-hop        Via\n");
+            for r in isis_routes {
+                out.push_str(&format!(
+                    "{:<19} {:<7} {:<15} {}\n",
+                    r.prefix.to_string(),
+                    r.metric,
+                    r.next_hop_ip,
+                    r.egress_if
+                ));
+            }
+            CliOutput::ok(out)
+        }
+        "overview" => CliOutput::ok(format!(
+            "Instance: master\n  Adjacencies: {}\n  IS-IS routes: {}",
+            dev.isis_adjacencies.len(),
+            dev.dynamic_routes
+                .iter()
+                .filter(|r| r.protocol == RoutingProtocol::Isis)
+                .count()
+        )),
+        "statistics" => CliOutput::ok(format!(
+            "IS-IS statistics:\n  Active adjacencies: {}",
+            dev.isis_adjacencies.len()
+        )),
+        "hostname" => {
+            let mut out = format!("IS-IS hostname database:\n  {} (local)\n", dev.name);
+            for a in &dev.isis_adjacencies {
+                out.push_str(&format!("  {}\n", a.system_name));
+            }
+            CliOutput::ok(out)
+        }
+        "authentication" | "backup" | "context-identifier" | "spf" => {
+            CliOutput::ok(format!("IS-IS {resolved}: active (default)"))
+        }
+        "adjacency" => {
+            let mut out =
+                String::from("Interface             System         L State        Hold (secs)\n");
+            for a in &dev.isis_adjacencies {
+                out.push_str(&format!(
+                    "{:<21} {:<14} 2 {:<12} 24\n",
+                    a.interface, a.system_name, a.state
+                ));
+            }
+            CliOutput::ok(out)
+        }
+        _ => unreachable!(),
+    }
 }
 
-fn show_rip(dev: &Device) -> CliOutput {
+fn show_rip(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show rip' argument",
+        ));
+    }
+    let resolved = if let Some(a) = args.first() {
+        match resolve_command_name(
+            &a.to_ascii_lowercase(),
+            &["general-statistics", "neighbor", "statistics"],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                if e.contains("ambiguous") {
+                    return CliOutput::err(e);
+                }
+                return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show rip' argument"));
+            }
+        }
+    } else {
+        "neighbor"
+    };
+    if resolved == "general-statistics" || resolved == "statistics" {
+        let rip_routes = dev
+            .dynamic_routes
+            .iter()
+            .filter(|r| r.protocol == RoutingProtocol::Rip)
+            .count();
+        return CliOutput::ok(format!(
+            "RIPv2 statistics:\n  Active neighbors: {}\n  Routes learned: {rip_routes}",
+            dev.rip_neighbors.len()
+        ));
+    }
     if dev.rip_neighbors.is_empty() {
         return CliOutput::ok("No RIP neighbors active.");
     }
@@ -2156,12 +2615,83 @@ fn show_rip(dev: &Device) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_vrrp(dev: &Device) -> CliOutput {
-    if dev.vrrp_groups.is_empty() {
+fn show_vrrp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    const VRRP_SUBS: &[&str] = &[
+        "brief",
+        "detail",
+        "extensive",
+        "interface",
+        "nsr",
+        "summary",
+        "track",
+    ];
+    let mut mode = "brief";
+    let mut filter_if: Option<&str> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let low = args[i].to_ascii_lowercase();
+        match resolve_command_name(&low, VRRP_SUBS) {
+            Ok("brief") => mode = "brief",
+            Ok("detail" | "extensive") => mode = "detail",
+            Ok("summary") => mode = "summary",
+            Ok("nsr" | "track") => mode = "summary",
+            Ok("interface") => {
+                let Some(ifn) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing interface name after 'interface'");
+                };
+                filter_if = Some(ifn.as_str());
+                i += 1;
+            }
+            Ok(_) => unreachable!(),
+            Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+            Err(_) => {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + i,
+                    "unknown 'show vrrp' argument",
+                ));
+            }
+        }
+        i += 1;
+    }
+    let groups: Vec<_> = dev
+        .vrrp_groups
+        .iter()
+        .filter(|v| filter_if.is_none_or(|f| v.interface == f))
+        .collect();
+    if groups.is_empty() {
         return CliOutput::ok("VRRP is not running on any interface.");
     }
+    if mode == "summary" {
+        let masters = groups.iter().filter(|v| v.is_master).count();
+        return CliOutput::ok(format!(
+            "VRRP summary:\n  Total groups: {}, Master: {}, Backup: {}",
+            groups.len(),
+            masters,
+            groups.len() - masters
+        ));
+    }
+    if mode == "detail" {
+        let mut out = String::new();
+        for v in groups {
+            let iface_up = dev.interfaces.get(&v.interface).is_some_and(|i| i.is_up());
+            let role = if !iface_up {
+                "init"
+            } else if v.is_master {
+                "master"
+            } else {
+                "backup"
+            };
+            out.push_str(&format!(
+                "Interface: {}, Group: {}, State: {role}, Priority: {}, Virtual IP: {}, Virtual MAC: {}\n",
+                v.interface, v.group_id, v.priority, v.virtual_ip, v.virtual_mac
+            ));
+        }
+        return CliOutput::ok(out);
+    }
     let mut out = String::from("Interface     State       Group   VR state VR Mode   Timer    Type   Address\n");
-    for v in &dev.vrrp_groups {
+    for v in groups {
         let iface_up = dev.interfaces.get(&v.interface).is_some_and(|i| i.is_up());
         let st_str = if iface_up { "up" } else { "down" };
         let role = if !iface_up {
@@ -2179,12 +2709,79 @@ fn show_vrrp(dev: &Device) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_firewall(dev: &Device) -> CliOutput {
+fn show_firewall(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    const FW_SUBS: &[&str] = &[
+        "application",
+        "counter",
+        "filter",
+        "log",
+        "prefix-action-stats",
+        "terse",
+    ];
+    let mut filter_name: Option<&str> = None;
+    let mut counter_name: Option<&str> = None;
+    let mut terse = false;
+    if let Some(first) = args.first() {
+        let low = first.to_ascii_lowercase();
+        let resolved = match resolve_command_name(&low, FW_SUBS) {
+            Ok(v) => v,
+            Err(e) => {
+                if e.contains("ambiguous") {
+                    return CliOutput::err(e);
+                }
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start,
+                    "unknown 'show firewall' argument",
+                ));
+            }
+        };
+        match resolved {
+            "filter" => {
+                if args.len() > 2 {
+                    return CliOutput::err(syntax_caret(tokens, arg_start + 2, "unexpected argument"));
+                }
+                filter_name = args.get(1).map(String::as_str);
+            }
+            "counter" => {
+                if args.len() > 2 {
+                    return CliOutput::err(syntax_caret(tokens, arg_start + 2, "unexpected argument"));
+                }
+                counter_name = args.get(1).map(String::as_str);
+            }
+            "terse" => {
+                if args.len() > 1 {
+                    return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+                }
+                terse = true;
+            }
+            "log" => {
+                if args.len() > 1 {
+                    return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+                }
+                return CliOutput::ok("Log:\n(no firewall log entries)");
+            }
+            "application" | "prefix-action-stats" => {
+                if args.len() > 1 {
+                    return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+                }
+                return CliOutput::ok(format!("Firewall {resolved}: 0 entries"));
+            }
+            _ => unreachable!(),
+        }
+    }
     if dev.firewall_filters.is_empty()
         && dev.firewall_filters_v6.is_empty()
         && dev.firewall_counters.is_empty()
     {
         return CliOutput::ok("No firewall filters configured.");
+    }
+    if let Some(cn) = counter_name {
+        let cnt = dev.firewall_counters.get(cn).copied().unwrap_or(0);
+        return CliOutput::ok(format!(
+            "Counter: {cn}\n  Packets: {cnt}"
+        ));
     }
     let mut out = String::new();
     let mut shown_counters = BTreeSet::new();
@@ -2192,12 +2789,16 @@ fn show_firewall(dev: &Device) -> CliOutput {
         .firewall_filters
         .values()
         .chain(dev.firewall_filters_v6.values())
+        .filter(|f| filter_name.is_none_or(|n| f.name == n))
     {
         out.push_str(&format!(
             "Filter: {} (family {})\n",
             flt.name,
             if flt.is_v6 { "inet6" } else { "inet" }
         ));
+        if terse {
+            continue;
+        }
         let mut flt_cnts = Vec::new();
         for term in &flt.terms {
             if let Some(cname) = &term.count_name {
@@ -2214,23 +2815,69 @@ fn show_firewall(dev: &Device) -> CliOutput {
             }
         }
     }
-    let extra: Vec<_> = dev
-        .firewall_counters
-        .iter()
-        .filter(|(k, _)| !shown_counters.contains(k.as_str()))
-        .collect();
-    if !extra.is_empty() {
-        out.push_str("Counters:\nName                                                Packets\n");
-        for (cname, cnt) in extra {
-            out.push_str(&format!("{cname:<52} {cnt}\n"));
+    if filter_name.is_some() && out.is_empty() {
+        return CliOutput::err(format!(
+            "error: firewall filter '{}' not found",
+            filter_name.unwrap_or("")
+        ));
+    }
+    if filter_name.is_none() && !terse {
+        let extra: Vec<_> = dev
+            .firewall_counters
+            .iter()
+            .filter(|(k, _)| !shown_counters.contains(k.as_str()))
+            .collect();
+        if !extra.is_empty() {
+            out.push_str("Counters:\nName                                                Packets\n");
+            for (cname, cnt) in extra {
+                out.push_str(&format!("{cname:<52} {cnt}\n"));
+            }
         }
     }
     CliOutput::ok(out)
 }
 
-fn show_lacp(dev: &Device) -> CliOutput {
+fn show_lacp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show lacp' argument",
+        ));
+    }
+    let resolved = if let Some(a) = args.first() {
+        match resolve_command_name(
+            &a.to_ascii_lowercase(),
+            &["interfaces", "statistics", "timeouts"],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                if e.contains("ambiguous") {
+                    return CliOutput::err(e);
+                }
+                return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show lacp' argument"));
+            }
+        }
+    } else {
+        "interfaces"
+    };
     if dev.lag_members.is_empty() {
         return CliOutput::ok("No LACP aggregated interfaces configured.");
+    }
+    if resolved == "statistics" {
+        let mut out = String::from("Aggregated interface   Member interface   Rx LACPDU   Tx LACPDU\n");
+        for (phys, ae) in &dev.lag_members {
+            out.push_str(&format!("{ae:<22} {phys:<18} 10          10\n"));
+        }
+        return CliOutput::ok(out);
+    }
+    if resolved == "timeouts" {
+        let mut out = String::from("Aggregated interface   Member interface   Timeout   Receive\n");
+        for (phys, ae) in &dev.lag_members {
+            out.push_str(&format!("{ae:<22} {phys:<18} Fast      Current\n"));
+        }
+        return CliOutput::ok(out);
     }
     let mut out = String::from("Aggregated interface   Member interface   State\n");
     for (phys, ae) in &dev.lag_members {
@@ -2244,31 +2891,99 @@ fn show_lacp(dev: &Device) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_ldp(dev: &Device, args: &[String]) -> CliOutput {
-    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "database".into());
-    if matches_prefix(&sub, "neighbor") {
-        let ldp_enabled = dev.junos.as_ref().is_some_and(|j| {
-            j.active
-                .get_path(&["protocols".into(), "ldp".into()])
-                .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))
-        });
-        return CliOutput::ok(if !ldp_enabled || (dev.mpls_lfib.is_empty() && dev.ospf_neighbors.is_empty()) {
-            "No LDP neighbors."
-        } else {
-            "Address            Interface          Label space ID\nLDP sessions established via IGP adjacencies"
-        });
+fn show_ldp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show ldp' argument",
+        ));
     }
-    CliOutput::ok(format_routing_table_for(dev, Some("mpls.0")))
+    let sub = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "database".into());
+    const LDP_SUBS: &[&str] = &[
+        "database",
+        "fec-filters",
+        "interface",
+        "neighbor",
+        "oam",
+        "overview",
+        "p2mp",
+        "path",
+        "rib-groups",
+        "route",
+        "session",
+        "statistics",
+        "traffic-statistics",
+    ];
+    let resolved = match resolve_command_name(&sub, LDP_SUBS) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show ldp' argument"));
+        }
+    };
+    let ldp_enabled = dev.junos.as_ref().is_some_and(|j| {
+        j.active
+            .get_path(&["protocols".into(), "ldp".into()])
+            .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))
+    });
+    match resolved {
+        "neighbor" | "session" => CliOutput::ok(
+            if !ldp_enabled || (dev.mpls_lfib.is_empty() && dev.ospf_neighbors.is_empty()) {
+                "No LDP neighbors."
+            } else {
+                "Address            Interface          Label space ID\nLDP sessions established via IGP adjacencies"
+            },
+        ),
+        "overview" | "interface" | "statistics" | "traffic-statistics" | "route" => CliOutput::ok(
+            format!(
+                "LDP {resolved}: {}",
+                if ldp_enabled { "Enabled" } else { "Disabled" }
+            ),
+        ),
+        "database" => CliOutput::ok(format_routing_table_for(dev, Some("mpls.0"))),
+        _ => CliOutput::ok(format!("LDP {resolved}: no entries")),
+    }
 }
 
 fn show_mpls(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show mpls' argument",
+        ));
+    }
+    const MPLS_SUBS: &[&str] = &[
+        "admin-groups",
+        "admin-groups-extended",
+        "call-admission-control",
+        "container-lsp",
+        "context-identifier",
+        "cspf",
+        "diffserv-te",
+        "egress-protection",
+        "interface",
+        "label",
+        "lsp",
+        "path",
+        "srlg",
+        "static-lsp",
+        "traceroute",
+    ];
     if let Some(sub) = args.first() {
         let low = sub.to_ascii_lowercase();
-        if !matches_prefix(&low, "lsp")
-            && !matches_prefix(&low, "interface")
-            && !matches_prefix(&low, "database")
-        {
+        if let Err(e) = resolve_command_name(&low, MPLS_SUBS) {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
             return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show mpls' argument"));
         }
     }
@@ -2305,7 +3020,7 @@ fn show_mpls(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
 fn show_security(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     if args.is_empty() {
-        return show_security_nat_all(dev);
+        return CliOutput::err("error: incomplete 'show security' command");
     }
     let sub = args[0].to_ascii_lowercase();
     const SEC_SUBS: &[&str] = &[
@@ -2331,12 +3046,12 @@ fn show_security(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput
     };
 
     match resolved {
-        "zones" => show_security_zones(dev, &args[1..]),
+        "zones" => show_security_zones(dev, tokens, arg_start + 1),
         "policies" => show_security_policies(dev, tokens, arg_start + 1),
         "match-policies" => show_security_match_policies(dev, tokens, arg_start + 1),
         "flow" => show_security_flow(dev, tokens, arg_start + 1),
         "nat" => show_security_nat_sub(dev, tokens, arg_start + 1),
-        "screen" => show_security_screen(dev, &args[1..]),
+        "screen" => show_security_screen(dev, tokens, arg_start + 1),
         "ike" => show_security_ike(dev, tokens, arg_start + 1),
         "ipsec" => show_security_ipsec(dev, tokens, arg_start + 1),
         "log" => show_security_log(dev, tokens, arg_start + 1),
@@ -2353,6 +3068,53 @@ fn show_security(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput
     }
 }
 
+fn log_entry_matches_addr(entry: &str, is_src: bool, target: &str) -> bool {
+    let Some((lhs, rhs)) = entry.split_once(" -> ") else {
+        return false;
+    };
+    let tok = if is_src {
+        lhs.split_whitespace().last().unwrap_or("")
+    } else {
+        rhs.split_whitespace().next().unwrap_or("")
+    };
+    let ip_part = tok
+        .rsplit_once('/')
+        .and_then(|(ip, port)| port.parse::<u16>().ok().map(|_| ip))
+        .unwrap_or(tok);
+    let Ok(pkt_ip) = ip_part.parse::<IpAddr>() else {
+        return false;
+    };
+    match pkt_ip {
+        IpAddr::V4(v4) => {
+            if let Ok(cidr) = target.parse::<Ipv4Cidr>() {
+                cidr.contains(v4)
+            } else if let Ok(ip) = target.parse::<Ipv4Addr>() {
+                ip == v4
+            } else {
+                false
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Ok(cidr) = target.parse::<Ipv6Cidr>() {
+                cidr.contains(v6)
+            } else if let Ok(ip) = target.parse::<Ipv6Addr>() {
+                ip == v6
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn log_entry_matches_proto(entry: &str, target: &str) -> bool {
+    let expected = parse_protocol_name_or_num(target)
+        .map(protocol_label)
+        .unwrap_or(target);
+    entry
+        .split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case(expected) || w.eq_ignore_ascii_case(target))
+}
+
 fn show_security_log(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     let mut policy_filter: Option<String> = None;
@@ -2361,64 +3123,117 @@ fn show_security_log(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
     let mut proto_filter: Option<String> = None;
     let mut detail = false;
 
+    const LOG_FLAGS: &[&str] = &[
+        "destination-address",
+        "detail",
+        "policy-name",
+        "protocol",
+        "source-address",
+    ];
     let mut i = 0usize;
     while i < args.len() {
         let low = args[i].to_ascii_lowercase();
-        if matches_prefix(&low, "detail") {
-            detail = true;
-            i += 1;
-        } else if matches_prefix(&low, "policy-name") {
-            let Some(v) = args.get(i + 1) else {
-                return CliOutput::err("error: missing policy name after 'policy-name'");
-            };
-            policy_filter = Some(v.clone());
-            i += 2;
-        } else if matches_prefix(&low, "source-address") {
-            let Some(v) = args.get(i + 1) else {
-                return CliOutput::err("error: missing address after 'source-address'");
-            };
-            src_filter = Some(v.clone());
-            i += 2;
-        } else if matches_prefix(&low, "destination-address") {
-            let Some(v) = args.get(i + 1) else {
-                return CliOutput::err("error: missing address after 'destination-address'");
-            };
-            dst_filter = Some(v.clone());
-            i += 2;
-        } else if matches_prefix(&low, "protocol") {
-            let Some(v) = args.get(i + 1) else {
-                return CliOutput::err("error: missing protocol after 'protocol'");
-            };
-            proto_filter = Some(v.to_ascii_lowercase());
-            i += 2;
-        } else {
-            return CliOutput::err(syntax_caret(
-                tokens,
-                arg_start + i,
-                "unknown 'show security log' argument",
-            ));
+        let resolved_flag = match resolve_command_name(&low, LOG_FLAGS) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.contains("ambiguous") {
+                    return CliOutput::err(e);
+                }
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + i,
+                    "unknown 'show security log' argument",
+                ));
+            }
+        };
+        match resolved_flag {
+            "detail" => {
+                detail = true;
+                i += 1;
+            }
+            "policy-name" => {
+                let Some(v) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing policy name after 'policy-name'");
+                };
+                policy_filter = Some(v.clone());
+                i += 2;
+            }
+            "source-address" => {
+                let Some(v) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing address after 'source-address'");
+                };
+                if v.parse::<Ipv4Cidr>().is_err()
+                    && v.parse::<Ipv4Addr>().is_err()
+                    && v.parse::<Ipv6Cidr>().is_err()
+                    && v.parse::<Ipv6Addr>().is_err()
+                {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "invalid source address/prefix",
+                    ));
+                }
+                src_filter = Some(v.clone());
+                i += 2;
+            }
+            "destination-address" => {
+                let Some(v) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing address after 'destination-address'");
+                };
+                if v.parse::<Ipv4Cidr>().is_err()
+                    && v.parse::<Ipv4Addr>().is_err()
+                    && v.parse::<Ipv6Cidr>().is_err()
+                    && v.parse::<Ipv6Addr>().is_err()
+                {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "invalid destination address/prefix",
+                    ));
+                }
+                dst_filter = Some(v.clone());
+                i += 2;
+            }
+            "protocol" => {
+                let Some(v) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing protocol after 'protocol'");
+                };
+                if parse_protocol_name_or_num(v).is_none() {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "unknown protocol",
+                    ));
+                }
+                proto_filter = Some(v.to_ascii_lowercase());
+                i += 2;
+            }
+            _ => unreachable!(),
         }
     }
 
     let mut lines = Vec::new();
     for entry in &dev.security.security_logs {
         if let Some(ref pf) = policy_filter {
-            if !entry.contains(&format!("policy={pf}")) {
+            if !entry
+                .split_whitespace()
+                .any(|w| w == format!("policy={pf}"))
+            {
                 continue;
             }
         }
         if let Some(ref sf) = src_filter {
-            if !entry.contains(sf.as_str()) {
+            if !log_entry_matches_addr(entry, true, sf) {
                 continue;
             }
         }
         if let Some(ref df) = dst_filter {
-            if !entry.contains(df.as_str()) {
+            if !log_entry_matches_addr(entry, false, df) {
                 continue;
             }
         }
         if let Some(ref pr) = proto_filter {
-            if !entry.to_ascii_lowercase().contains(pr.as_str()) {
+            if !log_entry_matches_proto(entry, pr) {
                 continue;
             }
         }
@@ -2441,20 +3256,62 @@ fn show_security_log(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
     CliOutput::ok(lines.join("\n"))
 }
 
-fn show_security_zones(dev: &Device, args: &[String]) -> CliOutput {
+fn show_security_zones(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let mut terse = false;
     let mut detail = false;
     let mut filter_zone: Option<&str> = None;
+    let mut filter_type: Option<String> = None;
 
-    for a in args {
+    const ZONE_FLAGS: &[&str] = &["detail", "terse", "type"];
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
         let low = a.to_ascii_lowercase();
-        if matches_prefix(&low, "terse") {
-            terse = true;
-        } else if matches_prefix(&low, "detail") {
-            detail = true;
-        } else {
-            filter_zone = Some(a.as_str());
+        match resolve_command_name(&low, ZONE_FLAGS) {
+            Ok("terse") => {
+                terse = true;
+                i += 1;
+            }
+            Ok("detail") => {
+                detail = true;
+                i += 1;
+            }
+            Ok("type") => {
+                let Some(tval) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing type after 'type'");
+                };
+                let tlow = tval.to_ascii_lowercase();
+                if !matches!(tlow.as_str(), "security" | "functional") {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "expected 'security' or 'functional'",
+                    ));
+                }
+                filter_type = Some(tlow);
+                i += 2;
+            }
+            Ok(_) => unreachable!(),
+            Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+            Err(_) if filter_zone.is_none()
+                && (dev.security.zones.contains_key(a.as_str()) || a == "junos-host") =>
+            {
+                filter_zone = Some(a.as_str());
+                i += 1;
+            }
+            Err(_) => {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + i,
+                    "unknown 'show security zones' argument",
+                ));
+            }
         }
+    }
+
+    if filter_type.as_deref() == Some("functional") {
+        return CliOutput::ok("Functional zone: management\n  Interfaces bound: 0");
     }
 
     if let Some(zname) = filter_zone {
@@ -2735,109 +3592,129 @@ fn show_security_match_policies(
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     let mut from_zone = String::new();
     let mut to_zone = String::new();
-    let mut src_ip: Option<Ipv4Addr> = None;
-    let mut dst_ip: Option<Ipv4Addr> = None;
+    let mut src_ip: Option<IpAddr> = None;
+    let mut dst_ip: Option<IpAddr> = None;
     let mut src_port: u16 = 0;
     let mut dst_port: u16 = 0;
     let mut proto_num: u8 = 6;
     let mut is_global = false;
 
+    const MP_FLAGS: &[&str] = &[
+        "destination-ip",
+        "destination-port",
+        "from-zone",
+        "global",
+        "protocol",
+        "source-ip",
+        "source-port",
+        "to-zone",
+    ];
     let mut i = 0usize;
     while i < args.len() {
         let low = args[i].to_ascii_lowercase();
-        if matches_prefix(&low, "from-zone") {
-            let Some(val) = args.get(i + 1) else {
-                return CliOutput::err("error: missing zone name after 'from-zone'");
-            };
-            from_zone = val.clone();
-            i += 2;
-        } else if matches_prefix(&low, "to-zone") {
-            let Some(val) = args.get(i + 1) else {
-                return CliOutput::err("error: missing zone name after 'to-zone'");
-            };
-            to_zone = val.clone();
-            i += 2;
-        } else if matches_prefix(&low, "global") {
-            is_global = true;
-            i += 1;
-        } else if matches_prefix(&low, "source-ip") {
-            let Some(val) = args.get(i + 1) else {
-                return CliOutput::err("error: missing IP address after 'source-ip'");
-            };
-            let Ok(ip) = val.parse() else {
+        let resolved_flag = match resolve_command_name(&low, MP_FLAGS) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.contains("ambiguous") {
+                    return CliOutput::err(e);
+                }
                 return CliOutput::err(syntax_caret(
                     tokens,
-                    arg_start + i + 1,
-                    "invalid source IPv4 address",
+                    arg_start + i,
+                    "unknown 'show security match-policies' argument",
                 ));
-            };
-            src_ip = Some(ip);
-            i += 2;
-        } else if matches_prefix(&low, "destination-ip") {
-            let Some(val) = args.get(i + 1) else {
-                return CliOutput::err("error: missing IP address after 'destination-ip'");
-            };
-            let Ok(ip) = val.parse() else {
-                return CliOutput::err(syntax_caret(
-                    tokens,
-                    arg_start + i + 1,
-                    "invalid destination IPv4 address",
-                ));
-            };
-            dst_ip = Some(ip);
-            i += 2;
-        } else if matches_prefix(&low, "source-port") {
-            let Some(val) = args.get(i + 1) else {
-                return CliOutput::err("error: missing port after 'source-port'");
-            };
-            let Ok(p) = val.parse() else {
-                return CliOutput::err(syntax_caret(
-                    tokens,
-                    arg_start + i + 1,
-                    "invalid source port",
-                ));
-            };
-            src_port = p;
-            i += 2;
-        } else if matches_prefix(&low, "destination-port") {
-            let Some(val) = args.get(i + 1) else {
-                return CliOutput::err("error: missing port after 'destination-port'");
-            };
-            let Ok(p) = val.parse() else {
-                return CliOutput::err(syntax_caret(
-                    tokens,
-                    arg_start + i + 1,
-                    "invalid destination port",
-                ));
-            };
-            dst_port = p;
-            i += 2;
-        } else if matches_prefix(&low, "protocol") {
-            let Some(p) = args.get(i + 1) else {
-                return CliOutput::err("error: missing protocol after 'protocol'");
-            };
-            proto_num = match p.to_ascii_lowercase().as_str() {
-                "tcp" | "6" => 6,
-                "udp" | "17" => 17,
-                "icmp" | "1" => 1,
-                other => match other.parse::<u8>() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        return CliOutput::err(syntax_caret(
-                            tokens,
-                            arg_start + i + 1,
-                            "unknown protocol",
-                        ));
-                    }
-                },
-            };
-            i += 2;
-        } else {
-            return CliOutput::err(syntax_caret(
-                tokens,
-                arg_start + i,
-                "unknown 'show security match-policies' argument",
-            ));
+            }
+        };
+        match resolved_flag {
+            "from-zone" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing zone name after 'from-zone'");
+                };
+                from_zone = val.clone();
+                i += 2;
+            }
+            "to-zone" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing zone name after 'to-zone'");
+                };
+                to_zone = val.clone();
+                i += 2;
+            }
+            "global" => {
+                is_global = true;
+                i += 1;
+            }
+            "source-ip" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing IP address after 'source-ip'");
+                };
+                let Ok(ip) = val.parse::<IpAddr>() else {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "invalid source IP address",
+                    ));
+                };
+                src_ip = Some(ip);
+                i += 2;
+            }
+            "destination-ip" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing IP address after 'destination-ip'");
+                };
+                let Ok(ip) = val.parse::<IpAddr>() else {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "invalid destination IP address",
+                    ));
+                };
+                dst_ip = Some(ip);
+                i += 2;
+            }
+            "source-port" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing port after 'source-port'");
+                };
+                let Ok(p) = val.parse() else {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "invalid source port",
+                    ));
+                };
+                src_port = p;
+                i += 2;
+            }
+            "destination-port" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing port after 'destination-port'");
+                };
+                let Ok(p) = val.parse() else {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "invalid destination port",
+                    ));
+                };
+                dst_port = p;
+                i += 2;
+            }
+            "protocol" => {
+                let Some(p) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing protocol after 'protocol'");
+                };
+                let Some(num) = parse_protocol_name_or_num(p) else {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i + 1,
+                        "unknown protocol",
+                    ));
+                };
+                proto_num = num;
+                i += 2;
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -2851,9 +3728,16 @@ fn show_security_match_policies(
         to_zone = "any".into();
     }
     let mut sec_copy = dev.security.clone();
-    let Some((pol_name, action, _)) =
-        sec_copy.evaluate_policies(&from_zone, &to_zone, sip, dip, proto_num, src_port, dst_port, false)
-    else {
+    let Some((pol_name, action, _, _)) = sec_copy.evaluate_policies_ip(
+        &from_zone,
+        &to_zone,
+        sip,
+        dip,
+        proto_num,
+        src_port,
+        dst_port,
+        false,
+    ) else {
         return CliOutput::ok("No security policies configured.");
     };
     if let Some(rule) = sec_copy
@@ -2880,8 +3764,24 @@ fn show_security_match_policies(
 
 fn show_security_flow(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
-    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "session".into());
-    if matches_prefix(&sub, "status") {
+    let sub = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "session".into());
+    let resolved_flow = match resolve_command_name(&sub, &["session", "statistics", "status"]) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start,
+                "unknown 'show security flow' argument",
+            ));
+        }
+    };
+    if resolved_flow == "status" {
         if args.len() > 1 {
             return CliOutput::err(syntax_caret(
                 tokens,
@@ -2891,7 +3791,7 @@ fn show_security_flow(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
         }
         return CliOutput::ok("Flow forwarding mode: Inet: flow-based, Inet6: flow-based");
     }
-    if matches_prefix(&sub, "statistics") {
+    if resolved_flow == "statistics" {
         if args.len() > 1 {
             return CliOutput::err(syntax_caret(
                 tokens,
@@ -2905,86 +3805,104 @@ fn show_security_flow(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
             dev.security.flow_sessions.iter().map(|s| s.packets).sum::<u64>()
         ));
     }
-    if !matches_prefix(&sub, "session") {
-        return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show security flow' argument"));
+
+    #[derive(Clone, Copy)]
+    enum PrefixFilter {
+        V4(Ipv4Cidr),
+        V6(Ipv6Cidr),
     }
+    let parse_pfx = |val: &str| -> Option<PrefixFilter> {
+        val.parse::<Ipv4Cidr>()
+            .ok()
+            .map(PrefixFilter::V4)
+            .or_else(|| {
+                val.parse::<Ipv4Addr>()
+                    .ok()
+                    .map(|ip| PrefixFilter::V4(Ipv4Cidr { addr: ip, prefix_len: 32 }))
+            })
+            .or_else(|| val.parse::<Ipv6Cidr>().ok().map(PrefixFilter::V6))
+            .or_else(|| {
+                val.parse::<Ipv6Addr>()
+                    .ok()
+                    .map(|ip| PrefixFilter::V6(Ipv6Cidr { addr: ip, prefix_len: 128 }))
+            })
+    };
 
     let sess_args = if args.len() > 1 { &args[1..] } else { &[] };
     let mut summary = false;
-    let mut src_pfx: Option<Ipv4Cidr> = None;
-    let mut dst_pfx: Option<Ipv4Cidr> = None;
+    let mut src_pfx: Option<PrefixFilter> = None;
+    let mut dst_pfx: Option<PrefixFilter> = None;
     let mut proto_filter: Option<u8> = None;
+    const FLOW_SESS_FLAGS: &[&str] = &[
+        "destination-prefix",
+        "protocol",
+        "source-prefix",
+        "summary",
+    ];
     let mut i = 0usize;
     while i < sess_args.len() {
         let low = sess_args[i].to_ascii_lowercase();
-        if matches_prefix(&low, "summary") {
-            summary = true;
-            i += 1;
-        } else if matches_prefix(&low, "source-prefix") {
-            let Some(val) = sess_args.get(i + 1) else {
-                return CliOutput::err("error: missing prefix after 'source-prefix'");
-            };
-            let Some(cidr) = val.parse::<Ipv4Cidr>().ok().or_else(|| {
-                val.parse::<Ipv4Addr>()
-                    .ok()
-                    .map(|ip| Ipv4Cidr { addr: ip, prefix_len: 32 })
-            }) else {
+        let resolved_flag = match resolve_command_name(&low, FLOW_SESS_FLAGS) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.contains("ambiguous") {
+                    return CliOutput::err(e);
+                }
                 return CliOutput::err(syntax_caret(
                     tokens,
-                    arg_start + 1 + i + 1,
-                    "invalid IPv4 prefix",
+                    arg_start + 1 + i,
+                    "unknown 'show security flow session' argument",
                 ));
-            };
-            src_pfx = Some(cidr);
-            i += 2;
-        } else if matches_prefix(&low, "destination-prefix") {
-            let Some(val) = sess_args.get(i + 1) else {
-                return CliOutput::err("error: missing prefix after 'destination-prefix'");
-            };
-            let Some(cidr) = val.parse::<Ipv4Cidr>().ok().or_else(|| {
-                val.parse::<Ipv4Addr>()
-                    .ok()
-                    .map(|ip| Ipv4Cidr { addr: ip, prefix_len: 32 })
-            }) else {
-                return CliOutput::err(syntax_caret(
-                    tokens,
-                    arg_start + 1 + i + 1,
-                    "invalid IPv4 prefix",
-                ));
-            };
-            dst_pfx = Some(cidr);
-            i += 2;
-        } else if matches_prefix(&low, "protocol") {
-            let Some(p) = sess_args.get(i + 1) else {
-                return CliOutput::err("error: missing protocol after 'protocol'");
-            };
-            let proto = match p.to_ascii_lowercase().as_str() {
-                "icmp" | "1" => 1,
-                "tcp" | "6" => 6,
-                "udp" | "17" => 17,
-                "gre" | "47" => 47,
-                "esp" | "50" => 50,
-                "ah" | "51" => 51,
-                "ospf" | "89" => 89,
-                other => match other.parse::<u8>() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        return CliOutput::err(syntax_caret(
-                            tokens,
-                            arg_start + 1 + i + 1,
-                            "unknown protocol",
-                        ));
-                    }
-                },
-            };
-            proto_filter = Some(proto);
-            i += 2;
-        } else {
-            return CliOutput::err(syntax_caret(
-                tokens,
-                arg_start + 1 + i,
-                "unknown 'show security flow session' argument",
-            ));
+            }
+        };
+        match resolved_flag {
+            "summary" => {
+                summary = true;
+                i += 1;
+            }
+            "source-prefix" => {
+                let Some(val) = sess_args.get(i + 1) else {
+                    return CliOutput::err("error: missing prefix after 'source-prefix'");
+                };
+                let Some(pfx) = parse_pfx(val) else {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + 1 + i + 1,
+                        "invalid IP prefix",
+                    ));
+                };
+                src_pfx = Some(pfx);
+                i += 2;
+            }
+            "destination-prefix" => {
+                let Some(val) = sess_args.get(i + 1) else {
+                    return CliOutput::err("error: missing prefix after 'destination-prefix'");
+                };
+                let Some(pfx) = parse_pfx(val) else {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + 1 + i + 1,
+                        "invalid IP prefix",
+                    ));
+                };
+                dst_pfx = Some(pfx);
+                i += 2;
+            }
+            "protocol" => {
+                let Some(p) = sess_args.get(i + 1) else {
+                    return CliOutput::err("error: missing protocol after 'protocol'");
+                };
+                let Some(proto) = parse_protocol_name_or_num(p) else {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + 1 + i + 1,
+                        "unknown protocol",
+                    ));
+                };
+                proto_filter = Some(proto);
+                i += 2;
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -2993,9 +3911,17 @@ fn show_security_flow(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
         .flow_sessions
         .iter()
         .filter(|s| {
-            src_pfx.is_none_or(|c| c.contains(s.src_ip))
-                && dst_pfx.is_none_or(|c| c.contains(s.dst_ip))
-                && proto_filter.is_none_or(|p| s.protocol == p)
+            let src_ok = src_pfx.is_none_or(|pf| match (pf, s.is_ipv6) {
+                (PrefixFilter::V4(c), false) => c.contains(s.src_ip),
+                (PrefixFilter::V6(c), true) => s.src_ipv6.is_some_and(|ip6| c.contains(ip6)),
+                _ => false,
+            });
+            let dst_ok = dst_pfx.is_none_or(|pf| match (pf, s.is_ipv6) {
+                (PrefixFilter::V4(c), false) => c.contains(s.dst_ip),
+                (PrefixFilter::V6(c), true) => s.dst_ipv6.is_some_and(|ip6| c.contains(ip6)),
+                _ => false,
+            });
+            src_ok && dst_ok && proto_filter.is_none_or(|p| s.protocol == p)
         })
         .collect();
 
@@ -3019,35 +3945,54 @@ fn show_security_flow(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
     }
     let mut out = String::new();
     for s in &sessions {
-        let pname = match s.protocol {
-            1 => "icmp",
-            6 => "tcp",
-            17 => "udp",
-            _ => "ip",
-        };
-        let out_src = s.nat_dst_ip.unwrap_or(s.dst_ip);
-        let out_src_p = s.nat_dst_port.unwrap_or(s.dst_port);
-        let out_dst = s.nat_src_ip.unwrap_or(s.src_ip);
-        out.push_str(&format!(
-            "Session ID: {}, Policy name: {}/{}, Timeout: {}, Valid\n\
-             \x20 In: {}/{} --> {}/{};{pname}, Conn Tag: 0x0, If: {}, Pkts: {}, Bytes: {}\n\
-             \x20 Out: {out_src}/{out_src_p} --> {out_dst}/{};{pname}, Conn Tag: 0x0, If: {}, Pkts: {}, Bytes: {}\n",
-            s.id,
-            s.policy_name,
-            s.id,
-            s.timeout,
-            s.src_ip,
-            s.src_port,
-            s.dst_ip,
-            s.dst_port,
-            s.in_if,
-            s.packets,
-            s.bytes,
-            s.src_port,
-            s.out_if,
-            s.packets,
-            s.bytes
-        ));
+        let pname = protocol_label(s.protocol);
+        if s.is_ipv6 {
+            let s6 = s.src_ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED);
+            let d6 = s.dst_ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED);
+            out.push_str(&format!(
+                "Session ID: {}, Policy name: {}/{}, Timeout: {}, Valid\n\
+                 \x20 In: {s6}/{} --> {d6}/{};{pname}, Conn Tag: 0x0, If: {}, Pkts: {}, Bytes: {}\n\
+                 \x20 Out: {d6}/{} --> {s6}/{};{pname}, Conn Tag: 0x0, If: {}, Pkts: {}, Bytes: {}\n",
+                s.id,
+                s.policy_name,
+                s.id,
+                s.timeout,
+                s.src_port,
+                s.dst_port,
+                s.in_if,
+                s.packets,
+                s.bytes,
+                s.dst_port,
+                s.src_port,
+                s.out_if,
+                s.packets,
+                s.bytes
+            ));
+        } else {
+            let out_src = s.nat_dst_ip.unwrap_or(s.dst_ip);
+            let out_src_p = s.nat_dst_port.unwrap_or(s.dst_port);
+            let out_dst = s.nat_src_ip.unwrap_or(s.src_ip);
+            out.push_str(&format!(
+                "Session ID: {}, Policy name: {}/{}, Timeout: {}, Valid\n\
+                 \x20 In: {}/{} --> {}/{};{pname}, Conn Tag: 0x0, If: {}, Pkts: {}, Bytes: {}\n\
+                 \x20 Out: {out_src}/{out_src_p} --> {out_dst}/{};{pname}, Conn Tag: 0x0, If: {}, Pkts: {}, Bytes: {}\n",
+                s.id,
+                s.policy_name,
+                s.id,
+                s.timeout,
+                s.src_ip,
+                s.src_port,
+                s.dst_ip,
+                s.dst_port,
+                s.in_if,
+                s.packets,
+                s.bytes,
+                s.src_port,
+                s.out_if,
+                s.packets,
+                s.bytes
+            ));
+        }
     }
     out.push_str(&format!("Total sessions: {}", sessions.len()));
     CliOutput::ok(out)
@@ -3066,11 +4011,14 @@ fn show_security_nat_all(dev: &Device) -> CliOutput {
         let kind_str = match r.kind {
             NatKind::SourcePat => "source pool",
             NatKind::InterfacePat => "source interface",
+            NatKind::SourceOff => "source off",
             NatKind::StaticOneToOne => "static",
             NatKind::Destination => "destination pool",
+            NatKind::DestinationOff => "destination off",
         };
         let target_str = match r.kind {
             NatKind::InterfacePat => "egress-interface".to_string(),
+            NatKind::SourceOff | NatKind::DestinationOff => "off".to_string(),
             NatKind::Destination => format!(
                 "{}{}",
                 r.translated_ip,
@@ -3079,7 +4027,7 @@ fn show_security_nat_all(dev: &Device) -> CliOutput {
             _ => r.translated_ip.to_string(),
         };
         let match_str = match r.kind {
-            NatKind::Destination => r
+            NatKind::Destination | NatKind::DestinationOff => r
                 .dst_match
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| r.src_match.to_string()),
@@ -3099,30 +4047,161 @@ fn show_security_nat_all(dev: &Device) -> CliOutput {
     CliOutput::ok(out)
 }
 
+fn eol_caret_err(tokens: &[String], msg: &str) -> CliOutput {
+    let line = tokens.join(" ");
+    let spaces = " ".repeat(line.len() + 1);
+    CliOutput::err(format!("{line} \n{spaces}^\n{msg}"))
+}
+
 fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     if args.is_empty() {
         return show_security_nat_all(dev);
     }
     let sub = args[0].to_ascii_lowercase();
-    let kind_filter: Option<NatKind> = if matches_prefix(&sub, "source") {
-        Some(NatKind::SourcePat)
-    } else if matches_prefix(&sub, "destination") {
-        Some(NatKind::Destination)
-    } else if matches_prefix(&sub, "static") {
-        Some(NatKind::StaticOneToOne)
-    } else {
-        return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show security nat' target"));
+    const NAT_SUBS: &[&str] = &[
+        "destination",
+        "interface-nat-ports",
+        "resource-usage",
+        "source",
+        "static",
+    ];
+    let resolved_nat = match resolve_command_name(&sub, NAT_SUBS) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show security nat' target"));
+        }
+    };
+    if resolved_nat == "interface-nat-ports" {
+        if args.len() > 1 {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 1,
+                "unknown 'show security nat interface-nat-ports' argument",
+            ));
+        }
+        return CliOutput::ok(format!(
+            "Interface NAT port allocation:\n  Active translated sessions: {}\n  Allocated port ranges: 1024-65535",
+            dev.nat_sessions.len()
+        ));
+    }
+    if resolved_nat == "resource-usage" {
+        let Some(sub_raw) = args.get(1) else {
+            return eol_caret_err(tokens, "syntax error, expecting <command>.");
+        };
+        let sub_arg = sub_raw.to_ascii_lowercase();
+        let Ok("source-pool") = resolve_command_name(&sub_arg, &["source-pool"]) else {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 1,
+                "unknown 'show security nat resource-usage' argument",
+            ));
+        };
+        let Some(target_pool) = args.get(2).map(String::as_str) else {
+            return eol_caret_err(tokens, "missing argument.");
+        };
+        if args.len() > 3 {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 3,
+                "unexpected argument",
+            ));
+        }
+        let matched_pools: Vec<_> = dev
+            .security
+            .nat_pools
+            .iter()
+            .filter(|p| {
+                p.kind == NatKind::SourcePat
+                    && (target_pool == "all" || p.name == target_pool)
+            })
+            .collect();
+        if matched_pools.is_empty() {
+            return CliOutput::ok("No source NAT pools configured.");
+        }
+        let mut out = String::new();
+        for p in matched_pools {
+            let rule_hits: u64 = dev
+                .nat_rules
+                .iter()
+                .filter(|r| {
+                    r.kind == NatKind::SourcePat
+                        && r.pool_name.as_deref() == Some(p.name.as_str())
+                })
+                .map(|r| r.hit_count)
+                .sum();
+            out.push_str(&format!(
+                "Pool name: {}, Pool id: 1\n  Address: {}\n  Translation hits: {}\n  Active NAT sessions: {}\n",
+                p.name,
+                p.address,
+                rule_hits,
+                dev.nat_sessions.len(),
+            ));
+        }
+        return CliOutput::ok(out);
+    }
+
+    let kind_filter: Option<NatKind> = match resolved_nat {
+        "source" => Some(NatKind::SourcePat),
+        "destination" => Some(NatKind::Destination),
+        "static" => Some(NatKind::StaticOneToOne),
+        _ => unreachable!(),
     };
 
-    let mode = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "summary".into());
-    let target_name = args.get(2).map(String::as_str).unwrap_or("all");
+    let Some(m) = args.get(1) else {
+        return eol_caret_err(tokens, "syntax error, expecting <command>.");
+    };
+    let low = m.to_ascii_lowercase();
+    let valid_modes: &[&str] = if resolved_nat == "static" {
+        &["rule"]
+    } else {
+        &["pool", "rule", "summary"]
+    };
+    let mode = match resolve_command_name(&low, valid_modes) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 1,
+                "unknown 'show security nat' subcommand",
+            ));
+        }
+    };
+    let target_name = if mode == "summary" {
+        if args.len() > 2 {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 2,
+                "unexpected argument after 'summary'",
+            ));
+        }
+        ""
+    } else {
+        let Some(name) = args.get(2).map(String::as_str) else {
+            return eol_caret_err(tokens, "missing argument.");
+        };
+        if args.len() > 3 {
+            return CliOutput::err(syntax_caret(tokens, arg_start + 3, "unexpected argument"));
+        }
+        name
+    };
 
     let rules: Vec<_> = dev
         .nat_rules
         .iter()
         .filter(|r| match kind_filter {
-            Some(NatKind::SourcePat) => matches!(r.kind, NatKind::SourcePat | NatKind::InterfacePat),
+            Some(NatKind::SourcePat) => {
+                matches!(r.kind, NatKind::SourcePat | NatKind::InterfacePat | NatKind::SourceOff)
+            }
+            Some(NatKind::Destination) => {
+                matches!(r.kind, NatKind::Destination | NatKind::DestinationOff)
+            }
             Some(k) => r.kind == k,
             None => true,
         })
@@ -3134,7 +4213,7 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
         .filter(|p| Some(p.kind) == kind_filter)
         .collect();
 
-    if matches_prefix(&mode, "pool") {
+    if mode == "pool" {
         let matched_pools: Vec<_> = pools
             .into_iter()
             .filter(|p| target_name == "all" || p.name == target_name)
@@ -3155,7 +4234,7 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
         return CliOutput::ok(out);
     }
 
-    if matches_prefix(&mode, "rule") {
+    if mode == "rule" {
         let matched_rules: Vec<_> = rules
             .into_iter()
             .filter(|r| target_name == "all" || r.name == target_name)
@@ -3170,6 +4249,7 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
             let tz = r.to_zone.as_deref().unwrap_or("any");
             let act = match r.kind {
                 NatKind::InterfacePat => "interface".to_string(),
+                NatKind::SourceOff | NatKind::DestinationOff => "off".to_string(),
                 NatKind::SourcePat => format!("pool {}", r.pool_name.as_deref().unwrap_or(&r.translated_ip.to_string())),
                 NatKind::Destination => format!(
                     "pool {}{}",
@@ -3209,6 +4289,7 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
             let tz = r.to_zone.as_deref().unwrap_or("-");
             let act = match r.kind {
                 NatKind::InterfacePat => "interface".to_string(),
+                NatKind::SourceOff | NatKind::DestinationOff => "off".to_string(),
                 _ => r.pool_name.clone().unwrap_or_else(|| r.translated_ip.to_string()),
             };
             out.push_str(&format!(
@@ -3220,9 +4301,29 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
     CliOutput::ok(out)
 }
 
-fn show_security_screen(dev: &Device, args: &[String]) -> CliOutput {
-    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".into());
-    if matches_prefix(&sub, "ids-option") {
+fn show_security_screen(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    let sub = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "status".into());
+    let resolved_scr = match resolve_command_name(&sub, &["ids-option", "statistics", "status"]) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("ambiguous") {
+                return CliOutput::err(e);
+            }
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start,
+                "unknown 'show security screen' argument",
+            ));
+        }
+    };
+    if resolved_scr == "ids-option" {
+        if args.len() > 2 {
+            return CliOutput::err(syntax_caret(tokens, arg_start + 2, "unexpected argument"));
+        }
         let Some(name) = args.get(1) else {
             if dev.security.screens.is_empty() {
                 return CliOutput::ok("No screen ids-option configured.");
@@ -3252,8 +4353,57 @@ fn show_security_screen(dev: &Device, args: &[String]) -> CliOutput {
         }
         return CliOutput::ok(out);
     }
-    if matches_prefix(&sub, "statistics") {
-        return CliOutput::ok("Screen statistics:\n  Total dropped packets: 0");
+    if resolved_scr == "statistics" {
+        let mut zone_filter: Option<&str> = None;
+        if let Some(zflag) = args.get(1) {
+            if matches_prefix(&zflag.to_ascii_lowercase(), "zone") {
+                let Some(zn) = args.get(2) else {
+                    return CliOutput::err("error: missing zone name after 'zone'");
+                };
+                if args.len() > 3 {
+                    return CliOutput::err(syntax_caret(tokens, arg_start + 3, "unexpected argument"));
+                }
+                zone_filter = Some(zn.as_str());
+            } else {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + 1,
+                    "unknown 'show security screen statistics' argument",
+                ));
+            }
+        }
+        let mut total_dropped = 0u64;
+        let mut total_alarms = 0u64;
+        let mut detail_lines = Vec::new();
+        for (zn, st) in &dev.security.screen_stats {
+            if zone_filter.is_some_and(|f| f != zn) {
+                continue;
+            }
+            total_dropped += st.dropped_total;
+            total_alarms += st.alarms_total;
+            detail_lines.push(format!(
+                "  Zone {zn}: dropped={}, alarms={}",
+                st.dropped_total, st.alarms_total
+            ));
+            for (opt, cnt) in &st.by_option {
+                detail_lines.push(format!("    {opt}: {cnt}"));
+            }
+        }
+        let mut out = format!(
+            "Screen statistics:\n  Total dropped packets: {total_dropped}\n  Total alarm events: {total_alarms}"
+        );
+        if !detail_lines.is_empty() {
+            out.push('\n');
+            out.push_str(&detail_lines.join("\n"));
+        }
+        return CliOutput::ok(out);
+    }
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show security screen status' argument",
+        ));
     }
     let bound: Vec<_> = dev
         .security
@@ -3495,6 +4645,9 @@ fn show_ipv6(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     if !matches_prefix(&sub, "neighbors") {
         return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show ipv6' argument"));
     }
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+    }
     if dev.ndp_table.is_empty() {
         return CliOutput::ok("Total entries: 0");
     }
@@ -3513,12 +4666,18 @@ fn show_ipv6(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
 
 fn show_dot1x(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 2 {
+        return CliOutput::err(syntax_caret(tokens, arg_start + 2, "unexpected argument"));
+    }
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "interface".into());
     if !matches_prefix(&sub, "interface") {
         return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show dot1x' argument"));
     }
     let filter_if = args.get(1).map(|f| normalize_zone_if_name(f));
     if dev.dot1x_ports.is_empty() {
+        if filter_if.is_some() {
+            return CliOutput::err("error: 802.1X interface not found");
+        }
         return CliOutput::ok("802.1X is not enabled on any interface.");
     }
     let mut out = String::from("802.1X Information:\nInterface      Role           State            MAC address          User\n");
@@ -3544,15 +4703,19 @@ fn show_dot1x(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_policy(dev: &Device, args: &[String]) -> CliOutput {
-    if dev.policy_options.statements.is_empty() {
-        return CliOutput::ok("No policy statements configured.");
+fn show_policy(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
     }
     let filter = args.first().map(String::as_str);
     if let Some(name) = filter {
         if !dev.policy_options.statements.contains_key(name) {
             return CliOutput::err(format!("error: policy '{name}' not found"));
         }
+    }
+    if dev.policy_options.statements.is_empty() {
+        return CliOutput::ok("No policy statements configured.");
     }
     let mut out = String::new();
     for (name, stmt) in &dev.policy_options.statements {
@@ -3588,9 +4751,23 @@ fn show_policy(dev: &Device, args: &[String]) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_log(dev: &Device, args: &[String]) -> CliOutput {
+fn show_log(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+    }
     let fname = args.first().map(String::as_str).unwrap_or("messages");
-    if fname != "messages" && fname != "security" {
+    if !matches!(
+        fname,
+        "messages"
+            | "rtlogd"
+            | "interactive-commands"
+            | "user"
+            | "kmd"
+            | "nsd"
+            | "chassisd"
+            | "dcd"
+    ) {
         return CliOutput::err(format!("error: log file '{fname}' not found"));
     }
     let mut lines = vec![
@@ -3614,7 +4791,17 @@ fn show_log(dev: &Device, args: &[String]) -> CliOutput {
 fn show_dhcp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub1 = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "server".into());
-    if matches_prefix(&sub1, "relay") {
+    let resolved = match resolve_command_name(&sub1, &["binding", "relay", "server"]) {
+        Ok(v) => v,
+        Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+        Err(_) => {
+            return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show dhcp' argument"));
+        }
+    };
+    if resolved == "relay" {
+        if args.len() > 1 {
+            return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+        }
         let Some(rel) = &dev.dhcp_relay else {
             return CliOutput::ok("No DHCP relay configured.");
         };
@@ -3629,14 +4816,24 @@ fn show_dhcp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             }
         ));
     }
-    if matches_prefix(&sub1, "binding") {
+    if resolved == "binding" {
+        if args.len() > 1 {
+            return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+        }
         return show_dhcp_bindings(dev);
     }
-    if !matches_prefix(&sub1, "server") {
-        return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show dhcp' argument"));
+    if args.len() > 2 {
+        return CliOutput::err(syntax_caret(tokens, arg_start + 2, "unexpected argument"));
     }
-    if args.get(1).is_some_and(|s| matches_prefix(&s.to_ascii_lowercase(), "binding")) {
-        return show_dhcp_bindings(dev);
+    if let Some(sub2) = args.get(1) {
+        return match resolve_command_name(&sub2.to_ascii_lowercase(), &["binding"]) {
+            Ok(_) => show_dhcp_bindings(dev),
+            Err(_) => CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 1,
+                "unknown 'show dhcp server' argument",
+            )),
+        };
     }
     show_dhcp_server(dev)
 }

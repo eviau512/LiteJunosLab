@@ -107,7 +107,7 @@ fn mpls_ldp_interfaces(dev: &Device) -> Option<(bool, BTreeSet<String>)> {
                 if k == "all" {
                     all = true;
                 } else {
-                    set.insert(k.strip_suffix(".0").unwrap_or(k).to_string());
+                    set.insert(crate::protocols::security::normalize_protocol_if_name(k));
                 }
             }
         }
@@ -139,7 +139,10 @@ fn igp_link_metric(dev: &Device, if_name: &str) -> u32 {
         for anode in areas.children.values().filter(|n| n.active) {
             if let Some(ifn) = anode.children.get("interface").filter(|n| n.active) {
                 for (k, c) in &ifn.children {
-                    if c.active && k.split('.').next().unwrap_or(k) == if_name {
+                    if c.active
+                        && crate::protocols::security::normalize_protocol_if_name(k)
+                            == crate::protocols::security::normalize_protocol_if_name(if_name)
+                    {
                         if let Some(m) = c
                             .children
                             .get("metric")

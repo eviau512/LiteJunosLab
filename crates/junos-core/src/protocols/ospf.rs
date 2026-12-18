@@ -82,11 +82,7 @@ fn parse_ospf_cfg(dev: &Device, vrf: Option<&str>) -> Option<OspfDeviceCfg> {
                     if !inode.active || inode.children.get("disable").is_some_and(|n| n.active) {
                         continue;
                     }
-                    let phys = if if_name.starts_with("irb.") || if_name.starts_with("vlan.") {
-                        if_name.clone()
-                    } else {
-                        if_name.split('.').next().unwrap_or(if_name.as_str()).to_string()
-                    };
+                    let phys = crate::protocols::security::normalize_protocol_if_name(if_name);
                     let passive = inode.children.get("passive").is_some_and(|n| n.active);
                     let cost = inode
                         .children
@@ -258,13 +254,9 @@ fn recompute_ospf_scope(topo: &mut Topology, vrf: Option<&str>) {
                 if !iface.is_up() || iface.routing_instance.as_deref() != vrf {
                     continue;
                 }
-                let phys = if ifn.starts_with("irb.") || ifn.starts_with("vlan.") {
-                    ifn.as_str()
-                } else {
-                    ifn.split('.').next().unwrap_or(ifn.as_str())
-                };
+                let phys = crate::protocols::security::normalize_protocol_if_name(ifn);
                 let iface_cost = dest_cfg.areas.values().find_map(|ifs| {
-                    ifs.iter().find_map(|(oi, _, c)| (oi == phys).then_some(*c))
+                    ifs.iter().find_map(|(oi, _, c)| (oi == &phys).then_some(*c))
                 });
                 let Some(stub_cost) = iface_cost else {
                     continue;

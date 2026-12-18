@@ -1104,3 +1104,1181 @@ fn test_p2_1_to_p2_3_model_ipv6_ping_size_and_xml_edit_path() {
         xml.text
     );
 }
+
+fn setup_pc_v6(topo: &mut Topology, id: DeviceId, name: &str, ipv6: &str, gw6: &str) {
+    if let Some(d) = topo.devices.get_mut(&id) {
+        d.name = name.into();
+        if let Some(h) = &mut d.host {
+            h.eth0_ipv6 = ipv6.parse().ok();
+            h.ipv6_gateway = gw6.parse().ok();
+        }
+        HostState::apply_to_device_interfaces(d);
+    }
+}
+
+#[test]
+fn test_deep_p0_1_ipv6_zones_policies_host_inbound_and_flow_sessions() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_trust = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let pc_untrust = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+    let pc_unbound = topo.add_device(DeviceKind::Pc, [100.0, 100.0]);
+
+    let _ = topo.connect(pc_trust, "eth0", srx, "ge-0/0/1");
+    let _ = topo.connect(srx, "ge-0/0/0", pc_untrust, "eth0");
+    let _ = topo.connect(srx, "ge-0/0/2", pc_unbound, "eth0");
+
+    setup_pc_v6(&mut topo, pc_trust, "PC-Trust", "2001:db8:1::10/64", "2001:db8:1::1");
+    setup_pc_v6(&mut topo, pc_untrust, "PC-Untrust", "2001:db8:2::10/64", "2001:db8:2::1");
+    setup_pc_v6(&mut topo, pc_unbound, "PC-Unbound", "2001:db8:3::10/64", "2001:db8:3::1");
+
+    // Packet-mode default: router with no `security policies` forwards IPv6 freely
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:1::1/64",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:2::1/64",
+            "set interfaces ge-0/0/2 unit 0 family inet6 address 2001:db8:3::1/64",
+        ],
+    );
+    assert_eq!(
+        engine
+            .run_ping_v6(&mut topo, pc_trust, "2001:db8:2::10".parse().unwrap(), 1)
+            .received,
+        1
+    );
+
+    // Enable SRX zones, host-inbound-traffic (ssh only on trust initially), and deny-all policy
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set security address-book global address UNTRUST_V6 2001:db8:2::0/64",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security zones security-zone trust host-inbound-traffic system-services ssh",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ping",
+            "set security policies default-policy deny-all",
+            "set security policies from-zone trust to-zone untrust policy allow-v6 match source-address any-ipv6 destination-address UNTRUST_V6 application any",
+            "set security policies from-zone trust to-zone untrust policy allow-v6 then permit",
+            "set security policies from-zone trust to-zone untrust policy allow-v6 then log session-init",
+        ],
+    );
+
+    // 1) host-inbound-traffic blocks IPv6 ping to trust ge-0/0/1.0 until ping is allowed
+    assert_eq!(
+        engine
+            .run_ping_v6(&mut topo, pc_trust, "2001:db8:1::1".parse().unwrap(), 1)
+            .received,
+        0
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &["set security zones security-zone trust host-inbound-traffic system-services ping"],
+    );
+    assert_eq!(
+        engine
+            .run_ping_v6(&mut topo, pc_trust, "2001:db8:1::1".parse().unwrap(), 1)
+            .received,
+        1
+    );
+
+    // 2) untrust -> trust denied by default-policy deny-all
+    assert_eq!(
+        engine
+            .run_ping_v6(&mut topo, pc_untrust, "2001:db8:1::10".parse().unwrap(), 1)
+            .received,
+        0
+    );
+
+    // 3) unbound interface ge-0/0/2.0 denied when security policies are active
+    assert_eq!(
+        engine
+            .run_ping_v6(&mut topo, pc_trust, "2001:db8:3::10".parse().unwrap(), 1)
+            .received,
+        0
+    );
+
+    // 4) trust -> untrust permitted by explicit policy (`any-ipv6` + IPv6 address-book CIDR)
+    //    and return ICMPv6 EchoReply succeeds via stateful IPv6 flow session!
+    assert_eq!(
+        engine
+            .run_ping_v6(&mut topo, pc_trust, "2001:db8:2::10".parse().unwrap(), 1)
+            .received,
+        1
+    );
+    let sess_out = op(&mut topo, &mut engine, srx, "show security flow session protocol icmp6");
+    assert!(sess_out.contains("2001:db8:1::10") && sess_out.contains("2001:db8:2::10"), "{sess_out}");
+    let log_out = op(&mut topo, &mut engine, srx, "show security log protocol icmp6");
+    assert!(log_out.contains("RT_FLOW_SESSION_CREATE") && log_out.contains("icmp6"), "{log_out}");
+}
+
+#[test]
+fn test_deep_p0_2_security_screen_ids_enforcement_and_stats() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_ext = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let pc_int = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+    let _ = topo.connect(pc_ext, "eth0", srx, "ge-0/0/0");
+    let _ = topo.connect(srx, "ge-0/0/1", pc_int, "eth0");
+
+    setup_pc(&mut topo, pc_ext, "Ext", "203.0.113.10/24", "203.0.113.1");
+    setup_pc(&mut topo, pc_int, "Int", "10.0.1.10/24", "10.0.1.1");
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
+            "set security screen ids-option edge-scr icmp flood threshold 2",
+            "set security screen ids-option edge-scr icmp large",
+            "set security screen ids-option edge-scr icmp ping-death",
+            "set security screen ids-option edge-scr ip spoofing",
+            "set security alarms potential-violation",
+            "set security zones security-zone untrust screen edge-scr",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ping",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security policies from-zone untrust to-zone trust policy allow-all match source-address any destination-address any application any",
+            "set security policies from-zone untrust to-zone trust policy allow-all then permit",
+        ],
+    );
+
+    // First 2 pings succeed, 3rd triggers icmp flood threshold 2!
+    let p_ok = engine.run_ping(&mut topo, pc_ext, "10.0.1.10".parse().unwrap(), 2);
+    assert_eq!(p_ok.received, 2);
+    let p_flood = engine.run_ping(&mut topo, pc_ext, "10.0.1.10".parse().unwrap(), 1);
+    assert_eq!(p_flood.received, 0, "3rd ICMP packet must be dropped by icmp flood screen");
+
+    // Large ICMP (>1024 data bytes) dropped by icmp large screen
+    let p_large = engine.run_ping_in_vrf_with_options(
+        &mut topo,
+        pc_ext,
+        "10.0.1.10".parse().unwrap(),
+        1,
+        64,
+        None,
+        None,
+        Some(1500),
+    );
+    assert_eq!(p_large.received, 0, "oversize ICMP must be dropped by icmp large screen");
+
+    let stats = op(&mut topo, &mut engine, srx, "show security screen statistics");
+    assert!(!stats.contains("Total dropped packets: 0"), "screen stats must record drops: {stats}");
+    assert!(stats.contains("icmp flood") && stats.contains("icmp large"), "{stats}");
+    let alarms = op(&mut topo, &mut engine, srx, "show security alarms");
+    assert!(alarms.contains("RT_SCREEN"), "{alarms}");
+
+    // alarm-without-drop allows packet while logging alarm
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &["set security screen ids-option edge-scr alarm-without-drop"],
+    );
+    let p_awd = engine.run_ping_in_vrf_with_options(
+        &mut topo,
+        pc_ext,
+        "10.0.1.10".parse().unwrap(),
+        1,
+        64,
+        None,
+        None,
+        Some(1500),
+    );
+    assert_eq!(p_awd.received, 1, "alarm-without-drop must permit packet through");
+}
+
+#[test]
+fn test_deep_p0_3_and_p0_4_st0_static_route_forwarding_and_clear_request_ike() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc1 = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx2 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+    let pc2 = topo.add_device(DeviceKind::Pc, [300.0, 0.0]);
+
+    let _ = topo.connect(pc1, "eth0", srx1, "ge-0/0/1");
+    let _ = topo.connect(srx1, "ge-0/0/0", srx2, "ge-0/0/0");
+    let _ = topo.connect(srx2, "ge-0/0/1", pc2, "eth0");
+
+    setup_pc(&mut topo, pc1, "PC1", "10.10.0.10/24", "10.10.0.1");
+    setup_pc(&mut topo, pc2, "PC2", "10.20.0.10/24", "10.20.0.1");
+
+    for (srx, lan_gw, wan_ip, peer_wan, st_ip, remote_lan) in [
+        (srx1, "10.10.0.1/24", "198.51.100.1/30", "198.51.100.2", "10.255.255.1/30", "10.20.0.0/24"),
+        (srx2, "10.20.0.1/24", "198.51.100.2/30", "198.51.100.1", "10.255.255.2/30", "10.10.0.0/24"),
+    ] {
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                &format!("set interfaces ge-0/0/1 unit 0 family inet address {lan_gw}"),
+                &format!("set interfaces ge-0/0/0 unit 0 family inet address {wan_ip}"),
+                &format!("set interfaces st0 unit 0 family inet address {st_ip}"),
+                &format!("set routing-options static route {remote_lan} next-hop st0.0"),
+                "set security zones security-zone trust interfaces ge-0/0/1.0",
+                "set security zones security-zone untrust interfaces ge-0/0/0.0",
+                "set security zones security-zone vpn interfaces st0.0",
+                "set security policies from-zone trust to-zone vpn policy p1 match source-address any destination-address any application any",
+                "set security policies from-zone trust to-zone vpn policy p1 then permit",
+                "set security policies from-zone vpn to-zone trust policy p2 match source-address any destination-address any application any",
+                "set security policies from-zone vpn to-zone trust policy p2 then permit",
+                "set security ike proposal ikep authentication-method pre-shared-keys",
+                "set security ike proposal ikep dh-group group14",
+                "set security ike proposal ikep authentication-algorithm sha-256",
+                "set security ike proposal ikep encryption-algorithm aes-128-cbc",
+                "set security ike policy ikepol mode main",
+                "set security ike policy ikepol proposals ikep",
+                "set security ike policy ikepol pre-shared-key ascii-text labsecret",
+                "set security ike gateway gw ike-policy ikepol",
+                &format!("set security ike gateway gw address {peer_wan}"),
+                "set security ike gateway gw external-interface ge-0/0/0.0",
+                "set security ipsec proposal ipsecp protocol esp",
+                "set security ipsec proposal ipsecp encryption-algorithm aes-128-cbc",
+                "set security ipsec proposal ipsecp authentication-algorithm hmac-sha-256-128",
+                "set security ipsec policy ipsecpol proposals ipsecp",
+                "set security ipsec vpn s2s bind-interface st0.0",
+                "set security ipsec vpn s2s ike gateway gw",
+                "set security ipsec vpn s2s ike ipsec-policy ipsecpol",
+            ],
+        );
+    }
+
+    // P0-3: static route next-hop st0.0 commits & forwards end-to-end!
+    let rt1 = op(&mut topo, &mut engine, srx1, "show route 10.20.0.0/24");
+    assert!(rt1.contains("st0.0"), "route must point to st0.0: {rt1}");
+    assert_eq!(
+        engine.run_ping(&mut topo, pc1, "10.20.0.10".parse().unwrap(), 2).received,
+        2,
+        "end-to-end route-based IPsec ping over st0.0 must succeed"
+    );
+
+    // P0-4: clear security ipsec security-associations drops st0.0 link state & stops traffic
+    op(&mut topo, &mut engine, srx1, "clear security ipsec security-associations");
+    let st0_down = op(&mut topo, &mut engine, srx1, "show interfaces terse st0.0");
+    assert!(st0_down.contains("down"), "clearing IPsec SA must bring st0.0 down: {st0_down}");
+    assert_eq!(
+        engine.run_ping(&mut topo, pc1, "10.20.0.10".parse().unwrap(), 1).received,
+        0,
+        "traffic over cleared st0.0 must fail"
+    );
+
+    // P0-4: clear security ike security-associations also keeps st0.0 down,
+    // and request security ike re-initiate clears sa_cleared and brings st0.0 back UP!
+    op(&mut topo, &mut engine, srx1, "clear security ike security-associations");
+    op(&mut topo, &mut engine, srx1, "request security ike re-initiate");
+    let st0_up = op(&mut topo, &mut engine, srx1, "show interfaces terse st0.0");
+    assert!(st0_up.contains("up    up"), "re-initiate must bring st0.0 back up: {st0_up}");
+    let sa_up = op(&mut topo, &mut engine, srx1, "show security ipsec security-associations");
+    assert!(sa_up.contains("UP"), "IPsec SA must recover after re-initiate: {sa_up}");
+    assert_eq!(
+        engine.run_ping(&mut topo, pc1, "10.20.0.10".parse().unwrap(), 2).received,
+        2,
+        "end-to-end ping must recover after request security ike re-initiate"
+    );
+}
+
+#[test]
+fn test_deep_p0_5_and_p0_6_nat_off_exemption_static_nat_zone_hits_and_bare_ip() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_exempt = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let pc_dmz = topo.add_device(DeviceKind::Pc, [0.0, 100.0]);
+    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let pc_ext = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+
+    let _ = topo.connect(pc_exempt, "eth0", srx, "ge-0/0/1");
+    let _ = topo.connect(pc_dmz, "eth0", srx, "ge-0/0/2");
+    let _ = topo.connect(srx, "ge-0/0/0", pc_ext, "eth0");
+
+    setup_pc(&mut topo, pc_exempt, "ExemptPC", "10.0.1.5/24", "10.0.1.1");
+    setup_pc(&mut topo, pc_dmz, "DmzPC", "172.16.0.10/24", "172.16.0.1");
+    setup_pc(&mut topo, pc_ext, "ExtPC", "203.0.113.10/24", "203.0.113.1");
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
+            "set interfaces ge-0/0/2 unit 0 family inet address 172.16.0.1/24",
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/24",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security zones security-zone dmz interfaces ge-0/0/2.0",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            // P0-5 + P0-6: bare host IP `10.0.1.5` in match source-address + `then source-nat off`
+            "set security nat source rule-set rs-src from zone trust",
+            "set security nat source rule-set rs-src to zone untrust",
+            "set security nat source rule-set rs-src rule no-nat match source-address 10.0.1.5",
+            "set security nat source rule-set rs-src rule no-nat then source-nat off",
+            "set security nat source rule-set rs-src rule snat-all match source-address 10.0.1.0/24",
+            "set security nat source rule-set rs-src rule snat-all then source-nat interface",
+            // P0-5: destination-nat off exemption before catch-all pool
+            "set security nat destination pool dpool address 10.0.1.5/32",
+            "set security nat destination rule-set rs-dst from zone untrust",
+            "set security nat destination rule-set rs-dst rule no-dnat match destination-address 203.0.113.1/32",
+            "set security nat destination rule-set rs-dst rule no-dnat then destination-nat off",
+            // P0-6: static 1:1 NAT bound strictly to `from zone untrust`
+            "set security nat static rule-set rs-stat from zone untrust",
+            "set security nat static rule-set rs-stat rule r-stat match destination-address 203.0.113.77/32",
+            "set security nat static rule-set rs-stat rule r-stat then static-nat prefix 10.0.1.8/32",
+            "set security policies from-zone trust to-zone untrust policy p1 match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone untrust policy p1 then permit",
+            "set security policies from-zone untrust to-zone trust policy p2 match source-address any destination-address any application any",
+            "set security policies from-zone untrust to-zone trust policy p2 then permit",
+            "set security policies from-zone dmz to-zone trust policy p3 match source-address any destination-address any application any",
+            "set security policies from-zone dmz to-zone trust policy p3 then permit",
+        ],
+    );
+
+    // P0-5: 10.0.1.5 hits `source-nat off`, so it must NOT get translated to 203.0.113.1
+    engine.mode = SimMode::Simulation;
+    let _ = engine.run_ping(&mut topo, pc_exempt, "203.0.113.10".parse().unwrap(), 1);
+    let mut saw_snat = false;
+    let mut steps = 0usize;
+    while engine.has_pending_events() && steps < 20 {
+        for rec in engine.step_simulation(&mut topo) {
+            if rec.decisions.iter().any(|d| d.contains("Source NAT translated")) {
+                saw_snat = true;
+            }
+        }
+        steps += 1;
+    }
+    engine.mode = SimMode::Realtime;
+    assert!(!saw_snat, "then source-nat off rule with bare IP must exempt 10.0.1.5");
+
+    // P0-6: Static 1:1 NAT from untrust translates 203.0.113.77 -> 10.0.1.8 AND increments hit_count
+    setup_pc(&mut topo, pc_exempt, "StatPC", "10.0.1.8/24", "10.0.1.1");
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_ext, "203.0.113.77".parse().unwrap(), 1).received,
+        1
+    );
+    let stat_out = op(&mut topo, &mut engine, srx, "show security nat static rule r-stat");
+    assert!(stat_out.contains("Translation hits: 1"), "static NAT DNAT must increment hits: {stat_out}");
+
+    // P0-6: Packet from `dmz` zone to 203.0.113.77 must NOT trigger `from zone untrust` static NAT
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_dmz, "203.0.113.77".parse().unwrap(), 1).received,
+        0,
+        "static NAT bound to untrust must not translate traffic arriving from dmz"
+    );
+
+    // R3-P2-1: Non-exempt trust host 10.0.1.6 MUST hit snat-all and log "Source NAT translated"
+    setup_pc(&mut topo, pc_exempt, "NonExemptPC", "10.0.1.6/24", "10.0.1.1");
+    engine.mode = SimMode::Simulation;
+    let _ = engine.run_ping(&mut topo, pc_exempt, "203.0.113.10".parse().unwrap(), 1);
+    let mut saw_snat_non_exempt = false;
+    let mut steps2 = 0usize;
+    while engine.has_pending_events() && steps2 < 20 {
+        for rec in engine.step_simulation(&mut topo) {
+            if rec.decisions.iter().any(|d| d.contains("Source NAT translated")) {
+                saw_snat_non_exempt = true;
+            }
+        }
+        steps2 += 1;
+    }
+    engine.mode = SimMode::Realtime;
+    assert!(saw_snat_non_exempt, "10.0.1.6 must hit Source NAT translated");
+}
+
+#[test]
+fn test_deep_p1_1_to_p1_3_protect_guards_lo0_zone_subif_units_and_sec_log_close() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_trust = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let pc_untrust = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+
+    let _ = topo.connect(pc_trust, "eth0", srx, "ge-0/0/1");
+    let _ = topo.connect(srx, "ge-0/0/0", pc_untrust, "eth0");
+    setup_pc(&mut topo, pc_trust, "TrustPC", "10.0.1.10/24", "10.0.1.1");
+    setup_pc(&mut topo, pc_untrust, "UntrustPC", "203.0.113.10/24", "203.0.113.1");
+
+    // P1-1: protect guards on load set terminal & copy/rename
+    let mut sess = CliSession::default();
+    enter_cfg(&mut topo, &mut engine, srx, &mut sess);
+    assert!(!execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "set system host-name PROTECTED").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "protect system host-name").is_error);
+    let ls_err = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        srx,
+        &mut sess,
+        "load set terminal\nset system host-name HACKED\n^D",
+    );
+    assert!(ls_err.is_error && ls_err.text.contains("protected"), "{}", ls_err.text);
+    assert!(!execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "set system domain-name lab.local").is_error);
+    let cp_err = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "copy system domain-name to host-name");
+    assert!(cp_err.is_error && cp_err.text.contains("protected"), "{}", cp_err.text);
+    let rn_err = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "rename system domain-name to host-name");
+    assert!(rn_err.is_error && rn_err.text.contains("protected"), "{}", rn_err.text);
+    execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "unprotect system host-name");
+
+    // P1-2 (lo0.0 zone) + P1-3 (log session-close & protocol/CIDR filtering)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/24",
+            "set interfaces lo0 unit 0 family inet address 192.0.2.1/32",
+            "set security zones security-zone loop interfaces lo0.0",
+            "set security zones security-zone loop host-inbound-traffic system-services ssh",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security zones security-zone trust host-inbound-traffic system-services ping",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security policies from-zone trust to-zone untrust policy p-log match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone untrust policy p-log then permit",
+            "set security policies from-zone trust to-zone untrust policy p-log then log session-init",
+            "set security policies from-zone trust to-zone untrust policy p-log then log session-close",
+        ],
+    );
+
+    // P1-2: lo0.0 zone binding matches `lo0` and enforces host-inbound-traffic
+    {
+        let sec = &topo.devices[&srx].security;
+        assert_eq!(sec.zone_name_for_interface("lo0"), Some("loop"));
+        assert!(!sec.allows_host_inbound_service("lo0", "ping"));
+        assert!(sec.allows_host_inbound_service("lo0", "ssh"));
+    }
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &["set security zones security-zone loop host-inbound-traffic system-services ping"],
+    );
+    assert!(topo.devices[&srx].security.allows_host_inbound_service("lo0", "ping"));
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_trust, "192.0.2.1".parse().unwrap(), 1).received,
+        1
+    );
+
+    // P1-2: OSPF on non-`.0` sub-interface preserves unit `.10` (does not strip to physical name)
+    let r_sub1 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+    let r_sub2 = topo.add_device(DeviceKind::Router, [400.0, 0.0]);
+    let _ = topo.connect(r_sub1, "ge-0/0/0", r_sub2, "ge-0/0/0");
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_sub1,
+        &[
+            "set interfaces ge-0/0/0 vlan-tagging",
+            "set interfaces ge-0/0/0 unit 10 vlan-id 10",
+            "set interfaces ge-0/0/0 unit 10 family inet address 10.10.10.1/30",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.10",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_sub2,
+        &[
+            "set interfaces ge-0/0/0 vlan-tagging",
+            "set interfaces ge-0/0/0 unit 10 vlan-id 10",
+            "set interfaces ge-0/0/0 unit 10 family inet address 10.10.10.2/30",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.10",
+        ],
+    );
+    let ospf_nei = op(&mut topo, &mut engine, r_sub1, "show ospf neighbor");
+    assert!(ospf_nei.contains("ge-0/0/0.10") && ospf_nei.contains("Full"), "{ospf_nei}");
+
+    // P1-3: trigger ICMP flow, clear sessions -> RT_FLOW_SESSION_CLOSE logged, protocol/CIDR filters work
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_trust, "203.0.113.10".parse().unwrap(), 1).received,
+        1
+    );
+    op(&mut topo, &mut engine, srx, "clear security flow session");
+
+    let log_icmp = op(&mut topo, &mut engine, srx, "show security log protocol icmp");
+    assert!(log_icmp.contains("RT_FLOW_SESSION_CREATE") && log_icmp.contains("RT_FLOW_SESSION_CLOSE"), "{log_icmp}");
+    let log_tcp = op(&mut topo, &mut engine, srx, "show security log protocol tcp");
+    assert!(log_tcp.contains("No security log entries"), "tcp filter must not match icmp: {log_tcp}");
+    let log_cidr = op(&mut topo, &mut engine, srx, "show security log source-address 10.0.1.0/24");
+    assert!(log_cidr.contains("10.0.1.10"), "CIDR filter must match 10.0.1.10: {log_cidr}");
+    let log_exact = op(&mut topo, &mut engine, srx, "show security log source-address 10.0.1.1");
+    assert!(log_exact.contains("No security log entries"), "10.0.1.1 must not substring-match 10.0.1.10: {log_exact}");
+}
+
+#[test]
+fn test_deep_p1_4_to_p1_14_and_p2_cli_help_validation_and_pipes() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let _ = topo.connect(pc, "eth0", srx, "ge-0/0/0");
+    setup_pc(&mut topo, pc, "PC", "203.0.113.10/24", "203.0.113.1");
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set system host-name SRX-AUDIT",
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security nat proxy-arp interface ge-0/0/0.0 address 203.0.113.88/32",
+            "set policy-options prefix-list PL1 10.0.0.0/8",
+            "set policy-options policy-statement POL1 term 1 then accept",
+        ],
+    );
+    // Second commit so rollback 1 differs in `system` and `interfaces`
+    cfg_commit(&mut topo, &mut engine, srx, &["set system domain-name example.com"]);
+
+    let op_sess = CliSession::default();
+    let op_keys = |topo: &Topology, line: &str| -> Vec<String> {
+        help_cli(&topo.devices[&srx], &op_sess, line)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+
+    // P1-4: clear security nat ?
+    let cnat = op_keys(&topo, "clear security nat ");
+    assert!(cnat.contains(&"incoming-table".into()) && cnat.contains(&"source".into()) && cnat.contains(&"statistics".into()));
+    assert!(!cnat.contains(&"all".into()) && !cnat.contains(&"destination".into()) && !cnat.contains(&"static".into()));
+
+    // P1-5: request security ? (no ipsec, has depth-3 ike/pki)
+    let rsec = op_keys(&topo, "request security ");
+    assert!(rsec.contains(&"ike".into()) && rsec.contains(&"pki".into()) && rsec.contains(&"internal-security-association".into()));
+    assert!(!rsec.contains(&"ipsec".into()));
+    assert!(op_keys(&topo, "request security ike ").contains(&"debug-enable".into()));
+    assert!(op_keys(&topo, "request security pki ").contains(&"ca-certificate".into()));
+    let mut sess = CliSession::default();
+    assert!(execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "request security ipsec").is_error);
+
+    // P1-8: show rip/vrrp/firewall ? and execution
+    assert!(op_keys(&topo, "show rip ").contains(&"neighbor".into()));
+    assert!(op_keys(&topo, "show vrrp ").contains(&"brief".into()));
+    assert!(op_keys(&topo, "show firewall ").contains(&"filter".into()));
+    op(&mut topo, &mut engine, srx, "show rip neighbor");
+    op(&mut topo, &mut engine, srx, "show rip statistics");
+    op(&mut topo, &mut engine, srx, "show vrrp brief");
+    op(&mut topo, &mut engine, srx, "show firewall terse");
+
+    // P1-9 & P2-2: 14 protocols in match-policies & flow session
+    let mp_p = op_keys(&topo, "show security match-policies protocol ");
+    assert!(mp_p.contains(&"esp".into()) && mp_p.contains(&"sctp".into()) && mp_p.contains(&"icmp6".into()));
+    op(
+        &mut topo,
+        &mut engine,
+        srx,
+        "show security match-policies from-zone trust to-zone untrust source-ip 10.0.1.5 destination-ip 203.0.113.10 protocol esp",
+    );
+    op(&mut topo, &mut engine, srx, "show security flow session protocol gre");
+
+    // P1-10 & P2-1 & P2-6: operational ? completions
+    assert!(!op_keys(&topo, "show mpls ").contains(&"database".into()));
+    assert!(op_keys(&topo, "show mpls ").contains(&"lsp".into()));
+    assert!(!op_keys(&topo, "show log ").contains(&"security".into()));
+    assert!(op_keys(&topo, "show log ").contains(&"rtlogd".into()));
+    assert!(op_keys(&topo, "show configuration ").contains(&"security".into()));
+    assert!(op_keys(&topo, "show ospf ").contains(&"overview".into()));
+    assert!(execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "show ospf").is_error);
+    assert!(op_keys(&topo, "show bgp ").contains(&"group".into()));
+    assert!(op_keys(&topo, "show isis ").contains(&"overview".into()));
+    assert!(op_keys(&topo, "show lacp ").contains(&"statistics".into()));
+    op(&mut topo, &mut engine, srx, "show lacp statistics");
+    assert!(op_keys(&topo, "show ldp ").contains(&"session".into()));
+    assert!(op_keys(&topo, "show interfaces ").contains(&"ge-0/0/0.0".into()));
+    assert!(op_keys(&topo, "show interfaces te ").contains(&"ge-0/0/0".into()));
+    assert!(op_keys(&topo, "clear ospf ").contains(&"overload".into()));
+    assert!(op_keys(&topo, "clear ospf neighbor ").contains(&"area".into()));
+    assert!(op_keys(&topo, "clear bgp ").contains(&"damping".into()));
+    assert!(op_keys(&topo, "clear arp ").contains(&"interface".into()));
+    assert!(op_keys(&topo, "clear ipv6 ").contains(&"router-advertisement".into()));
+    assert!(op_keys(&topo, "clear interfaces ").contains(&"mac-database".into()));
+    assert!(op_keys(&topo, "clear security policies ").contains(&"statistics".into()));
+    assert!(op_keys(&topo, "clear security flow ").contains(&"ip-action".into()));
+    assert!(op_keys(&topo, "show security nat ").contains(&"interface-nat-ports".into()));
+    assert!(op_keys(&topo, "show security nat ").contains(&"resource-usage".into()));
+    op(&mut topo, &mut engine, srx, "show security nat interface-nat-ports");
+    op(&mut topo, &mut engine, srx, "show security nat resource-usage source-pool all");
+    assert!(op_keys(&topo, "show security zones ").contains(&"type".into()));
+    op(&mut topo, &mut engine, srx, "show security zones type security");
+
+    // P1-6, P1-7, P1-11: configuration ? completions
+    let mut cfg_sess = CliSession::default();
+    enter_cfg(&mut topo, &mut engine, srx, &mut cfg_sess);
+    let dev = &topo.devices[&srx];
+    let cfg_keys = |line: &str| -> Vec<String> {
+        help_cli(dev, &cfg_sess, line).into_iter().map(|(k, _)| k).collect()
+    };
+    let svcs = cfg_keys("set system services ");
+    assert!(svcs.contains(&"dhcp-local-server".into()) && svcs.contains(&"dns".into()));
+    assert!(!svcs.contains(&"dhcp".into()));
+    assert!(cfg_keys("set security nat ").contains(&"proxy-arp".into()));
+    assert!(!cfg_keys("set interfaces st0 unit 0 ").contains(&"vlan-id".into()));
+    assert!(cfg_keys("set interfaces ge-0/0/0 ").contains(&"gigether-options".into()));
+    assert!(cfg_keys("set interfaces ge-0/0/0 unit 0 ").contains(&"proxy-arp".into()));
+    assert!(cfg_keys("set routing-options static route 10.0.0.0/8 next-hop ").contains(&"st0.0".into()));
+    assert!(cfg_keys("set protocols ospf ").contains(&"reference-bandwidth".into()));
+    assert!(cfg_keys("set protocols bgp ").contains(&"local-as".into()));
+    assert!(cfg_keys("set protocols isis ").contains(&"level".into()));
+    assert!(cfg_keys("set protocols rip ").contains(&"update-interval".into()));
+    assert!(cfg_keys("set security flow ").contains(&"allow-dns-reply".into()));
+    assert!(cfg_keys("set security ike proposal p1 dh-group ").contains(&"group14".into()));
+    assert!(cfg_keys("set security ipsec vpn v1 ike ").contains(&"gateway".into()));
+    assert!(cfg_keys("set applications application-set s1 application ").contains(&"junos-ssh".into()));
+    assert!(cfg_keys("set applications application a1 protocol ").contains(&"icmp6".into()));
+    assert!(cfg_keys("set policy-options ").contains(&"community".into()));
+    assert!(cfg_keys("set policy-options policy-statement ").contains(&"POL1".into()));
+
+    // P1-7: proxy-arp answers ARP for 203.0.113.88 on ge-0/0/0.0
+    let arp_ok = execute_pc_command(&mut topo, &mut engine, pc, "ping -n 1 203.0.113.88");
+    assert!(arp_ok.contains("Sent = 1") || arp_ok.contains("Reply") || !topo.devices[&pc].arp_table.is_empty());
+    assert!(topo.devices[&pc].arp_table.contains_key(&"203.0.113.88".parse().unwrap()));
+
+    // P1-12: Ambiguity errors
+    for ambig in [
+        "show interfaces d",
+        "show route t",
+        "show security log p",
+        "show security match-policies d",
+        "show security flow s",
+        "show security flow session s",
+        "show security screen s",
+        "clear security ipsec s",
+    ] {
+        let out = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, ambig);
+        assert!(out.is_error && out.text.contains("ambiguous"), "'{ambig}' must be ambiguous: {}", out.text);
+    }
+
+    // P1-13 & P2-3 & P2-4: unknown tokens & non-config pipe errors
+    for bad in [
+        "show system rollback bogus",
+        "show ldp bogus",
+        "show security bogus",
+        "show security nat bogus",
+        "show security screen bogus",
+        "show arp bogus",
+        "show ospf neighbor bogus",
+        "show bgp summary bogus",
+        "show isis bogus",
+        "show chassis bogus",
+        "show system uptime bogus",
+        "show log bogus",
+        "clear arp bogus",
+        "clear firewall all bogus",
+        "clear interfaces statistics all bogus",
+        "clear lldp neighbors bogus",
+        "show security nat source bogus",
+        "show security nat static pool foo",
+        "show security nat source summary extra",
+        "show interfaces | display set",
+        "show version | compare rollback 1",
+    ] {
+        let out = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, bad);
+        assert!(out.is_error, "'{bad}' must return error, got: {}", out.text);
+    }
+
+    // P1-14: scoped compare rollback & rollback display xml
+    let scoped_cmp = op(&mut topo, &mut engine, srx, "show configuration system | compare rollback 1");
+    assert!(scoped_cmp.contains("domain-name") && !scoped_cmp.contains("interfaces"), "{scoped_cmp}");
+    let rb_xml = op(&mut topo, &mut engine, srx, "show system rollback 1 | display xml");
+    assert!(rb_xml.contains("<configuration>") && rb_xml.contains("<host-name>SRX-AUDIT</host-name>"), "{rb_xml}");
+
+    // P2-5: interactive line-by-line `load merge terminal` hierarchical { ... }
+    assert!(!execute_cli_line(&mut topo, &mut engine, srx, &mut cfg_sess, "load merge terminal").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, srx, &mut cfg_sess, "system {").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, srx, &mut cfg_sess, "time-zone UTC;").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, srx, &mut cfg_sess, "}").is_error);
+    let done = execute_cli_line(&mut topo, &mut engine, srx, &mut cfg_sess, "^D");
+    assert!(!done.is_error && done.text.contains("load complete"), "{}", done.text);
+    let ds = execute_cli_line(&mut topo, &mut engine, srx, &mut cfg_sess, "show system | display set");
+    assert!(ds.text.contains("set system time-zone UTC"), "{}", ds.text);
+}
+
+#[test]
+fn test_round3_clean_sweep_r3_p0_1_p1_and_p2_fixes() {
+    use junos_core::model::SwitchOsMode;
+    use junos_core::packet::L2Payload;
+
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_ext = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let pc_srv = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+    let sw = topo.add_device(DeviceKind::L2Switch, [300.0, 0.0]);
+
+    let _ = topo.connect(pc_ext, "eth0", srx, "ge-0/0/0");
+    let _ = topo.connect(srx, "ge-0/0/1", pc_srv, "eth0");
+    setup_pc(&mut topo, pc_ext, "ExtPC", "203.0.113.10/24", "203.0.113.1");
+    setup_pc(&mut topo, pc_srv, "SrvPC", "10.0.1.5/24", "10.0.1.1");
+    if let Some(d) = topo.devices.get_mut(&pc_srv) {
+        if let Some(h) = &mut d.host {
+            h.services.http_enabled = true;
+        }
+    }
+    if let Some(d) = topo.devices.get_mut(&sw) {
+        d.os_mode = SwitchOsMode::Legacy;
+    }
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security nat static rule-set rs-stat from zone untrust",
+            "set security nat static rule-set rs-stat rule r-stat match destination-address 203.0.113.77/32",
+            "set security nat static rule-set rs-stat rule r-stat then static-nat prefix 10.0.1.5/32",
+            "set security nat source rule-set rs-src from zone trust",
+            "set security nat source rule-set rs-src to zone untrust",
+            "set security nat source rule-set rs-src rule snat-all match source-address 10.0.1.0/24",
+            "set security nat source rule-set rs-src rule snat-all then source-nat interface",
+            "set security policies from-zone untrust to-zone trust policy allow-in match source-address any destination-address any application any",
+            "set security policies from-zone untrust to-zone trust policy allow-in then permit",
+            "set policy-options policy-statement P1 term t1 then accept",
+        ],
+    );
+
+    // R3-P0-1: Inbound Static 1:1 NAT return traffic MUST reverse-SNAT private src_ip -> VIP (ICMP + TCP/HTTP)
+    engine.mode = SimMode::Simulation;
+    let _ = engine.run_ping(&mut topo, pc_ext, "203.0.113.77".parse().unwrap(), 1);
+    let mut srx_icmp_out_src: Option<Ipv4Addr> = None;
+    let mut srx_icmp_in_dst: Option<Ipv4Addr> = None;
+    let mut steps = 0usize;
+    while engine.has_pending_events() && steps < 20 {
+        for rec in engine.step_simulation(&mut topo) {
+            if rec.device_id == srx {
+                for (out_if, frame) in &rec.outputs {
+                    if let L2Payload::Ipv4(ip) = &frame.payload {
+                        if out_if == "ge-0/0/1" && ip.src_ip == "203.0.113.10".parse::<Ipv4Addr>().unwrap() {
+                            srx_icmp_in_dst = Some(ip.dst_ip);
+                        }
+                        if out_if == "ge-0/0/0" && ip.dst_ip == "203.0.113.10".parse::<Ipv4Addr>().unwrap() {
+                            srx_icmp_out_src = Some(ip.src_ip);
+                        }
+                    }
+                }
+            }
+        }
+        steps += 1;
+    }
+    engine.mode = SimMode::Realtime;
+    assert_eq!(
+        srx_icmp_in_dst,
+        Some("10.0.1.5".parse().unwrap()),
+        "Inbound Static 1:1 NAT must DNAT VIP -> 10.0.1.5 on trust link"
+    );
+    assert_eq!(
+        srx_icmp_out_src,
+        Some("203.0.113.77".parse().unwrap()),
+        "Inbound Static 1:1 NAT ICMP EchoReply must reverse-SNAT 10.0.1.5 -> 203.0.113.77 on untrust link"
+    );
+
+    // Also verify TCP/HTTP over Static 1:1 NAT translates return src_ip -> VIP
+    engine.mode = SimMode::Simulation;
+    engine
+        .send_custom_pdu(
+            &mut topo,
+            pc_ext,
+            "HTTP",
+            "203.0.113.77".parse().unwrap(),
+            54321,
+            80,
+            64,
+            1,
+        )
+        .expect("send HTTP PDU");
+    let mut srx_http_out_src: Option<Ipv4Addr> = None;
+    let mut steps_http = 0usize;
+    while engine.has_pending_events() && steps_http < 20 {
+        for rec in engine.step_simulation(&mut topo) {
+            if rec.device_id == srx {
+                for (out_if, frame) in &rec.outputs {
+                    if out_if == "ge-0/0/0" {
+                        if let L2Payload::Ipv4(ip) = &frame.payload {
+                            if ip.dst_ip == "203.0.113.10".parse::<Ipv4Addr>().unwrap() {
+                                srx_http_out_src = Some(ip.src_ip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        steps_http += 1;
+    }
+    engine.mode = SimMode::Realtime;
+    assert_eq!(
+        srx_http_out_src,
+        Some("203.0.113.77".parse().unwrap()),
+        "Inbound Static 1:1 NAT HTTP reply must reverse-SNAT 10.0.1.5 -> 203.0.113.77 on untrust link"
+    );
+    let stat_out = op(&mut topo, &mut engine, srx, "show security nat static rule r-stat");
+    assert!(stat_out.contains("Translation hits: 2"), "{stat_out}");
+
+    // R3-P1-1: Bare `show security` must return an error
+    let mut sess = CliSession::default();
+    let bare_sec = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "show security");
+    assert!(bare_sec.is_error, "bare 'show security' must fail, got: {}", bare_sec.text);
+
+    // R3-P1-2: `clear security ?` includes `screen` and `clear security screen ?` includes `statistics`
+    let op_keys = |line: &str| -> Vec<String> {
+        help_cli(&topo.devices[&srx], &CliSession::default(), line)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    assert!(op_keys("clear security ").contains(&"screen".into()));
+    assert!(op_keys("clear security screen ").contains(&"statistics".into()));
+    assert!(op_keys("clear security screen statistics ").contains(&"[Enter]".into()));
+
+    // R3-P1-3: `clear ospf neighbor in ...` must return ambiguity error
+    let ambig_ospf_in = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "clear ospf neighbor in ge-0/0/0");
+    assert!(
+        ambig_ospf_in.is_error && ambig_ospf_in.text.contains("ambiguous"),
+        "expected ambiguity error for 'clear ospf neighbor in', got: {}",
+        ambig_ospf_in.text
+    );
+    let ambig_ospf_a = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "clear ospf neighbor a");
+    assert!(
+        ambig_ospf_a.is_error && ambig_ospf_a.text.contains("ambiguous"),
+        "expected ambiguity error for 'clear ospf neighbor a', got: {}",
+        ambig_ospf_a.text
+    );
+    op(&mut topo, &mut engine, srx, "clear ospf neighbor int ge-0/0/0");
+    op(&mut topo, &mut engine, srx, "clear ospf neighbor 1.1.1.1");
+
+    // R3-P1-4: `routing-instances <name> interface st0.0` preserves `st0.0` & binds VRF + forwards end-to-end over VRF st0.0
+    let srx_vrf = topo.add_device(DeviceKind::Router, [400.0, 0.0]);
+    let peer_vrf = topo.add_device(DeviceKind::Router, [400.0, 100.0]);
+    let pc_vrf = topo.add_device(DeviceKind::Pc, [500.0, 0.0]);
+    let pc_vrf2 = topo.add_device(DeviceKind::Pc, [500.0, 100.0]);
+    let _ = topo.connect(pc_vrf, "eth0", srx_vrf, "ge-0/0/1");
+    let _ = topo.connect(srx_vrf, "ge-0/0/0", peer_vrf, "ge-0/0/0");
+    let _ = topo.connect(peer_vrf, "ge-0/0/1", pc_vrf2, "eth0");
+    setup_pc(&mut topo, pc_vrf, "VrfPC", "10.50.0.10/24", "10.50.0.1");
+    setup_pc(&mut topo, pc_vrf2, "VrfPeerPC", "192.168.99.10/24", "192.168.99.1");
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_vrf,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.1/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.50.0.1/24",
+            "set interfaces st0 unit 0 family inet address 169.254.50.1/30",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone vpn interfaces st0.0",
+            "set security policies from-zone trust to-zone vpn policy p1 match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone vpn policy p1 then permit",
+            "set security policies from-zone vpn to-zone trust policy p2 match source-address any destination-address any application any",
+            "set security policies from-zone vpn to-zone trust policy p2 then permit",
+            "set security ike proposal p1 authentication-method pre-shared-keys",
+            "set security ike policy pol1 proposals p1",
+            "set security ike policy pol1 pre-shared-key ascii-text secret",
+            "set security ike gateway gw1 ike-policy pol1",
+            "set security ike gateway gw1 address 198.51.100.2",
+            "set security ike gateway gw1 external-interface ge-0/0/0.0",
+            "set security ipsec proposal p2",
+            "set security ipsec policy ipol1 proposals p2",
+            "set security ipsec vpn vpn1 bind-interface st0.0",
+            "set security ipsec vpn vpn1 ike gateway gw1",
+            "set security ipsec vpn vpn1 ike ipsec-policy ipol1",
+            "set routing-instances VRF-A instance-type vrf",
+            "set routing-instances VRF-A interface ge-0/0/1.0",
+            "set routing-instances VRF-A interface st0.0",
+            "set routing-instances VRF-A route-distinguisher 65000:50",
+            "set routing-instances VRF-A vrf-target target:65000:50",
+            "set routing-instances VRF-A routing-options static route 192.168.99.0/24 next-hop st0.0",
+            "set protocols mpls interface st0.0",
+            "set protocols ldp interface st0.0",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        peer_vrf,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 192.168.99.1/24",
+            "set interfaces st0 unit 0 family inet address 169.254.50.2/30",
+            "set routing-options static route 10.50.0.0/24 next-hop st0.0",
+            "set security ike proposal p1 authentication-method pre-shared-keys",
+            "set security ike policy pol1 proposals p1",
+            "set security ike policy pol1 pre-shared-key ascii-text secret",
+            "set security ike gateway gw1 ike-policy pol1",
+            "set security ike gateway gw1 address 198.51.100.1",
+            "set security ike gateway gw1 external-interface ge-0/0/0.0",
+            "set security ipsec proposal p2",
+            "set security ipsec policy ipol1 proposals p2",
+            "set security ipsec vpn vpn1 bind-interface st0.0",
+            "set security ipsec vpn vpn1 ike gateway gw1",
+            "set security ipsec vpn vpn1 ike ipsec-policy ipol1",
+        ],
+    );
+    let dev_vrf = &topo.devices[&srx_vrf];
+    assert_eq!(
+        dev_vrf.interfaces.get("st0.0").and_then(|i| i.routing_instance.as_deref()),
+        Some("VRF-A"),
+        "st0.0 must remain 'st0.0' and bind to VRF-A"
+    );
+    assert!(
+        dev_vrf.routing_instances["VRF-A"].interfaces.contains(&"st0.0".to_string()),
+        "VRF-A interface list must keep 'st0.0': {:?}",
+        dev_vrf.routing_instances["VRF-A"].interfaces
+    );
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_vrf, "192.168.99.10".parse().unwrap(), 1).received,
+        1,
+        "end-to-end VRF ping over st0.0 must succeed"
+    );
+
+    // R3-P2-2: Secondary handler trailing-token rejections & all 14 protocols in `set applications ... protocol ?`
+    let mut cfg_sess = CliSession::default();
+    enter_cfg(&mut topo, &mut engine, srx, &mut cfg_sess);
+    let proto_keys: Vec<String> = help_cli(
+        &topo.devices[&srx],
+        &cfg_sess,
+        "set applications application a1 protocol ",
+    )
+    .into_iter()
+    .map(|(k, _)| k)
+    .collect();
+    for expected in [
+        "<0..255>", "ah", "egp", "esp", "gre", "icmp", "icmp6", "igmp", "ipip", "ospf", "pim",
+        "rsvp", "sctp", "tcp", "udp",
+    ] {
+        assert!(
+            proto_keys.contains(&expected.to_string()),
+            "set applications ... protocol ? missing '{expected}': {proto_keys:?}"
+        );
+    }
+
+    for bad_srx in [
+        "show firewall log extra",
+        "show firewall application extra",
+        "show firewall prefix-action-stats extra",
+        "show dot1x interface ge-0/0/0 extra",
+        "show dot1x interface bogus",
+        "show policy P1 extra",
+        "show policy DOES_NOT_EXIST",
+        "show dhcp relay extra",
+        "show dhcp server bogus",
+        "show dhcp server binding extra",
+        "request s",
+        "request system reboot extra",
+        "request system configuration rescue save extra",
+        "request security ike re-initiate extra",
+        "request security pki ca-certificate extra",
+        "request security ssh extra",
+    ] {
+        let out = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, bad_srx);
+        assert!(out.is_error, "'{bad_srx}' must return error, got: {}", out.text);
+    }
+
+    let mut sw_sess = CliSession::default();
+    for bad_sw in [
+        "show spanning-tree bridge extra",
+        "show spanning-tree bogus",
+        "show poe controller extra",
+        "show poe bogus",
+    ] {
+        let out = execute_cli_line(&mut topo, &mut engine, sw, &mut sw_sess, bad_sw);
+        assert!(out.is_error, "'{bad_sw}' must return error on switch, got: {}", out.text);
+    }
+}
+
+#[test]
+fn test_round4_static_nat_outbound_precedence_and_nat_help_parity() {
+    use junos_core::L2Payload;
+
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_stat = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let pc_other = topo.add_device(DeviceKind::Pc, [0.0, 100.0]);
+    let sw_trust = topo.add_device(DeviceKind::L2Switch, [100.0, 50.0]);
+    let srx = topo.add_device(DeviceKind::Router, [200.0, 50.0]);
+    let pc_untrust = topo.add_device(DeviceKind::Pc, [300.0, 0.0]);
+    let pc_dmz = topo.add_device(DeviceKind::Pc, [300.0, 100.0]);
+
+    let _ = topo.connect(pc_stat, "eth0", sw_trust, "ge-0/0/0");
+    let _ = topo.connect(pc_other, "eth0", sw_trust, "ge-0/0/1");
+    let _ = topo.connect(sw_trust, "ge-0/0/2", srx, "ge-0/0/0");
+    let _ = topo.connect(srx, "ge-0/0/1", pc_untrust, "eth0");
+    let _ = topo.connect(srx, "ge-0/0/2", pc_dmz, "eth0");
+
+    setup_pc(&mut topo, pc_stat, "PC-Stat", "10.0.1.10/24", "10.0.1.1");
+    setup_pc(&mut topo, pc_other, "PC-Other", "10.0.1.20/24", "10.0.1.1");
+    setup_pc(&mut topo, pc_untrust, "PC-Untrust", "203.0.113.50/24", "203.0.113.1");
+    setup_pc(&mut topo, pc_dmz, "PC-DMZ", "172.16.1.10/24", "172.16.1.1");
+
+    // Configure Static 1:1 NAT (from zone untrust) alongside a catch-all Source NAT interface rule
+    // (trust -> untrust) and a source pool for `resource-usage source-pool` testing.
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
+            "set interfaces ge-0/0/2 unit 0 family inet address 172.16.1.1/24",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0",
+            "set security zones security-zone dmz interfaces ge-0/0/2.0",
+            "set security zones security-zone trust host-inbound-traffic system-services all",
+            "set security zones security-zone untrust host-inbound-traffic system-services all",
+            "set security zones security-zone dmz host-inbound-traffic system-services all",
+            "set security policies from-zone trust to-zone untrust policy p-tu match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone untrust policy p-tu then permit",
+            "set security policies from-zone untrust to-zone trust policy p-ut match source-address any destination-address any application any",
+            "set security policies from-zone untrust to-zone trust policy p-ut then permit",
+            "set security policies from-zone trust to-zone dmz policy p-td match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone dmz policy p-td then permit",
+            "set security nat source pool sp1 address 203.0.113.200/32",
+            "set security nat source rule-set rs-src from zone trust",
+            "set security nat source rule-set rs-src to zone untrust",
+            "set security nat source rule-set rs-src rule r-if match source-address 0.0.0.0/0",
+            "set security nat source rule-set rs-src rule r-if then source-nat interface",
+            "set security nat static rule-set rs-stat from zone untrust",
+            "set security nat static rule-set rs-stat rule r-stat match destination-address 203.0.113.100/32",
+            "set security nat static rule-set rs-stat rule r-stat then static-nat prefix 10.0.1.10/32",
+        ],
+    );
+
+    let capture_egress_src = |engine: &mut SimEngine, topo: &mut Topology, src_pc: DeviceId, dst_ip: &str, expected_out_if: &str| -> Option<Ipv4Addr> {
+        let target: Ipv4Addr = dst_ip.parse().unwrap();
+        engine.mode = SimMode::Simulation;
+        let _ = engine.run_ping(topo, src_pc, target, 1);
+        let mut wire_src = None;
+        let mut steps = 0usize;
+        while engine.has_pending_events() && steps < 25 {
+            for rec in engine.step_simulation(topo) {
+                if rec.device_id == srx {
+                    for (out_if, frame) in &rec.outputs {
+                        if out_if == expected_out_if {
+                            if let L2Payload::Ipv4(ip) = &frame.payload {
+                                if ip.dst_ip == target {
+                                    wire_src = Some(ip.src_ip);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            steps += 1;
+        }
+        engine.mode = SimMode::Realtime;
+        wire_src
+    };
+
+    // R4-P0-1 (a): Outbound from 10.0.1.10 to untrust MUST use Static 1:1 VIP 203.0.113.100,
+    // taking precedence over catch-all `source-nat interface` (203.0.113.1) and not leaking 10.0.1.10.
+    let ping_stat_out = engine.run_ping(&mut topo, pc_stat, "203.0.113.50".parse().unwrap(), 1);
+    assert_eq!(ping_stat_out.received, 1, "Static NAT outbound ping must succeed");
+    assert_eq!(
+        capture_egress_src(&mut engine, &mut topo, pc_stat, "203.0.113.50", "ge-0/0/1"),
+        Some("203.0.113.100".parse().unwrap()),
+        "Static 1:1 NAT outbound must translate src_ip to 203.0.113.100 over catch-all interface NAT"
+    );
+
+    // Non-static host 10.0.1.20 going to untrust still hits catch-all `source-nat interface` (203.0.113.1)
+    assert_eq!(
+        capture_egress_src(&mut engine, &mut topo, pc_other, "203.0.113.50", "ge-0/0/1"),
+        Some("203.0.113.1".parse().unwrap()),
+        "Catch-all interface NAT must still translate non-static hosts to egress IP 203.0.113.1"
+    );
+
+    // R4-P0-1 (b): Outbound from 10.0.1.10 to dmz MUST NOT trigger Static 1:1 NAT (from zone untrust)
+    assert_eq!(
+        capture_egress_src(&mut engine, &mut topo, pc_stat, "172.16.1.10", "ge-0/0/2"),
+        Some("10.0.1.10".parse().unwrap()),
+        "Static 1:1 NAT bound to 'from zone untrust' must NOT translate traffic exiting to dmz"
+    );
+
+    // R4-P2-1: `show security nat ... ?` & `cli_show.rs` parity checks
+    let op_keys = |line: &str| -> Vec<String> {
+        help_cli(&topo.devices[&srx], &CliSession::default(), line)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    assert_eq!(
+        op_keys("show security nat interface-nat-ports "),
+        vec!["[Enter]".to_string()],
+        "interface-nat-ports ? must only offer [Enter]"
+    );
+    assert!(
+        op_keys("show security nat interface-nat-ports extra").is_empty(),
+        "interface-nat-ports must have no depth-5 completions"
+    );
+    assert_eq!(
+        op_keys("show security nat resource-usage "),
+        vec!["source-pool".to_string()],
+        "resource-usage ? must only offer source-pool"
+    );
+    assert_eq!(
+        op_keys("show security nat resource-usage source-pool "),
+        vec!["<pool-name>".to_string(), "all".to_string()],
+        "resource-usage source-pool ? must offer <pool-name> and all"
+    );
+    assert_eq!(
+        op_keys("show security nat static "),
+        vec!["rule".to_string()],
+        "static ? must only offer rule"
+    );
+    assert_eq!(
+        op_keys("show security nat static rule "),
+        vec!["<rule-name>".to_string(), "all".to_string()],
+        "static rule ? must offer <rule-name> and all"
+    );
+    assert_eq!(
+        op_keys("show security nat source summary "),
+        vec!["[Enter]".to_string()],
+        "source summary ? must only offer [Enter]"
+    );
+
+    // Execute `show security nat resource-usage source-pool` and `source|destination|static` parity checks
+    let ru_all = op(&mut topo, &mut engine, srx, "show security nat resource-usage source-pool all");
+    assert!(ru_all.contains("sp1") && ru_all.contains("203.0.113.200"), "{ru_all}");
+    let ru_one = op(&mut topo, &mut engine, srx, "show security nat resource-usage source-pool sp1");
+    assert!(ru_one.contains("sp1"), "{ru_one}");
+    let src_sum = op(&mut topo, &mut engine, srx, "show security nat source summary");
+    assert!(src_sum.contains("Total pools:"), "{src_sum}");
+    let stat_all = op(&mut topo, &mut engine, srx, "show security nat static rule all");
+    assert!(stat_all.contains("r-stat"), "{stat_all}");
+
+    let mut sess = CliSession::default();
+    let bad_ru = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "show security nat resource-usage bogus");
+    assert!(bad_ru.is_error, "unknown resource-usage arg must fail: {}", bad_ru.text);
+    let bad_ru_extra = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "show security nat resource-usage source-pool all extra");
+    assert!(bad_ru_extra.is_error, "trailing resource-usage arg must fail: {}", bad_ru_extra.text);
+
+    for (cmd, expected_err) in [
+        ("show security nat resource-usage", "syntax error, expecting <command>."),
+        ("show security nat source", "syntax error, expecting <command>."),
+        ("show security nat destination", "syntax error, expecting <command>."),
+        ("show security nat static", "syntax error, expecting <command>."),
+        ("show security nat resource-usage source-pool", "missing argument."),
+        ("show security nat source pool", "missing argument."),
+        ("show security nat source rule", "missing argument."),
+        ("show security nat destination pool", "missing argument."),
+        ("show security nat destination rule", "missing argument."),
+        ("show security nat static rule", "missing argument."),
+    ] {
+        let out = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, cmd);
+        assert!(
+            out.is_error && out.text.contains(expected_err),
+            "'{cmd}' must fail with '{expected_err}', got: {}",
+            out.text
+        );
+    }
+}
