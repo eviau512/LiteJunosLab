@@ -1,5 +1,5 @@
 use crate::junos::cli::resolve_command_name;
-use crate::model::{Device, SwitchOsMode};
+use crate::model::{Device, DeviceKind, SwitchOsMode};
 
 pub fn matches_prefix(input: &str, full: &str) -> bool {
     !input.is_empty()
@@ -158,8 +158,8 @@ pub fn operational_candidates(
     tokens: &[String],
     depth: usize,
 ) -> Vec<(String, String)> {
-    let is_switch = dev.kind.is_switch();
-    let is_legacy = is_switch && dev.os_mode == SwitchOsMode::Legacy;
+    let is_switch = dev.kind.supports_ethernet_switching();
+    let is_legacy = dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy;
 
     let top_cmds = || {
         let mut cmds = vec![
@@ -2645,9 +2645,9 @@ pub fn validate_edit_path(
 }
 
 fn config_hierarchy_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
-    let is_switch = dev.kind.is_switch();
+    let is_switch = dev.kind.supports_ethernet_switching();
     let is_l3 = dev.kind.is_l3_capable();
-    let is_legacy = is_switch && dev.os_mode == SwitchOsMode::Legacy;
+    let is_legacy = dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy;
     let is_els = is_switch && dev.os_mode == SwitchOsMode::Els;
 
     // 1. Top level [edit]
@@ -3131,7 +3131,8 @@ fn interfaces_candidates(
             } else {
                 ifs.push(opt("vlan", "Routed VLAN Interface (Legacy Non-ELS)"));
             }
-        } else if is_l3 {
+        }
+        if is_l3 && matches!(dev.kind, DeviceKind::Router | DeviceKind::Srx) {
             ifs.push(opt("st0", "Secure Tunnel interface"));
         }
         ifs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3159,7 +3160,7 @@ fn interfaces_candidates(
                 opts.push(opt("mac", "Hardware MAC address"));
                 opts.push(opt("vlan-tagging", "802.1q VLAN tagging support"));
             }
-            if is_els {
+            if is_els && if_name != "st0" {
                 opts.push(opt("native-vlan-id", "Native VLAN ID (ELS physical level)"));
             }
         }
@@ -3174,7 +3175,7 @@ fn interfaces_candidates(
             "mac" if !is_svi && if_name != "lo0" && if_name != "me0" && if_name != "st0" => {
                 return vec![opt("<mac-address>", "Hardware MAC address (xx:xx:xx:xx:xx:xx)")];
             }
-            "native-vlan-id" if is_els && !is_svi && if_name != "lo0" && if_name != "me0" => {
+            "native-vlan-id" if is_els && !is_svi && if_name != "lo0" && if_name != "me0" && if_name != "st0" => {
                 let mut v: Vec<(String, String)> = dev
                     .vlans
                     .values()
@@ -3268,7 +3269,7 @@ fn interfaces_candidates(
                         fams.push(opt("mpls", "MPLS protocol parameters"));
                     }
                 }
-                if is_switch && !is_svi && if_name != "lo0" && if_name != "me0" {
+                if is_switch && !is_svi && if_name != "lo0" && if_name != "me0" && if_name != "st0" {
                     fams.push(opt("ethernet-switching", "Ethernet switching parameters"));
                 }
                 fams
@@ -3415,7 +3416,7 @@ fn interfaces_candidates(
                 return vec![opt("[Enter]", "Enable MPLS on logical interface")];
             }
         }
-        "ethernet-switching" if is_switch && !is_svi && if_name != "lo0" && if_name != "me0" => {
+        "ethernet-switching" if is_switch && !is_svi && if_name != "lo0" && if_name != "me0" && if_name != "st0" => {
             if rel.len() == 6 {
                 let mut opts = vec![opt("vlan", "Virtual LAN parameters")];
                 if is_els {

@@ -1066,7 +1066,7 @@ impl JunosConfigState {
     pub fn new_default(hostname: &str, kind: DeviceKind, os_mode: SwitchOsMode) -> Self {
         let mut active = ConfigNode::new();
         active.set(&["system".into(), "host-name".into(), hostname.into()]);
-        if kind.is_switch() {
+        if kind.supports_ethernet_switching() {
             active.set(&["vlans".into(), "default".into(), "vlan-id".into(), "1".into()]);
             let _ = os_mode;
         }
@@ -1110,7 +1110,7 @@ impl JunosConfigState {
         } else {
             node
         };
-        Self::validate_effective_node(effective, os_mode, kind.is_switch())?;
+        Self::validate_effective_node(effective, os_mode, kind.supports_ethernet_switching())?;
         if kind == DeviceKind::L2Switch {
             if let Some(ifs) = effective.children.get("interfaces").filter(|n| n.active) {
                 for svi in ["irb", "vlan"] {
@@ -1706,7 +1706,7 @@ pub fn apply_junos_config(device: &mut Device) {
             }
         }
     }
-    if device.kind.is_switch() && !vlans.contains_key(&1) {
+    if device.kind.supports_ethernet_switching() && !vlans.contains_key(&1) {
         vlans.insert(
             1,
             VlanConfig {

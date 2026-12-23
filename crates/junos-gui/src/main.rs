@@ -286,7 +286,7 @@ impl eframe::App for LabApp {
                 ui.separator();
 
                 type PaletteGroup = (&'static str, &'static [(&'static str, &'static str, PaletteItem)]);
-                let groups: [PaletteGroup; 4] = [
+                let groups: [PaletteGroup; 5] = [
                     (
                         "Routers",
                         &[(
@@ -294,6 +294,17 @@ impl eframe::App for LabApp {
                             "vMX-Lite",
                             PaletteItem {
                                 kind: DeviceKind::Router,
+                                os_mode: SwitchOsMode::Els,
+                            },
+                        )],
+                    ),
+                    (
+                        "Security",
+                        &[(
+                            "SRX Firewall",
+                            "SRX300 · Sec + L2/L3",
+                            PaletteItem {
+                                kind: DeviceKind::Srx,
                                 os_mode: SwitchOsMode::Els,
                             },
                         )],
@@ -377,49 +388,53 @@ impl eframe::App for LabApp {
                     ),
                 ];
 
-                for (group_name, items) in groups {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(group_name).small().strong().color(Color32::GRAY));
-                    for &(title, subtitle, item) in items {
-                        let resp = ui
-                            .dnd_drag_source(ui.id().with(("palette", title)), item, |ui| {
-                                egui::Frame::new()
-                                    .fill(ui.visuals().widgets.inactive.bg_fill)
-                                    .corner_radius(6)
-                                    .inner_margin(6.0)
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(155.0);
-                                        ui.horizontal(|ui| {
-                                            ui.add(egui::Image::from_texture((
-                                                self.icons
-                                                    .for_device_with_mode(item.kind, item.os_mode)
-                                                    .id(),
-                                                egui::vec2(26.0, 26.0),
-                                            )));
-                                            ui.vertical(|ui| {
-                                                ui.label(RichText::new(title).strong());
-                                                ui.label(
-                                                    RichText::new(subtitle)
-                                                        .small()
-                                                        .color(Color32::GRAY),
-                                                );
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (group_name, items) in groups {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(group_name).small().strong().color(Color32::GRAY));
+                            for &(title, subtitle, item) in items {
+                                let resp = ui
+                                    .dnd_drag_source(ui.id().with(("palette", title)), item, |ui| {
+                                        egui::Frame::new()
+                                            .fill(ui.visuals().widgets.inactive.bg_fill)
+                                            .corner_radius(6)
+                                            .inner_margin(6.0)
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(155.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.add(egui::Image::from_texture((
+                                                        self.icons
+                                                            .for_device_with_mode(item.kind, item.os_mode)
+                                                            .id(),
+                                                        egui::vec2(26.0, 26.0),
+                                                    )));
+                                                    ui.vertical(|ui| {
+                                                        ui.label(RichText::new(title).strong());
+                                                        ui.label(
+                                                            RichText::new(subtitle)
+                                                                .small()
+                                                                .color(Color32::GRAY),
+                                                        );
+                                                    });
+                                                });
                                             });
-                                        });
-                                    });
-                            })
-                            .response;
-                        if resp.clicked() {
-                            self.push_undo_snapshot();
-                            let offset = (self.topology.devices.len() as f32) * 28.0;
-                            let did = self.topology.add_device_with_mode(
-                                item.kind,
-                                item.os_mode,
-                                [180.0 + offset, 180.0 + (offset % 120.0)],
-                            );
-                            self.selected_device = Some(did);
+                                    })
+                                    .response;
+                                if resp.clicked() {
+                                    self.push_undo_snapshot();
+                                    let offset = (self.topology.devices.len() as f32) * 28.0;
+                                    let did = self.topology.add_device_with_mode(
+                                        item.kind,
+                                        item.os_mode,
+                                        [180.0 + offset, 180.0 + (offset % 120.0)],
+                                    );
+                                    self.selected_device = Some(did);
+                                }
+                            }
                         }
-                    }
-                }
+                    });
             });
 
         // Right properties panel

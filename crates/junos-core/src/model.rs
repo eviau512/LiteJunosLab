@@ -258,6 +258,7 @@ impl SwitchOsMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceKind {
     Router,
+    Srx,
     L2Switch,
     L3Switch,
     WlcClassic,
@@ -270,6 +271,7 @@ impl DeviceKind {
     pub fn sku_name(self) -> &'static str {
         match self {
             Self::Router => "vMX-Lite",
+            Self::Srx => "SRX300",
             Self::L2Switch => "EX-L2",
             Self::L3Switch => "EX-L3",
             Self::WlcClassic => "WLC-Classic",
@@ -282,6 +284,7 @@ impl DeviceKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Router => "Router",
+            Self::Srx => "SRX Firewall",
             Self::L2Switch => "L2 Switch",
             Self::L3Switch => "L3 Switch",
             Self::WlcClassic => "WLC-Classic",
@@ -294,6 +297,7 @@ impl DeviceKind {
     pub fn prefix(self) -> &'static str {
         match self {
             Self::Router => "R",
+            Self::Srx => "SRX",
             Self::L2Switch => "SW",
             Self::L3Switch => "L3SW",
             Self::WlcClassic => "WLC",
@@ -304,17 +308,25 @@ impl DeviceKind {
     }
 
     pub fn is_junos(self) -> bool {
-        matches!(self, Self::Router | Self::L2Switch | Self::L3Switch)
+        matches!(self, Self::Router | Self::Srx | Self::L2Switch | Self::L3Switch)
     }
 
     pub fn is_switch(self) -> bool {
         matches!(self, Self::L2Switch | Self::L3Switch)
     }
 
+    pub fn supports_ethernet_switching(self) -> bool {
+        matches!(self, Self::L2Switch | Self::L3Switch | Self::Srx)
+    }
+
+    pub fn can_forward_ip(self) -> bool {
+        matches!(self, Self::Router | Self::L3Switch | Self::Srx)
+    }
+
     pub fn is_l3_capable(self) -> bool {
         matches!(
             self,
-            Self::Router | Self::L3Switch | Self::WlcClassic | Self::MistAc | Self::Pc
+            Self::Router | Self::L3Switch | Self::Srx | Self::WlcClassic | Self::MistAc | Self::Pc
         )
     }
 
@@ -578,6 +590,23 @@ impl Device {
                 }
                 let mac = MacAddr::for_interface(id, idx);
                 interfaces.insert("lo0".to_string(), Interface::new_logical("lo0", mac));
+            }
+            DeviceKind::Srx => {
+                for p in 0..8 {
+                    add_phys(&format!("ge-0/0/{p}"), SwitchPortMode::Routed);
+                }
+                let mac = MacAddr::for_interface(id, idx);
+                interfaces.insert("lo0".to_string(), Interface::new_logical("lo0", mac));
+                vlans.insert(
+                    1,
+                    VlanConfig {
+                        name: "default".to_string(),
+                        vlan_id: 1,
+                        l3_interface: None,
+                        description: String::new(),
+                        no_mac_learning: false,
+                    },
+                );
             }
             DeviceKind::L2Switch => {
                 for p in 0..8 {

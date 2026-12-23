@@ -2,6 +2,7 @@ use egui::{ColorImage, Context, SizeHint, TextureFilter, TextureHandle, TextureO
 use junos_core::{DeviceKind, SwitchOsMode};
 
 const SVG_ROUTER: &[u8] = include_bytes!("../../../assets/icons/router.svg");
+const SVG_SRX: &[u8] = include_bytes!("../../../assets/icons/srx.svg");
 const SVG_L2SW: &[u8] = include_bytes!("../../../assets/icons/l2sw.svg");
 const SVG_L3SW: &[u8] = include_bytes!("../../../assets/icons/l3sw.svg");
 const SVG_L3SW_LEGACY: &[u8] = include_bytes!("../../../assets/icons/l3sw_legacy.svg");
@@ -13,6 +14,7 @@ const PNG_LOGO: &[u8] = include_bytes!("../../../assets/icons/logo.png");
 
 pub struct IconSet {
     pub router: TextureHandle,
+    pub srx: TextureHandle,
     pub l2sw: TextureHandle,
     pub l3sw: TextureHandle,
     pub l3sw_legacy: TextureHandle,
@@ -27,6 +29,7 @@ impl IconSet {
     pub fn load(ctx: &Context) -> Self {
         Self {
             router: load_svg_texture(ctx, "icon_router", SVG_ROUTER),
+            srx: load_svg_texture(ctx, "icon_srx", SVG_SRX),
             l2sw: load_svg_texture(ctx, "icon_l2sw", SVG_L2SW),
             l3sw: load_svg_texture(ctx, "icon_l3sw", SVG_L3SW),
             l3sw_legacy: load_svg_texture(ctx, "icon_l3sw_legacy", SVG_L3SW_LEGACY),
@@ -41,6 +44,7 @@ impl IconSet {
     pub fn for_device(&self, kind: DeviceKind) -> &TextureHandle {
         match kind {
             DeviceKind::Router => &self.router,
+            DeviceKind::Srx => &self.srx,
             DeviceKind::L2Switch => &self.l2sw,
             DeviceKind::L3Switch => &self.l3sw,
             DeviceKind::WlcClassic => &self.wlc_classic,
@@ -94,7 +98,7 @@ fn load_svg_texture(ctx: &Context, name: &str, bytes: &[u8]) -> TextureHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_app_icon, SVG_L3SW, SVG_L3SW_LEGACY};
+    use super::{load_app_icon, SVG_L3SW, SVG_L3SW_LEGACY, SVG_ROUTER, SVG_SRX};
 
     #[test]
     fn test_load_app_icon_returns_valid_rgba() {
@@ -111,5 +115,15 @@ mod tests {
         assert!(els.contains("<svg"));
         assert!(legacy.contains("<svg"));
         assert_ne!(els, legacy);
+    }
+
+    #[test]
+    fn test_srx_svg_is_valid_and_distinct() {
+        let srx = std::str::from_utf8(SVG_SRX).expect("valid utf8 SVG");
+        let router = std::str::from_utf8(SVG_ROUTER).expect("valid utf8 SVG");
+        let l3sw = std::str::from_utf8(SVG_L3SW).expect("valid utf8 SVG");
+        assert!(srx.contains("<svg"));
+        assert_ne!(srx, router);
+        assert_ne!(srx, l3sw);
     }
 }

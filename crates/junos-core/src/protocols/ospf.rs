@@ -502,7 +502,7 @@ pub fn discover_l2_peers_v4(
             continue;
         }
         let eff_mode = effective_l2_port_mode(dev, &ifn);
-        if dev.kind.is_switch()
+        if dev.kind.supports_ethernet_switching()
             && eff_mode.is_some_and(|m| !matches!(m, SwitchPortMode::Routed))
         {
             if dev

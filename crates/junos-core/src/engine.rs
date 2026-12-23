@@ -1956,7 +1956,7 @@ impl SimEngine {
                 &mut outputs,
                 &mut dropped_reason,
             );
-        } else if dev_kind.is_switch() {
+        } else if dev_kind.supports_ethernet_switching() {
             self.process_switch_frame(
                 topo,
                 &dev_snapshot,
@@ -3691,11 +3691,8 @@ impl SimEngine {
                     return;
                 }
 
-                // Not local: only routers/L3 switches forward transit IP packets
-                if !matches!(
-                    dev.kind,
-                    crate::model::DeviceKind::Router | crate::model::DeviceKind::L3Switch
-                ) {
+                // Not local: only routers/L3 switches/SRX forward transit IP packets
+                if !dev.kind.can_forward_ip() {
                     *dropped_reason = Some("End host does not perform IP forwarding".into());
                     decisions.push("Dropped: IP forwarding disabled on end device".into());
                     return;
@@ -5558,7 +5555,7 @@ impl SimEngine {
             ..
         } = &ip6.payload
         {
-            if *is_rs && matches!(dev.kind, crate::model::DeviceKind::Router | crate::model::DeviceKind::L3Switch) {
+            if *is_rs && dev.kind.can_forward_ip() {
                 if let Some(iface) = dev.interfaces.get(logical_if) {
                     if let Some(global) = iface.ipv6.iter().find(|c| !c.addr.is_unicast_link_local()) {
                         let s = global.addr.segments();
@@ -5752,10 +5749,7 @@ impl SimEngine {
             return;
         }
 
-        if !matches!(
-            dev.kind,
-            crate::model::DeviceKind::Router | crate::model::DeviceKind::L3Switch
-        ) {
+        if !dev.kind.can_forward_ip() {
             *dropped_reason = Some("End host does not forward IPv6 packets".into());
             decisions.push("Dropped: IPv6 forwarding disabled on end device".into());
             return;
@@ -6687,7 +6681,12 @@ fn resolve_next_hop_mac_v6(
                 return iface.mac;
             }
         }
-        if d.kind.is_switch() {
+        let in_is_switched = d.kind.supports_ethernet_switching()
+            && !matches!(
+                d.interfaces.get(&ifn).map(|i| &i.port_mode),
+                Some(SwitchPortMode::Routed)
+            );
+        if in_is_switched {
             for svi in d.interfaces.values().filter(|i| {
                 i.is_logical && (i.name.starts_with("irb.") || i.name.starts_with("vlan.")) && i.is_up()
             }) {
@@ -6696,7 +6695,11 @@ fn resolve_next_hop_mac_v6(
                 }
             }
             for cand_if in d.interfaces.values() {
-                if !cand_if.is_logical && cand_if.name != ifn && cand_if.is_up() {
+                if !cand_if.is_logical
+                    && cand_if.name != ifn
+                    && cand_if.is_up()
+                    && !matches!(cand_if.port_mode, SwitchPortMode::Routed)
+                {
                     if d.stp_ports
                         .get(&cand_if.name)
                         .is_some_and(|s| s.state == StpState::Blocking)

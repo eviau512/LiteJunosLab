@@ -302,7 +302,7 @@ pub fn recompute_stp(topo: &mut Topology) {
     let mut bridges: BTreeMap<DeviceId, BridgeInfo> = BTreeMap::new();
     let mut enabled_set = BTreeSet::new();
     for (&did, dev) in &topo.devices {
-        if !dev.kind.is_switch() {
+        if !dev.kind.supports_ethernet_switching() {
             continue;
         }
         let (enabled, prio, bridge_id, port_cfgs) = stp_enabled_and_bridge_id(dev);

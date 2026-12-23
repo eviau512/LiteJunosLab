@@ -77,15 +77,15 @@ pub(super) fn execute_show(
     };
 
     let is_l3 = dev.kind.is_l3_capable();
-    let is_switch = dev.kind.is_switch();
-    let is_legacy = is_switch && dev.os_mode == SwitchOsMode::Legacy;
+    let has_switching = dev.kind.supports_ethernet_switching();
+    let is_legacy = dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy;
 
     let allowed = match resolved {
         "arp" | "chassis" | "cli" | "configuration" | "dot1x" | "interfaces" | "ipv6"
         | "lacp" | "lldp" | "log" | "route" | "system" | "version" => true,
         "bgp" | "dhcp" | "firewall" | "isis" | "ldp" | "mpls" | "ospf" | "policy" | "rip"
         | "security" | "vrrp" => is_l3,
-        "ethernet-switching" | "spanning-tree" | "vlans" => is_switch,
+        "ethernet-switching" | "spanning-tree" | "vlans" => has_switching,
         "poe" => is_legacy,
         _ => false,
     };
@@ -216,6 +216,9 @@ fn show_version(dev: &Device) -> CliOutput {
 fn effective_hw_model(dev: &Device) -> &'static str {
     if dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy {
         return "EX2200-C-12T-2G";
+    }
+    if dev.kind == DeviceKind::Srx {
+        return "SRX300";
     }
     if dev.kind == DeviceKind::Router
         && (!dev.security.zones.is_empty()
@@ -1083,8 +1086,8 @@ fn show_eth_sw_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> 
         return CliOutput::ok(out.trim_end().to_string());
     }
 
-    // ELS (EX3400 / EX4300) vs Legacy (EX2200 Non-ELS) brief format
-    if dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Els {
+    // ELS (EX3400 / EX4300 / SRX300) vs Legacy (EX2200 Non-ELS) brief format
+    if dev.kind.supports_ethernet_switching() && dev.os_mode == SwitchOsMode::Els {
         let mut out = format!(
             "Routing Instance Name : default-switch\n{:<19} {:<10} {:<17} {:<5} {:<9} {}\n",
             "Logical Interface", "Switching", "VLAN members", "Tag", "Tagging", "Blocking"
@@ -1345,7 +1348,7 @@ fn show_eth_sw_table(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
     }
 
     // ELS MAC table format vs EX2200 Non-ELS format
-    if dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Els {
+    if dev.kind.supports_ethernet_switching() && dev.os_mode == SwitchOsMode::Els {
         let mut out = format!(
             "MAC flags (S - static MAC, D - dynamic MAC, L - locally learned, P - Persistent MAC)\n\
              Routing instance : default-switch\n\
@@ -1893,7 +1896,7 @@ fn show_system(
                945 ??  Ss     0:05.42 /usr/sbin/rpd -N\n\
                960 ??  Ss     0:02.18 /usr/sbin/dcd -N",
         );
-        if dev.kind == DeviceKind::Router {
+        if matches!(dev.kind, DeviceKind::Router | DeviceKind::Srx) {
             out.push_str(
                 "\n  972 ??  Ss     0:04.05 /usr/sbin/flowd_srx -N\n\
                   988 ??  Ss     0:01.40 /usr/sbin/iked -N",

@@ -3096,7 +3096,7 @@ fn execute_configuration(
     }
     let dev_kind = dev.kind;
     let os_mode = dev.os_mode;
-    let is_switch = dev.kind.is_switch();
+    let is_switch = dev.kind.supports_ethernet_switching();
     let Some(junos) = &mut dev.junos else {
         return CliOutput::err("error: device does not run Junos OS");
     };
