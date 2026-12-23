@@ -110,7 +110,6 @@ impl ConfigNode {
             "host-name"
                 | "description"
                 | "vlan-id"
-                | "vlan-range"
                 | "l3-interface"
                 | "interface-mode"
                 | "port-mode"
@@ -133,7 +132,6 @@ impl ConfigNode {
                 | "virtual-address"
                 | "priority"
                 | "route-distinguisher"
-                | "vrf-target"
                 | "802.3ad"
                 | "input"
                 | "output"
@@ -191,17 +189,17 @@ impl ConfigNode {
     ) -> Option<Vec<Vec<String>>> {
         let mut slices: Vec<&[String]> = Vec::new();
         let mut start: Option<usize> = None;
-        let mut in_bracket = false;
+        let mut bracket_depth = 0usize;
         for (idx, tok) in tail.iter().enumerate() {
             if tok == "[" {
-                in_bracket = true;
+                bracket_depth += 1;
                 continue;
             }
             if tok == "]" {
-                in_bracket = false;
+                bracket_depth = bracket_depth.saturating_sub(1);
                 continue;
             }
-            if !in_bracket && attr_keys.contains(&tok.as_str()) {
+            if bracket_depth == 0 && attr_keys.contains(&tok.as_str()) {
                 if let Some(prev) = start {
                     if idx > prev {
                         slices.push(&tail[prev..idx]);
@@ -232,26 +230,74 @@ impl ConfigNode {
         }
     }
 
-    fn split_compound_set_tokens(tokens: &[String]) -> Option<Vec<Vec<String>>> {
-        if let Some(m_idx) = tokens.iter().position(|t| t == "match") {
-            if tokens.first().map(String::as_str) == Some("security") && m_idx + 2 < tokens.len()
-            {
-                if let Some(parts) = Self::split_attr_tail(
-                    &tokens[..=m_idx],
-                    &tokens[m_idx + 1..],
-                    &[
-                        "source-address",
-                        "destination-address",
-                        "application",
-                        "source-port",
-                        "destination-port",
-                        "protocol",
-                        "from-zone",
-                        "to-zone",
-                    ],
-                ) {
-                    return Some(parts);
+    fn find_structural_security_match(tokens: &[String]) -> Option<usize> {
+        if tokens.first().map(String::as_str) != Some("security") {
+            return None;
+        }
+        // security policies from-zone <z1> to-zone <z2> policy <p> match ...
+        if tokens.len() > 10
+            && tokens[1] == "policies"
+            && tokens[2] == "from-zone"
+            && tokens[4] == "to-zone"
+            && tokens[6] == "policy"
+            && tokens[8] == "match"
+        {
+            return Some(8);
+        }
+        // security policies global policy <p> match ...
+        if tokens.len() > 7
+            && tokens[1] == "policies"
+            && tokens[2] == "global"
+            && tokens[3] == "policy"
+            && tokens[5] == "match"
+        {
+            return Some(5);
+        }
+        // security nat (source|destination|static) rule-set <rs> rule <r> match ...
+        if tokens.len() > 9
+            && tokens[1] == "nat"
+            && matches!(tokens[2].as_str(), "source" | "destination" | "static")
+            && tokens[3] == "rule-set"
+            && tokens[5] == "rule"
+            && tokens[7] == "match"
+        {
+            return Some(7);
+        }
+        None
+    }
+
+    fn find_matching_bracket(tokens: &[String], open_idx: usize) -> usize {
+        let mut depth = 0usize;
+        for (j, t) in tokens.iter().enumerate().skip(open_idx) {
+            if t == "[" {
+                depth += 1;
+            } else if t == "]" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return j;
                 }
+            }
+        }
+        tokens.len()
+    }
+
+    fn split_compound_set_tokens(tokens: &[String]) -> Option<Vec<Vec<String>>> {
+        if let Some(m_idx) = Self::find_structural_security_match(tokens) {
+            if let Some(parts) = Self::split_attr_tail(
+                &tokens[..=m_idx],
+                &tokens[m_idx + 1..],
+                &[
+                    "source-address",
+                    "destination-address",
+                    "application",
+                    "source-port",
+                    "destination-port",
+                    "protocol",
+                    "from-zone",
+                    "to-zone",
+                ],
+            ) {
+                return Some(parts);
             }
         }
         if tokens.first().map(String::as_str) == Some("applications")
@@ -292,6 +338,47 @@ impl ConfigNode {
         let mut cur = self;
         for (i, tok) in tokens.iter().enumerate() {
             if tok == "[" {
+                let end = Self::find_matching_bracket(tokens, i);
+                let after_close = if end < tokens.len() { end + 1 } else { end };
+                let parent = if i > 0 { tokens[i - 1].as_str() } else { "" };
+                for elem in &tokens[i + 1..end] {
+                    if elem == "[" || elem == "]" {
+                        continue;
+                    }
+                    if after_close == tokens.len() {
+                        if matches!(parent, "mac-limit" | "interface-mac-limit")
+                            && elem.parse::<u32>().is_ok()
+                        {
+                            if cur
+                                .children
+                                .iter()
+                                .any(|(k, v)| k.parse::<u32>().is_ok() && v.has_protected_descendant())
+                            {
+                                return true;
+                            }
+                        } else if parent == "vrf-target" && elem != "import" && elem != "export" {
+                            if cur.children.iter().any(|(k, v)| {
+                                k != "import" && k != "export" && v.has_protected_descendant()
+                            }) {
+                                return true;
+                            }
+                        } else if Self::is_single_value_parent(parent)
+                            && cur.children.values().any(Self::has_protected_descendant)
+                        {
+                            return true;
+                        }
+                    }
+                    if let Some(child) = cur.children.get(elem) {
+                        if child.protected {
+                            return true;
+                        }
+                        if after_close < tokens.len()
+                            && child.would_clobber_protected(&tokens[after_close..])
+                        {
+                            return true;
+                        }
+                    }
+                }
                 return false;
             }
             if i + 1 == tokens.len() && i > 0 {
@@ -303,6 +390,14 @@ impl ConfigNode {
                         .children
                         .iter()
                         .any(|(k, v)| k.parse::<u32>().is_ok() && v.has_protected_descendant())
+                    {
+                        return true;
+                    }
+                } else if parent == "vrf-target" && tok != "import" && tok != "export" {
+                    if cur
+                        .children
+                        .iter()
+                        .any(|(k, v)| k != "import" && k != "export" && v.has_protected_descendant())
                     {
                         return true;
                     }
@@ -336,20 +431,29 @@ impl ConfigNode {
         let mut cur = self;
         for (i, tok) in tokens.iter().enumerate() {
             if tok == "[" {
-                let mut end = tokens.len();
-                for (j, t) in tokens.iter().enumerate().skip(i + 1) {
-                    if t == "]" {
-                        end = j;
-                        break;
-                    }
-                }
+                let end = Self::find_matching_bracket(tokens, i);
                 let after_close = if end < tokens.len() { end + 1 } else { end };
+                let parent = if i > 0 { tokens[i - 1].as_str() } else { "" };
                 for elem in &tokens[i + 1..end] {
                     if elem == "[" || elem == "]" {
                         continue;
                     }
                     if cur.children.get(elem).is_some_and(|c| c.protected) {
-                        continue;
+                        return;
+                    }
+                    if after_close == tokens.len() {
+                        if matches!(parent, "mac-limit" | "interface-mac-limit")
+                            && elem.parse::<u32>().is_ok()
+                        {
+                            cur.children.retain(|k, _| k.parse::<u32>().is_err());
+                            cur.child_order.retain(|k| k.parse::<u32>().is_err());
+                        } else if parent == "vrf-target" && elem != "import" && elem != "export" {
+                            cur.children.retain(|k, _| k == "import" || k == "export");
+                            cur.child_order.retain(|k| k == "import" || k == "export");
+                        } else if Self::is_single_value_parent(parent) {
+                            cur.children.clear();
+                            cur.child_order.clear();
+                        }
                     }
                     cur.ensure_child_order(elem);
                     let child = cur.children.entry(elem.clone()).or_default();
@@ -367,6 +471,10 @@ impl ConfigNode {
                     // Only overwrite sibling numeric limits so subtrees like `action shutdown` survive.
                     cur.children.retain(|k, _| k.parse::<u32>().is_err());
                     cur.child_order.retain(|k| k.parse::<u32>().is_err());
+                } else if parent == "vrf-target" && tok != "import" && tok != "export" {
+                    // Only overwrite sibling direct targets so `import`/`export` subtrees survive.
+                    cur.children.retain(|k, _| k == "import" || k == "export");
+                    cur.child_order.retain(|k| k == "import" || k == "export");
                 } else if Self::is_single_value_parent(parent) {
                     cur.children.clear();
                     cur.child_order.clear();
@@ -510,7 +618,10 @@ impl ConfigNode {
         if let Some(prot_key) = sub.find_protected_matching_key(old) {
             return Err(format!("error: statement '{prot_key}' is protected"));
         }
-        Ok(sub.replace_pattern_recursive(old, new))
+        let mut staged = sub.clone();
+        let count = staged.replace_pattern_recursive(old, new)?;
+        *sub = staged;
+        Ok(count)
     }
 
     fn find_protected_matching_key(&self, pat: &str) -> Option<String> {
@@ -525,7 +636,21 @@ impl ConfigNode {
         None
     }
 
-    fn replace_pattern_recursive(&mut self, old: &str, new: &str) -> usize {
+    fn has_protected_collision(dst: &ConfigNode, src: &ConfigNode) -> bool {
+        if dst.protected || src.protected {
+            return true;
+        }
+        for (k, v) in &src.children {
+            if let Some(existing) = dst.children.get(k) {
+                if Self::has_protected_collision(existing, v) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn replace_pattern_recursive(&mut self, old: &str, new: &str) -> Result<usize, String> {
         let mut count = 0usize;
         let ordered_keys: Vec<String> = self
             .ordered_children()
@@ -536,7 +661,7 @@ impl ConfigNode {
         let mut new_order = Vec::new();
         for key in ordered_keys {
             let mut child = self.children.remove(&key).unwrap();
-            count += child.replace_pattern_recursive(old, new);
+            count += child.replace_pattern_recursive(old, new)?;
             let updated_key = if key.contains(old) {
                 count += 1;
                 key.replace(old, new)
@@ -547,6 +672,9 @@ impl ConfigNode {
                 new_order.push(updated_key.clone());
             }
             if let Some(existing) = new_children.get_mut(&updated_key) {
+                if Self::has_protected_collision(existing, &child) {
+                    return Err(format!("error: statement '{updated_key}' is protected"));
+                }
                 Self::merge_nodes(existing, child);
             } else {
                 new_children.insert(updated_key, child);
@@ -554,7 +682,7 @@ impl ConfigNode {
         }
         self.children = new_children;
         self.child_order = new_order;
-        count
+        Ok(count)
     }
 
     fn has_matching_key_recursive(&self, pat: &str) -> bool {
@@ -567,11 +695,30 @@ impl ConfigNode {
     }
 
     fn merge_nodes(dst: &mut ConfigNode, src: ConfigNode) {
+        dst.active = dst.active && src.active;
+        dst.protected = dst.protected || src.protected;
+        if dst.annotation.is_none() {
+            dst.annotation = src.annotation.clone();
+        }
         for (k, v) in src.ordered_children() {
             dst.ensure_child_order(k);
             if let Some(existing) = dst.children.get_mut(k) {
                 Self::merge_nodes(existing, v.clone());
             } else {
+                dst.children.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    fn merge_group_defaults(dst: &mut ConfigNode, src: &ConfigNode) {
+        for (k, v) in src.ordered_children() {
+            if !v.active || k == "groups" || k == "apply-groups" {
+                continue;
+            }
+            if let Some(existing) = dst.children.get_mut(k) {
+                Self::merge_group_defaults(existing, v);
+            } else {
+                dst.ensure_child_order(k);
                 dst.children.insert(k.clone(), v.clone());
             }
         }
@@ -590,6 +737,9 @@ impl ConfigNode {
     }
 
     pub fn annotate(&mut self, path: &[String], text: String) -> bool {
+        if self.is_path_protected(path) {
+            return false;
+        }
         if let Some(node) = self.get_path_mut(path) {
             node.annotation = Some(text);
             true
@@ -622,6 +772,9 @@ impl ConfigNode {
         if dst == src {
             return Ok(());
         }
+        if dst.len() > src.len() && dst.starts_with(src) {
+            return Err("error: cannot rename statement into its own descendant".into());
+        }
         if self.is_path_or_descendant_protected(src) || self.is_path_or_descendant_protected(&dst) {
             return Err("error: statement is protected".into());
         }
@@ -629,8 +782,10 @@ impl ConfigNode {
             .get_path(src)
             .cloned()
             .ok_or_else(|| "warning: statement not found".to_string())?;
+        if !self.delete(src) {
+            return Err("error: failed to remove source statement".into());
+        }
         self.insert_path(&dst, cloned);
-        self.delete(src);
         Ok(())
     }
 
@@ -733,18 +888,33 @@ impl ConfigNode {
     }
 
     fn expand_apply_groups(node: &mut ConfigNode, groups: &ConfigNode) {
+        Self::expand_apply_groups_inner(node, groups, true, 0);
+    }
+
+    fn expand_apply_groups_inner(
+        node: &mut ConfigNode,
+        groups: &ConfigNode,
+        is_root: bool,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
         if let Some(ag) = node.children.get("apply-groups").filter(|n| n.active).cloned() {
             for (gname, gc) in ag.ordered_children() {
                 if !gc.active {
                     continue;
                 }
                 if let Some(gnode) = groups.children.get(gname).filter(|n| n.active) {
-                    Self::merge_nodes(node, gnode.clone());
+                    Self::merge_group_defaults(node, gnode);
                 }
             }
         }
-        for child in node.children.values_mut() {
-            Self::expand_apply_groups(child, groups);
+        for (k, child) in node.children.iter_mut() {
+            if is_root && k == "groups" {
+                continue;
+            }
+            Self::expand_apply_groups_inner(child, groups, false, depth + 1);
         }
     }
 
@@ -926,88 +1096,251 @@ impl JunosConfigState {
         Self::validate_node(&self.candidate, os_mode, is_switch)
     }
 
+    pub fn validate_node_for_kind(
+        node: &ConfigNode,
+        os_mode: SwitchOsMode,
+        kind: DeviceKind,
+    ) -> Result<(), String> {
+        let expanded_owned;
+        let effective = if let Some(groups) = node.children.get("groups").filter(|n| n.active) {
+            let mut e = node.clone();
+            ConfigNode::expand_apply_groups(&mut e, groups);
+            expanded_owned = e;
+            &expanded_owned
+        } else {
+            node
+        };
+        Self::validate_effective_node(effective, os_mode, kind.is_switch())?;
+        if kind == DeviceKind::L2Switch {
+            if let Some(ifs) = effective.children.get("interfaces").filter(|n| n.active) {
+                for svi in ["irb", "vlan"] {
+                    if ifs.children.get(svi).is_some_and(|n| n.active) {
+                        return Err(format!(
+                            "error: Layer-3 SVI '{svi}' is not supported on L2Switch"
+                        ));
+                    }
+                }
+            }
+            if let Some(vlans) = effective.children.get("vlans").filter(|n| n.active) {
+                for (vname, vnode) in vlans.ordered_children() {
+                    if vnode.active
+                        && vnode.children.get("l3-interface").is_some_and(|n| n.active)
+                    {
+                        return Err(format!(
+                            "error: 'l3-interface' on VLAN '{vname}' is not supported on L2Switch"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_node(
         node: &ConfigNode,
         os_mode: SwitchOsMode,
         is_switch: bool,
     ) -> Result<(), String> {
+        let expanded_owned;
+        let effective = if let Some(groups) = node.children.get("groups").filter(|n| n.active) {
+            let mut e = node.clone();
+            ConfigNode::expand_apply_groups(&mut e, groups);
+            expanded_owned = e;
+            &expanded_owned
+        } else {
+            node
+        };
+        Self::validate_effective_node(effective, os_mode, is_switch)
+    }
+
+    fn validate_effective_node(
+        node: &ConfigNode,
+        os_mode: SwitchOsMode,
+        is_switch: bool,
+    ) -> Result<(), String> {
         if is_switch {
-            let lines = node.render_active_set(&[]);
-            for line in &lines {
-                let trimmed = line.trim();
-                if !trimmed.starts_with("set ") {
-                    continue;
-                }
-                let toks: Vec<&str> = trimmed.split_whitespace().collect();
-                match os_mode {
-                    SwitchOsMode::Els => {
-                        if trimmed.contains("family ethernet-switching port-mode ") {
-                            return Err(
-                                "error: 'port-mode' is Legacy Non-ELS syntax; use 'interface-mode' in Modern ELS mode (or switch OS mode to Legacy Non-ELS)."
-                                    .into(),
-                            );
-                        }
-                        if trimmed.contains("family ethernet-switching native-vlan-id ") {
-                            return Err(
-                                "error: 'family ethernet-switching native-vlan-id' is Legacy Non-ELS syntax; use 'set interfaces <if> native-vlan-id <vid>' in Modern ELS mode."
-                                    .into(),
-                            );
-                        }
-                        if trimmed.contains("set interfaces vlan unit ")
-                            || trimmed.contains("l3-interface vlan.")
-                        {
+            match os_mode {
+                SwitchOsMode::Els => {
+                    if node
+                        .children
+                        .get("ethernet-switching-options")
+                        .is_some_and(|n| n.active)
+                    {
+                        return Err(
+                            "error: 'ethernet-switching-options' is Legacy Non-ELS syntax; not valid in Modern ELS mode."
+                                .into(),
+                        );
+                    }
+                    if node.children.get("poe").is_some_and(|n| n.active) {
+                        return Err(
+                            "error: 'poe' is Legacy Non-ELS syntax; not valid in Modern ELS mode."
+                                .into(),
+                        );
+                    }
+                    if let Some(ifs) = node.children.get("interfaces").filter(|n| n.active) {
+                        if ifs.children.get("vlan").is_some_and(|n| n.active) {
                             return Err(
                                 "error: 'vlan.<unit>' SVI is Legacy Non-ELS syntax; use 'irb.<unit>' in Modern ELS mode."
                                     .into(),
                             );
                         }
-                        if trimmed.starts_with("set ethernet-switching-options ") {
-                            return Err(
-                                "error: 'ethernet-switching-options' is Legacy Non-ELS syntax; not valid in Modern ELS mode."
-                                    .into(),
-                            );
-                        }
-                        if toks.len() >= 5
-                            && toks[0] == "set"
-                            && toks[1] == "vlans"
-                            && toks[3] == "interface"
-                        {
-                            return Err(
-                                "error: 'vlans <name> interface' is Legacy Non-ELS syntax; configure 'unit 0 family ethernet-switching vlan members' in Modern ELS mode."
-                                    .into(),
-                            );
+                        for (_, if_node) in ifs.ordered_children() {
+                            if !if_node.active {
+                                continue;
+                            }
+                            if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
+                                for (_, u_node) in units.ordered_children() {
+                                    if !u_node.active {
+                                        continue;
+                                    }
+                                    if let Some(eth) = u_node
+                                        .children
+                                        .get("family")
+                                        .filter(|n| n.active)
+                                        .and_then(|f| f.children.get("ethernet-switching"))
+                                        .filter(|n| n.active)
+                                    {
+                                        if eth.children.get("port-mode").is_some_and(|n| n.active) {
+                                            return Err(
+                                                "error: 'port-mode' is Legacy Non-ELS syntax; use 'interface-mode' in Modern ELS mode (or switch OS mode to Legacy Non-ELS)."
+                                                    .into(),
+                                            );
+                                        }
+                                        if eth
+                                            .children
+                                            .get("native-vlan-id")
+                                            .is_some_and(|n| n.active)
+                                        {
+                                            return Err(
+                                                "error: 'family ethernet-switching native-vlan-id' is Legacy Non-ELS syntax; use 'set interfaces <if> native-vlan-id <vid>' in Modern ELS mode."
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    SwitchOsMode::Legacy => {
-                        if trimmed.contains("family ethernet-switching interface-mode ") {
-                            return Err(
-                                "error: 'interface-mode' is Modern ELS syntax; use 'port-mode' in Legacy Non-ELS mode (or switch OS mode to Modern ELS)."
-                                    .into(),
-                            );
+                    if let Some(vlans) = node.children.get("vlans").filter(|n| n.active) {
+                        for (_, vnode) in vlans.ordered_children() {
+                            if !vnode.active {
+                                continue;
+                            }
+                            if vnode.children.get("interface").is_some_and(|n| n.active) {
+                                return Err(
+                                    "error: 'vlans <name> interface' is Legacy Non-ELS syntax; configure 'unit 0 family ethernet-switching vlan members' in Modern ELS mode."
+                                        .into(),
+                                );
+                            }
+                            if vnode
+                                .children
+                                .get("no-mac-learning")
+                                .is_some_and(|n| n.active)
+                            {
+                                return Err(
+                                    "error: 'vlans <name> no-mac-learning' is Legacy Non-ELS syntax; not valid in Modern ELS mode."
+                                        .into(),
+                                );
+                            }
+                            if vnode.children.get("vlan-range").is_some_and(|n| n.active) {
+                                return Err(
+                                    "error: 'vlans <name> vlan-range' is Legacy Non-ELS syntax; use 'vlan-id-list' in Modern ELS mode."
+                                        .into(),
+                                );
+                            }
+                            if let Some(l3_if) = vnode
+                                .children
+                                .get("l3-interface")
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                            {
+                                if l3_if.starts_with("vlan.") {
+                                    return Err(
+                                        "error: 'vlan.<unit>' SVI is Legacy Non-ELS syntax; use 'irb.<unit>' in Modern ELS mode."
+                                            .into(),
+                                    );
+                                }
+                            }
                         }
-                        if toks.len() >= 4
-                            && toks[0] == "set"
-                            && toks[1] == "interfaces"
-                            && toks[3] == "native-vlan-id"
-                        {
-                            return Err(
-                                "error: physical-level 'native-vlan-id' is Modern ELS syntax; use 'unit 0 family ethernet-switching native-vlan-id' in Legacy Non-ELS mode."
-                                    .into(),
-                            );
-                        }
-                        if trimmed.contains("set interfaces irb unit ")
-                            || trimmed.contains("l3-interface irb.")
-                        {
+                    }
+                }
+                SwitchOsMode::Legacy => {
+                    if node
+                        .children
+                        .get("switch-options")
+                        .is_some_and(|n| n.active)
+                    {
+                        return Err(
+                            "error: 'switch-options' is Modern ELS syntax; use 'ethernet-switching-options' in Legacy Non-ELS mode."
+                                .into(),
+                        );
+                    }
+                    if let Some(ifs) = node.children.get("interfaces").filter(|n| n.active) {
+                        if ifs.children.get("irb").is_some_and(|n| n.active) {
                             return Err(
                                 "error: 'irb.<unit>' SVI is Modern ELS syntax; use 'vlan.<unit>' in Legacy Non-ELS mode."
                                     .into(),
                             );
                         }
-                        if trimmed.starts_with("set switch-options ") {
-                            return Err(
-                                "error: 'switch-options' is Modern ELS syntax; use 'ethernet-switching-options' in Legacy Non-ELS mode."
-                                    .into(),
-                            );
+                        for (_, if_node) in ifs.ordered_children() {
+                            if !if_node.active {
+                                continue;
+                            }
+                            if if_node
+                                .children
+                                .get("native-vlan-id")
+                                .is_some_and(|n| n.active)
+                            {
+                                return Err(
+                                    "error: physical-level 'native-vlan-id' is Modern ELS syntax; use 'unit 0 family ethernet-switching native-vlan-id' in Legacy Non-ELS mode."
+                                        .into(),
+                                );
+                            }
+                            if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
+                                for (_, u_node) in units.ordered_children() {
+                                    if !u_node.active {
+                                        continue;
+                                    }
+                                    if let Some(eth) = u_node
+                                        .children
+                                        .get("family")
+                                        .filter(|n| n.active)
+                                        .and_then(|f| f.children.get("ethernet-switching"))
+                                        .filter(|n| n.active)
+                                    {
+                                        if eth
+                                            .children
+                                            .get("interface-mode")
+                                            .is_some_and(|n| n.active)
+                                        {
+                                            return Err(
+                                                "error: 'interface-mode' is Modern ELS syntax; use 'port-mode' in Legacy Non-ELS mode (or switch OS mode to Modern ELS)."
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(vlans) = node.children.get("vlans").filter(|n| n.active) {
+                        for (_, vnode) in vlans.ordered_children() {
+                            if !vnode.active {
+                                continue;
+                            }
+                            if let Some(l3_if) = vnode
+                                .children
+                                .get("l3-interface")
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                            {
+                                if l3_if.starts_with("irb.") {
+                                    return Err(
+                                        "error: 'irb.<unit>' SVI is Modern ELS syntax; use 'vlan.<unit>' in Legacy Non-ELS mode."
+                                            .into(),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1199,7 +1532,15 @@ pub fn apply_junos_config(device: &mut Device) {
     let Some(junos) = device.junos.clone() else {
         return;
     };
-    let active = &junos.active;
+    let expanded_active;
+    let active = if let Some(groups) = junos.active.children.get("groups").filter(|n| n.active) {
+        let mut e = junos.active.clone();
+        ConfigNode::expand_apply_groups(&mut e, groups);
+        expanded_active = e;
+        &expanded_active
+    } else {
+        &junos.active
+    };
 
     // 1. system host-name
     if let Some(sys) = active
@@ -1273,19 +1614,40 @@ pub fn apply_junos_config(device: &mut Device) {
                 .children
                 .get("no-mac-learning")
                 .is_some_and(|n| n.active);
-            if let Some(vlist) = vnode
+            let description = vnode
                 .children
-                .get("vlan-id-list")
-                .or_else(|| vnode.children.get("vlan-range"))
+                .get("description")
                 .filter(|n| n.active)
-            {
-                for (tok, vc) in &vlist.children {
-                    if !vc.active {
-                        continue;
-                    }
-                    if let Some((a, b)) = tok.split_once('-') {
-                        if let (Ok(s), Ok(e)) = (a.parse::<u16>(), b.parse::<u16>()) {
-                            for vid in s..=e.min(4094) {
+                .and_then(first_active_key)
+                .cloned()
+                .unwrap_or_default();
+            for list_key in ["vlan-id-list", "vlan-range"] {
+                if let Some(vlist) = vnode.children.get(list_key).filter(|n| n.active) {
+                    for (tok, vc) in vlist.ordered_children() {
+                        if !vc.active {
+                            continue;
+                        }
+                        if let Some((a, b)) = tok.split_once('-') {
+                            if let (Ok(s), Ok(e)) = (a.parse::<u16>(), b.parse::<u16>()) {
+                                if (1..=4094).contains(&s) && (1..=4094).contains(&e) && s <= e {
+                                    for vid in s..=e {
+                                        let name = format!("{vname}_{vid}");
+                                        vlan_name_to_id.insert(name.clone(), vid);
+                                        vlans.insert(
+                                            vid,
+                                            VlanConfig {
+                                                name,
+                                                vlan_id: vid,
+                                                l3_interface: None,
+                                                description: description.clone(),
+                                                no_mac_learning,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Ok(vid) = tok.parse::<u16>() {
+                            if (1..=4094).contains(&vid) {
                                 let name = format!("{vname}_{vid}");
                                 vlan_name_to_id.insert(name.clone(), vid);
                                 vlans.insert(
@@ -1294,25 +1656,12 @@ pub fn apply_junos_config(device: &mut Device) {
                                         name,
                                         vlan_id: vid,
                                         l3_interface: None,
-                                        description: String::new(),
+                                        description: description.clone(),
                                         no_mac_learning,
                                     },
                                 );
                             }
                         }
-                    } else if let Ok(vid) = tok.parse::<u16>() {
-                        let name = format!("{vname}_{vid}");
-                        vlan_name_to_id.insert(name.clone(), vid);
-                        vlans.insert(
-                            vid,
-                            VlanConfig {
-                                name,
-                                vlan_id: vid,
-                                l3_interface: None,
-                                description: String::new(),
-                                no_mac_learning,
-                            },
-                        );
                     }
                 }
             }
@@ -1322,6 +1671,7 @@ pub fn apply_junos_config(device: &mut Device) {
                 .filter(|n| n.active)
                 .and_then(first_active_key)
                 .and_then(|s| s.parse::<u16>().ok())
+                .filter(|&v| (1..=4094).contains(&v))
                 .or_else(|| if vname == "default" { Some(1) } else { None });
             if let Some(vlan_id) = vid {
                 let l3_interface = vnode
@@ -1330,13 +1680,6 @@ pub fn apply_junos_config(device: &mut Device) {
                     .filter(|n| n.active)
                     .and_then(first_active_key)
                     .cloned();
-                let description = vnode
-                    .children
-                    .get("description")
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                    .cloned()
-                    .unwrap_or_default();
                 if let Some(if_node) = vnode.children.get("interface").filter(|n| n.active) {
                     for (if_spec, child) in &if_node.children {
                         if !child.active {
@@ -1392,6 +1735,9 @@ pub fn apply_junos_config(device: &mut Device) {
 
             // SVI: irb unit X (ELS) or vlan unit X (Legacy) or st0 tunnel unit X
             if if_name == "irb" || if_name == "vlan" || if_name == "st0" {
+                if device.kind == DeviceKind::L2Switch && (if_name == "irb" || if_name == "vlan") {
+                    continue;
+                }
                 if let Some(unit_node) = if_node.children.get("unit").filter(|n| n.active) {
                     for (unit_str, u_node) in &unit_node.children {
                         if !u_node.active {
@@ -1425,13 +1771,16 @@ pub fn apply_junos_config(device: &mut Device) {
                 continue;
             }
 
-            // Ensure configured `aeX` exists even if chassis aggregated-devices wasn't explicitly set
+            // Create `aeX` only for numeric indices within range (avoid non-numeric MAC collision with ae0)
             if if_name.starts_with("ae") && !device.interfaces.contains_key(if_name) {
-                let idx = if_name[2..].parse::<usize>().unwrap_or(0);
-                let mut ae =
-                    Interface::new_logical(if_name, MacAddr::for_interface(device.id, 100 + idx));
-                ae.link_up = false;
-                device.interfaces.insert(if_name.clone(), ae);
+                if let Ok(idx) = if_name[2..].parse::<usize>() {
+                    if idx < 16 {
+                        let mut ae =
+                            Interface::new_logical(if_name, MacAddr::for_interface(device.id, 100 + idx));
+                        ae.link_up = false;
+                        device.interfaces.insert(if_name.clone(), ae);
+                    }
+                }
             }
 
             // Physical / lo0 / aeX interface
@@ -1440,6 +1789,15 @@ pub fn apply_junos_config(device: &mut Device) {
             };
             if if_node.children.get("disable").is_some_and(|n| n.active) {
                 iface.admin_up = false;
+            }
+            if let Some(mac_val) = if_node
+                .children
+                .get("mac")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+                .and_then(|s| s.parse::<MacAddr>().ok())
+            {
+                iface.mac = mac_val;
             }
             if let Some(desc_node) = if_node.children.get("description").filter(|n| n.active) {
                 if let Some(d) = first_active_key(desc_node) {
@@ -1495,6 +1853,11 @@ pub fn apply_junos_config(device: &mut Device) {
                 .filter(|n| n.active)
                 .and_then(first_active_key)
                 .and_then(|s| resolve_vlan_token(s, &vlan_name_to_id));
+            let has_vlan_tagging = if_node.children.get("vlan-tagging").is_some_and(|n| n.active)
+                || if_node
+                    .children
+                    .get("flexible-vlan-tagging")
+                    .is_some_and(|n| n.active);
 
             if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
                 let mut router_subifs: Vec<(String, Interface)> = Vec::new();
@@ -1502,6 +1865,13 @@ pub fn apply_junos_config(device: &mut Device) {
                     if !u_node.active {
                         continue;
                     }
+                    let explicit_vid = u_node
+                        .children
+                        .get("vlan-id")
+                        .filter(|n| n.active)
+                        .and_then(first_active_key)
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .filter(|&v| (1..=4094).contains(&v));
                     if unit_id == "0" {
                         if u_node.children.get("disable").is_some_and(|n| n.active) {
                             iface.admin_up = false;
@@ -1520,95 +1890,99 @@ pub fn apply_junos_config(device: &mut Device) {
                                 iface.description = desc.clone();
                             }
                         }
-                    }
-                    let Some(fam) = u_node.children.get("family").filter(|n| n.active) else {
-                        continue;
-                    };
-
-                    if let Some(eth_sw) = fam
-                        .children
-                        .get("ethernet-switching")
-                        .filter(|n| n.active)
-                    {
-                        eth_sw_configured.insert(if_name.clone());
-                        let is_trunk = eth_sw
+                        if has_vlan_tagging {
+                            if let Some(v) = explicit_vid {
+                                iface.port_mode = SwitchPortMode::Access { vlan_id: v };
+                            }
+                        }
+                        let Some(fam) = u_node.children.get("family").filter(|n| n.active) else {
+                            continue;
+                        };
+                        if let Some(eth_sw) = fam
                             .children
-                            .get("interface-mode")
-                            .or_else(|| eth_sw.children.get("port-mode"))
+                            .get("ethernet-switching")
                             .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .is_some_and(|m| m == "trunk");
+                        {
+                            eth_sw_configured.insert(if_name.clone());
+                            let is_trunk = eth_sw
+                                .children
+                                .get("interface-mode")
+                                .or_else(|| eth_sw.children.get("port-mode"))
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                                .is_some_and(|m| m == "trunk");
 
-                        let mut member_vids = Vec::new();
-                        if let Some(vlan_n) = eth_sw.children.get("vlan").filter(|n| n.active) {
-                            if let Some(members) =
-                                vlan_n.children.get("members").filter(|n| n.active)
-                            {
-                                for (tok, m_node) in &members.children {
-                                    if !m_node.active || tok == "[" || tok == "]" {
-                                        continue;
-                                    }
-                                    if tok == "all" {
-                                        for &v in device.vlans.keys() {
+                            let mut member_vids = Vec::new();
+                            if let Some(vlan_n) = eth_sw.children.get("vlan").filter(|n| n.active) {
+                                if let Some(members) =
+                                    vlan_n.children.get("members").filter(|n| n.active)
+                                {
+                                    for (tok, m_node) in &members.children {
+                                        if !m_node.active || tok == "[" || tok == "]" {
+                                            continue;
+                                        }
+                                        if tok == "all" {
+                                            for &v in device.vlans.keys() {
+                                                if !member_vids.contains(&v) {
+                                                    member_vids.push(v);
+                                                }
+                                            }
+                                        } else if let Some(v) =
+                                            resolve_vlan_token(tok, &vlan_name_to_id)
+                                        {
                                             if !member_vids.contains(&v) {
                                                 member_vids.push(v);
                                             }
                                         }
-                                    } else if let Some(v) =
-                                        resolve_vlan_token(tok, &vlan_name_to_id)
-                                    {
-                                        if !member_vids.contains(&v) {
-                                            member_vids.push(v);
-                                        }
                                     }
                                 }
                             }
-                        }
-                        if let Some(bound) = vlan_if_bindings.get(if_name) {
-                            for &v in bound {
-                                if !member_vids.contains(&v) {
-                                    member_vids.push(v);
+                            if let Some(bound) = vlan_if_bindings.get(if_name) {
+                                for &v in bound {
+                                    if !member_vids.contains(&v) {
+                                        member_vids.push(v);
+                                    }
                                 }
                             }
-                        }
-                        if member_vids.is_empty() {
-                            member_vids.push(1);
-                        }
-                        let fam_native = eth_sw
-                            .children
-                            .get("native-vlan-id")
-                            .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|s| resolve_vlan_token(s, &vlan_name_to_id));
+                            if member_vids.is_empty() {
+                                member_vids.push(1);
+                            }
+                            let fam_native = eth_sw
+                                .children
+                                .get("native-vlan-id")
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                                .and_then(|s| resolve_vlan_token(s, &vlan_name_to_id));
 
-                        if is_trunk {
-                            iface.port_mode = SwitchPortMode::Trunk {
-                                allowed_vlans: member_vids,
-                                native_vlan: phys_native_vid.or(fam_native),
-                            };
-                        } else {
-                            iface.port_mode = SwitchPortMode::Access {
-                                vlan_id: member_vids[0],
-                            };
+                            if is_trunk {
+                                iface.port_mode = SwitchPortMode::Trunk {
+                                    allowed_vlans: member_vids,
+                                    native_vlan: phys_native_vid.or(fam_native),
+                                };
+                            } else {
+                                iface.port_mode = SwitchPortMode::Access {
+                                    vlan_id: member_vids[0],
+                                };
+                            }
                         }
-                    }
 
-                    let has_inet = fam.children.get("inet").is_some_and(|n| n.active);
-                    let has_inet6 = fam.children.get("inet6").is_some_and(|n| n.active);
-                    if has_inet || has_inet6 {
-                        let ips4 = if has_inet {
-                            parse_unit_ipv4(u_node)
-                        } else {
-                            Vec::new()
-                        };
-                        let ips6 = if has_inet6 {
-                            parse_unit_ipv6(u_node)
-                        } else {
-                            Vec::new()
-                        };
-                        let (fi4, fo4, fi6, fo6) = parse_unit_filters(u_node);
-                        if unit_id == "0" {
-                            iface.port_mode = SwitchPortMode::Routed;
+                        let has_inet = fam.children.get("inet").is_some_and(|n| n.active);
+                        let has_inet6 = fam.children.get("inet6").is_some_and(|n| n.active);
+                        if has_inet || has_inet6 {
+                            let ips4 = if has_inet {
+                                parse_unit_ipv4(u_node)
+                            } else {
+                                Vec::new()
+                            };
+                            let ips6 = if has_inet6 {
+                                parse_unit_ipv6(u_node)
+                            } else {
+                                Vec::new()
+                            };
+                            let (fi4, fo4, fi6, fo6) = parse_unit_filters(u_node);
+                            if !(has_vlan_tagging && explicit_vid.is_some()) {
+                                iface.port_mode = SwitchPortMode::Routed;
+                            }
                             iface.ipv4.extend(ips4);
                             iface.ipv6.extend(ips6);
                             iface.filter_input = fi4;
@@ -1616,41 +1990,55 @@ pub fn apply_junos_config(device: &mut Device) {
                             iface.filter_input_v6 = fi6;
                             iface.filter_output_v6 = fo6;
                             vrrp_groups.extend(parse_unit_vrrp(u_node, if_name));
-                        } else {
-                            // Router-on-a-stick sub-interface (e.g. ge-0/0/0.10)
-                            let sub_name = format!("{if_name}.{unit_id}");
-                            let vid = u_node
-                                .children
-                                .get("vlan-id")
-                                .filter(|n| n.active)
-                                .and_then(first_active_key)
-                                .and_then(|s| s.parse::<u16>().ok())
-                                .or_else(|| unit_id.parse::<u16>().ok());
-                            let mut sub = Interface::new_logical(&sub_name, iface.mac);
-                            sub.admin_up = !u_node.children.get("disable").is_some_and(|n| n.active);
-                            sub.proxy_arp = u_node.children.get("proxy-arp").is_some_and(|n| n.active);
-                            if let Some(desc) = u_node
-                                .children
-                                .get("description")
-                                .filter(|n| n.active)
-                                .and_then(first_active_key)
-                            {
-                                sub.description = desc.clone();
-                            }
-                            sub.ipv4 = ips4;
-                            sub.ipv6 = ips6;
-                            sub.filter_input = fi4;
-                            sub.filter_output = fo4;
-                            sub.filter_input_v6 = fi6;
-                            sub.filter_output_v6 = fo6;
-                            if if_name == "lo0" {
-                                sub.port_mode = SwitchPortMode::Routed;
-                            } else if let Some(v) = vid {
-                                sub.port_mode = SwitchPortMode::Access { vlan_id: v };
-                            }
-                            vrrp_groups.extend(parse_unit_vrrp(u_node, &sub_name));
-                            router_subifs.push((sub_name, sub));
                         }
+                    } else {
+                        // Non-0 sub-interface (keep even without inet/inet6)
+                        let sub_name = format!("{if_name}.{unit_id}");
+                        let vid = if if_name == "lo0" {
+                            None
+                        } else {
+                            explicit_vid.or_else(|| {
+                                unit_id
+                                    .parse::<u16>()
+                                    .ok()
+                                    .filter(|&v| (1..=4094).contains(&v))
+                            })
+                        };
+                        let mut sub = Interface::new_logical(&sub_name, iface.mac);
+                        sub.admin_up = !u_node.children.get("disable").is_some_and(|n| n.active);
+                        sub.proxy_arp = u_node.children.get("proxy-arp").is_some_and(|n| n.active);
+                        if let Some(desc) = u_node
+                            .children
+                            .get("description")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                        {
+                            sub.description = desc.clone();
+                        }
+                        if let Some(fam) = u_node.children.get("family").filter(|n| n.active) {
+                            let has_inet = fam.children.get("inet").is_some_and(|n| n.active);
+                            let has_inet6 = fam.children.get("inet6").is_some_and(|n| n.active);
+                            if has_inet {
+                                sub.ipv4 = parse_unit_ipv4(u_node);
+                            }
+                            if has_inet6 {
+                                sub.ipv6 = parse_unit_ipv6(u_node);
+                            }
+                            if has_inet || has_inet6 {
+                                let (fi4, fo4, fi6, fo6) = parse_unit_filters(u_node);
+                                sub.filter_input = fi4;
+                                sub.filter_output = fo4;
+                                sub.filter_input_v6 = fi6;
+                                sub.filter_output_v6 = fo6;
+                                vrrp_groups.extend(parse_unit_vrrp(u_node, &sub_name));
+                            }
+                        }
+                        if if_name == "lo0" {
+                            sub.port_mode = SwitchPortMode::Routed;
+                        } else if let Some(v) = vid {
+                            sub.port_mode = SwitchPortMode::Access { vlan_id: v };
+                        }
+                        router_subifs.push((sub_name, sub));
                     }
                 }
                 for (sname, sub) in router_subifs {
@@ -1761,21 +2149,31 @@ pub fn apply_junos_config(device: &mut Device) {
             let mut rt_imp = Vec::new();
             let mut rt_exp = Vec::new();
             if let Some(vt) = rnode.children.get("vrf-target").filter(|n| n.active) {
-                for (k, c) in &vt.children {
+                let mut shared = Vec::new();
+                for (k, c) in vt.ordered_children() {
                     if c.active && k != "import" && k != "export" {
-                        rt_imp.push(k.clone());
-                        rt_exp.push(k.clone());
+                        shared.push(k.clone());
                     }
                 }
                 if let Some(imp) = vt.children.get("import").filter(|n| n.active) {
-                    if let Some(t) = first_active_key(imp) {
-                        rt_imp.push(t.clone());
+                    for (k, c) in imp.ordered_children() {
+                        if c.active {
+                            rt_imp.push(k.clone());
+                        }
                     }
                 }
+                if rt_imp.is_empty() {
+                    rt_imp.extend(shared.iter().cloned());
+                }
                 if let Some(exp) = vt.children.get("export").filter(|n| n.active) {
-                    if let Some(t) = first_active_key(exp) {
-                        rt_exp.push(t.clone());
+                    for (k, c) in exp.ordered_children() {
+                        if c.active {
+                            rt_exp.push(k.clone());
+                        }
                     }
+                }
+                if rt_exp.is_empty() {
+                    rt_exp.extend(shared);
                 }
             }
             let ri_static = rnode
@@ -1841,7 +2239,13 @@ pub fn apply_junos_config(device: &mut Device) {
 
     // 8. Parse Port Security & 802.1X & DHCP server/relay & PoE
     device.port_security = parse_port_security(active);
-    device.dot1x_ports = parse_dot1x_ports(active);
+    let mut new_dot1x = parse_dot1x_ports(active);
+    for (phys, st) in &mut new_dot1x {
+        if let Some(prev) = device.dot1x_ports.get(phys) {
+            st.authenticated_macs = prev.authenticated_macs.clone();
+        }
+    }
+    device.dot1x_ports = new_dot1x;
     device.junos_dhcp_pools = parse_junos_dhcp_pools(active);
     device.dhcp_relay = parse_dhcp_relay(active);
 
@@ -2000,6 +2404,31 @@ fn parse_static_routes_v6_from_node(st: &ConfigNode) -> Vec<StaticRouteV6> {
                 preference: pref,
             });
         }
+        if let Some(qnh_node) = rnode
+            .children
+            .get("qualified-next-hop")
+            .filter(|n| n.active)
+        {
+            for (ip_str, qnode) in qnh_node.ordered_children() {
+                if !qnode.active {
+                    continue;
+                }
+                if let Ok(ip) = ip_str.parse::<Ipv6Addr>() {
+                    let qpref = qnode
+                        .children
+                        .get("preference")
+                        .filter(|n| n.active)
+                        .and_then(first_active_key)
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(5);
+                    routes.push(StaticRouteV6 {
+                        prefix,
+                        next_hop: RouteNextHopV6::Ip(ip),
+                        preference: qpref,
+                    });
+                }
+            }
+        }
     }
     routes
 }
@@ -2094,6 +2523,9 @@ fn parse_unit_vrrp(unit_node: &ConfigNode, if_name: &str) -> Vec<VrrpGroupState>
             let Ok(gid) = gid_str.parse::<u8>() else {
                 continue;
             };
+            if gid == 0 {
+                continue;
+            }
             let Some(vip) = gnode
                 .children
                 .get("virtual-address")
@@ -2109,6 +2541,7 @@ fn parse_unit_vrrp(unit_node: &ConfigNode, if_name: &str) -> Vec<VrrpGroupState>
                 .filter(|n| n.active)
                 .and_then(first_active_key)
                 .and_then(|s| s.parse::<u8>().ok())
+                .filter(|&p| (1..=254).contains(&p))
                 .unwrap_or(100);
             out.push(VrrpGroupState {
                 interface: if_name.to_string(),
@@ -2124,6 +2557,23 @@ fn parse_unit_vrrp(unit_node: &ConfigNode, if_name: &str) -> Vec<VrrpGroupState>
     out
 }
 
+fn collect_allowed_macs(inode: &ConfigNode) -> BTreeSet<MacAddr> {
+    let mut allowed_macs = BTreeSet::new();
+    for key in ["static-mac", "allowed-mac"] {
+        if let Some(sm) = inode.children.get(key).filter(|n| n.active) {
+            for (mac_s, mc) in sm.ordered_children() {
+                if !mc.active {
+                    continue;
+                }
+                if let Ok(mac) = mac_s.parse::<MacAddr>() {
+                    allowed_macs.insert(mac);
+                }
+            }
+        }
+    }
+    allowed_macs
+}
+
 fn parse_port_security(active: &ConfigNode) -> BTreeMap<String, PortSecurityConfig> {
     let mut map = BTreeMap::new();
     // Legacy: `ethernet-switching-options secure-access-port interface <if> mac-limit <n>`
@@ -2135,47 +2585,34 @@ fn parse_port_security(active: &ConfigNode) -> BTreeMap<String, PortSecurityConf
         ])
         .filter(|n| n.active)
     {
-        for (if_spec, inode) in &ifs.children {
+        for (if_spec, inode) in ifs.ordered_children() {
             if !inode.active {
                 continue;
             }
             let phys = if_spec.split('.').next().unwrap_or(if_spec).to_string();
-            let mac_limit = inode
-                .children
-                .get("mac-limit")
-                .filter(|n| n.active)
-                .and_then(first_active_key)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
+            let lim_node = inode.children.get("mac-limit").filter(|n| n.active);
+            let lim = lim_node.and_then(|n| {
+                n.ordered_children()
+                    .into_iter()
+                    .find(|(k, c)| c.active && k.parse::<usize>().is_ok())
+                    .and_then(|(k, _)| k.parse::<usize>().ok())
+            });
             let shutdown_on_violation = inode
                 .get_path(&["mac-limit".into(), "action".into(), "shutdown".into()])
                 .is_some_and(|n| n.active);
             let static_macs = BTreeMap::new();
-            let mut allowed_macs = BTreeSet::new();
-            if let Some(sm) = inode
-                .children
-                .get("static-mac")
-                .or_else(|| inode.children.get("allowed-mac"))
-                .filter(|n| n.active)
-            {
-                for (mac_s, mc) in &sm.children {
-                    if !mc.active {
-                        continue;
-                    }
-                    if let Ok(mac) = mac_s.parse::<MacAddr>() {
-                        allowed_macs.insert(mac);
-                    }
-                }
+            let allowed_macs = collect_allowed_macs(inode);
+            if lim.is_some() || shutdown_on_violation || !allowed_macs.is_empty() {
+                map.insert(
+                    phys,
+                    PortSecurityConfig {
+                        mac_limit: lim.unwrap_or(0),
+                        shutdown_on_violation,
+                        static_macs,
+                        allowed_macs,
+                    },
+                );
             }
-            map.insert(
-                phys,
-                PortSecurityConfig {
-                    mac_limit,
-                    shutdown_on_violation,
-                    static_macs,
-                    allowed_macs,
-                },
-            );
         }
     }
     // ELS: `switch-options interface <if> interface-mac-limit <n> [packet-action shutdown]`
@@ -2183,32 +2620,32 @@ fn parse_port_security(active: &ConfigNode) -> BTreeMap<String, PortSecurityConf
         .get_path(&["switch-options".into(), "interface".into()])
         .filter(|n| n.active)
     {
-        for (if_spec, inode) in &ifs.children {
+        for (if_spec, inode) in ifs.ordered_children() {
             if !inode.active {
                 continue;
             }
             let phys = if_spec.split('.').next().unwrap_or(if_spec).to_string();
             let iml_node = inode.children.get("interface-mac-limit").filter(|n| n.active);
-            let lim = iml_node
-                .and_then(|n| {
-                    n.children
-                        .iter()
-                        .find(|(k, c)| c.active && k.parse::<usize>().is_ok())
-                        .and_then(|(k, _)| k.parse::<usize>().ok())
-                });
+            let lim = iml_node.and_then(|n| {
+                n.ordered_children()
+                    .into_iter()
+                    .find(|(k, c)| c.active && k.parse::<usize>().is_ok())
+                    .and_then(|(k, _)| k.parse::<usize>().ok())
+            });
             let shutdown_on_violation = iml_node
                 .and_then(|n| n.children.get("packet-action"))
                 .or_else(|| inode.children.get("packet-action"))
                 .filter(|n| n.active)
                 .is_some_and(|n| n.children.get("shutdown").is_some_and(|s| s.active));
-            if lim.is_some() || shutdown_on_violation {
+            let allowed_macs = collect_allowed_macs(inode);
+            if lim.is_some() || shutdown_on_violation || !allowed_macs.is_empty() {
                 map.insert(
                     phys,
                     PortSecurityConfig {
-                        mac_limit: lim.unwrap_or(1),
+                        mac_limit: lim.unwrap_or(0),
                         shutdown_on_violation,
                         static_macs: BTreeMap::new(),
-                        allowed_macs: BTreeSet::new(),
+                        allowed_macs,
                     },
                 );
             }
@@ -2246,6 +2683,19 @@ fn parse_dot1x_ports(active: &ConfigNode) -> BTreeMap<String, Dot1xPortState> {
     out
 }
 
+fn default_dhcp_range(network: Ipv4Cidr) -> (Ipv4Addr, Ipv4Addr) {
+    let base = network.network_u32();
+    let bcast = u32::from(network.broadcast());
+    if network.prefix_len >= 31 {
+        return (Ipv4Addr::from(base), Ipv4Addr::from(bcast));
+    }
+    let first_host = base.saturating_add(1);
+    let last_host = bcast.saturating_sub(1);
+    let low = base.saturating_add(10).clamp(first_host, last_host);
+    let high = base.saturating_add(200).clamp(low, last_host);
+    (Ipv4Addr::from(low), Ipv4Addr::from(high))
+}
+
 fn parse_junos_dhcp_pools(active: &ConfigNode) -> Vec<JunosDhcpPool> {
     let mut pools = Vec::new();
     let Some(pnode_root) = active
@@ -2254,7 +2704,7 @@ fn parse_junos_dhcp_pools(active: &ConfigNode) -> Vec<JunosDhcpPool> {
     else {
         return pools;
     };
-    for (pname, pnode) in &pnode_root.children {
+    for (pname, pnode) in pnode_root.ordered_children() {
         if !pnode.active {
             continue;
         }
@@ -2276,10 +2726,9 @@ fn parse_junos_dhcp_pools(active: &ConfigNode) -> Vec<JunosDhcpPool> {
         else {
             continue;
         };
-        let mut low = Ipv4Addr::from(network.network_u32() + 10);
-        let mut high = Ipv4Addr::from(network.network_u32() + 200);
+        let (mut low, mut high) = default_dhcp_range(network);
         if let Some(range) = inet.children.get("range").filter(|n| n.active) {
-            if let Some(rnode) = range.children.values().find(|n| n.active) {
+            if let Some((_, rnode)) = range.ordered_children().into_iter().find(|(_, n)| n.active) {
                 if let Some(l) = rnode
                     .children
                     .get("low")
@@ -2325,15 +2774,14 @@ fn parse_junos_dhcp_pools(active: &ConfigNode) -> Vec<JunosDhcpPool> {
         .get_path(&["system".into(), "services".into(), "dhcp".into(), "pool".into()])
         .filter(|n| n.active)
     {
-        for (cidr_str, pnode) in &legacy_pools.children {
+        for (cidr_str, pnode) in legacy_pools.ordered_children() {
             if !pnode.active {
                 continue;
             }
             let Ok(network) = cidr_str.parse::<Ipv4Cidr>() else {
                 continue;
             };
-            let mut low = Ipv4Addr::from(network.network_u32() + 10);
-            let mut high = Ipv4Addr::from(network.network_u32() + 200);
+            let (mut low, mut high) = default_dhcp_range(network);
             if let Some(ar) = pnode.children.get("address-range").filter(|n| n.active) {
                 if let Some(l) = ar
                     .children
@@ -2383,24 +2831,59 @@ fn parse_dhcp_relay(active: &ConfigNode) -> Option<DhcpRelayConfig> {
     let relay = active
         .get_path(&["forwarding-options".into(), "dhcp-relay".into()])
         .filter(|n| n.active)?;
-    let mut server_ips = Vec::new();
+    let mut server_groups: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
     if let Some(sg) = relay.children.get("server-group").filter(|n| n.active) {
-        for gnode in sg.children.values().filter(|n| n.active) {
-            for (k, c) in &gnode.children {
+        for (gname, gnode) in sg.ordered_children() {
+            if !gnode.active {
+                continue;
+            }
+            let ips = server_groups.entry(gname.clone()).or_default();
+            for (k, c) in gnode.ordered_children() {
                 if !c.active {
                     continue;
                 }
                 if let Ok(ip) = k.parse::<Ipv4Addr>() {
-                    server_ips.push(ip);
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
                 }
             }
         }
     }
+    let relay_active_sg = relay
+        .children
+        .get("active-server-group")
+        .filter(|n| n.active);
+    let mut server_ips = Vec::new();
     let mut interfaces = Vec::new();
+    let mut saw_active_sg = false;
     if let Some(grps) = relay.children.get("group").filter(|n| n.active) {
-        for gnode in grps.children.values().filter(|n| n.active) {
+        for (_, gnode) in grps.ordered_children() {
+            if !gnode.active {
+                continue;
+            }
+            if let Some(active_sg_node) = gnode
+                .children
+                .get("active-server-group")
+                .filter(|n| n.active)
+                .or(relay_active_sg)
+            {
+                saw_active_sg = true;
+                for (sg_name, sgc) in active_sg_node.ordered_children() {
+                    if !sgc.active {
+                        continue;
+                    }
+                    if let Some(ips) = server_groups.get(sg_name) {
+                        for &ip in ips {
+                            if !server_ips.contains(&ip) {
+                                server_ips.push(ip);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(ifs) = gnode.children.get("interface").filter(|n| n.active) {
-                for (k, c) in &ifs.children {
+                for (k, c) in ifs.ordered_children() {
                     if !c.active {
                         continue;
                     }
@@ -2409,7 +2892,35 @@ fn parse_dhcp_relay(active: &ConfigNode) -> Option<DhcpRelayConfig> {
                     } else {
                         k.strip_suffix(".0").unwrap_or(k).to_string()
                     };
-                    interfaces.push(normalized);
+                    if !interfaces.contains(&normalized) {
+                        interfaces.push(normalized);
+                    }
+                }
+            }
+        }
+    }
+    if !saw_active_sg {
+        if let Some(active_sg_node) = relay_active_sg {
+            saw_active_sg = true;
+            for (sg_name, sgc) in active_sg_node.ordered_children() {
+                if !sgc.active {
+                    continue;
+                }
+                if let Some(ips) = server_groups.get(sg_name) {
+                    for &ip in ips {
+                        if !server_ips.contains(&ip) {
+                            server_ips.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !saw_active_sg {
+        for ips in server_groups.values() {
+            for &ip in ips {
+                if !server_ips.contains(&ip) {
+                    server_ips.push(ip);
                 }
             }
         }
@@ -2424,8 +2935,8 @@ fn parse_dhcp_relay(active: &ConfigNode) -> Option<DhcpRelayConfig> {
 }
 
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
-    node.children
-        .iter()
+    node.ordered_children()
+        .into_iter()
         .find(|(_, child)| child.active)
         .map(|(k, _)| k)
 }
@@ -2508,7 +3019,30 @@ fn translate_svi_token(tok: &str, target: SwitchOsMode) -> String {
     }
 }
 
-fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String]) -> ConfigNode {
+fn is_svi_ref_path(path: &[String]) -> bool {
+    let strs: Vec<&str> = path.iter().map(String::as_str).collect();
+    matches!(
+        strs.as_slice(),
+        ["vlans", _, "l3-interface"]
+            | ["forwarding-options", "dhcp-relay", "group", _, "interface"]
+            | ["routing-instances", _, "interface"]
+            | ["security", "zones", "security-zone", _, "interfaces"]
+            | ["protocols", .., "interface"]
+            | [.., "next-hop"]
+            | [.., "qualified-next-hop"]
+    )
+}
+
+fn insert_or_merge(parent: &mut ConfigNode, key: String, node: ConfigNode) {
+    parent.ensure_child_order(&key);
+    if let Some(existing) = parent.children.get_mut(&key) {
+        ConfigNode::merge_nodes(existing, node);
+    } else {
+        parent.children.insert(key, node);
+    }
+}
+
+fn migrate_config_node(node: &ConfigNode, target: SwitchOsMode, path: &[String]) -> ConfigNode {
     let mut out = ConfigNode {
         children: BTreeMap::new(),
         active: node.active,
@@ -2519,7 +3053,7 @@ fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String])
     for (k, child) in node.ordered_children() {
         let mut child_path = path.to_vec();
         child_path.push(k.clone());
-        let mut migrated = migrate_config_tree(child, target, &child_path);
+        let mut migrated = migrate_config_node(child, target, &child_path);
 
         let new_key = match (target, path) {
             (SwitchOsMode::Els, []) if k == "ethernet-switching-options" => {
@@ -2538,14 +3072,22 @@ fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String])
             {
                 "port-mode".to_string()
             }
-            _ => translate_svi_token(k, target),
+            (SwitchOsMode::Els, [p0, _]) if p0 == "vlans" && k == "vlan-range" => {
+                "vlan-id-list".to_string()
+            }
+            _ if is_svi_ref_path(path) => translate_svi_token(k, target),
+            _ => k.clone(),
         };
 
         // Handle physical vs ethernet-switching native-vlan-id relocation on `interfaces <if>`
         if child_path.len() == 2 && child_path[0] == "interfaces" {
             match target {
                 SwitchOsMode::Els => {
-                    if let Some(u0) = migrated.children.get_mut("unit").and_then(|u| u.children.get_mut("0")) {
+                    if let Some(u0) = migrated
+                        .children
+                        .get_mut("unit")
+                        .and_then(|u| u.children.get_mut("0"))
+                    {
                         if let Some(eth) = u0
                             .children
                             .get_mut("family")
@@ -2553,42 +3095,431 @@ fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String])
                         {
                             if let Some(nv) = eth.children.remove("native-vlan-id") {
                                 eth.child_order.retain(|x| x != "native-vlan-id");
-                                migrated.ensure_child_order("native-vlan-id");
-                                migrated.children.insert("native-vlan-id".to_string(), nv);
+                                insert_or_merge(&mut migrated, "native-vlan-id".to_string(), nv);
                             }
                         }
                     }
                 }
                 SwitchOsMode::Legacy => {
-                    if let Some(nv) = migrated.children.remove("native-vlan-id") {
-                        migrated.child_order.retain(|x| x != "native-vlan-id");
-                        migrated.ensure_child_order("unit");
-                        let uroot = migrated.children.entry("unit".into()).or_default();
-                        uroot.ensure_child_order("0");
-                        let u0 = uroot.children.entry("0".into()).or_default();
-                        u0.ensure_child_order("family");
-                        let fam = u0.children.entry("family".into()).or_default();
-                        fam.ensure_child_order("ethernet-switching");
-                        let eth = fam.children.entry("ethernet-switching".into()).or_default();
-                        eth.ensure_child_order("native-vlan-id");
-                        eth.children.insert("native-vlan-id".to_string(), nv);
+                    // Only relocate into `unit 0 family ethernet-switching` if it already exists.
+                    let has_eth_sw = migrated
+                        .get_path(&[
+                            "unit".into(),
+                            "0".into(),
+                            "family".into(),
+                            "ethernet-switching".into(),
+                        ])
+                        .is_some();
+                    if has_eth_sw {
+                        if let Some(nv) = migrated.children.remove("native-vlan-id") {
+                            migrated.child_order.retain(|x| x != "native-vlan-id");
+                            if let Some(eth) = migrated.get_path_mut(&[
+                                "unit".into(),
+                                "0".into(),
+                                "family".into(),
+                                "ethernet-switching".into(),
+                            ]) {
+                                insert_or_merge(eth, "native-vlan-id".to_string(), nv);
+                            }
+                        }
                     }
                 }
             }
         }
 
-        out.ensure_child_order(&new_key);
-        out.children.insert(new_key, migrated);
+        insert_or_merge(&mut out, new_key, migrated);
     }
     out
 }
 
-fn validate_active_semantics(root: &ConfigNode, _is_switch: bool) -> Result<(), String> {
-    // 1. Validate VLAN IDs (`1..=4094`) and collect defined VLAN names
+fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String]) -> ConfigNode {
+    let mut out = migrate_config_node(node, target, path);
+    if !path.is_empty() {
+        return out;
+    }
+
+    match target {
+        SwitchOsMode::Els => {
+            // 1. Port-security: `switch-options secure-access-port interface <if>` -> `switch-options interface <if>`
+            if let Some(so) = out.children.get_mut("switch-options") {
+                if let Some(mut sap) = so.children.remove("secure-access-port") {
+                    so.child_order.retain(|k| k != "secure-access-port");
+                    if let Some(ifs) = sap.children.remove("interface") {
+                        so.ensure_child_order("interface");
+                        let dst_ifs = so.children.entry("interface".into()).or_default();
+                        for (if_spec, mut inode) in ifs.ordered_children()
+                            .into_iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect::<Vec<_>>()
+                        {
+                            if let Some(mut ml) = inode.children.remove("mac-limit") {
+                                inode.child_order.retain(|k| k != "mac-limit");
+                                if let Some(act) = ml.children.remove("action") {
+                                    ml.child_order.retain(|k| k != "action");
+                                    insert_or_merge(&mut ml, "packet-action".to_string(), act);
+                                }
+                                insert_or_merge(&mut inode, "interface-mac-limit".to_string(), ml);
+                            }
+                            insert_or_merge(dst_ifs, if_spec, inode);
+                        }
+                    }
+                    for (k, v) in sap
+                        .ordered_children()
+                        .into_iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<Vec<_>>()
+                    {
+                        insert_or_merge(so, k, v);
+                    }
+                }
+            }
+
+            // 2. VLAN bindings: `vlans <name> interface <if.unit>` -> `interfaces <if> unit <unit> family ethernet-switching vlan members <name>`
+            let mut moved_bindings: Vec<(String, String, String, ConfigNode)> = Vec::new();
+            if let Some(vlans) = out.children.get_mut("vlans") {
+                for (vname, vnode) in &mut vlans.children {
+                    if let Some(if_node) = vnode.children.remove("interface") {
+                        vnode.child_order.retain(|k| k != "interface");
+                        for (if_spec, if_entry) in if_node.ordered_children() {
+                            let (phys, unit) = match if_spec.split_once('.') {
+                                Some((p, u)) => (p.to_string(), u.to_string()),
+                                None => (if_spec.clone(), "0".to_string()),
+                            };
+                            let mut member = ConfigNode::new();
+                            member.active = vnode.active && if_node.active && if_entry.active;
+                            member.protected = if_entry.protected;
+                            member.annotation = if_entry.annotation.clone();
+                            moved_bindings.push((phys, unit, vname.clone(), member));
+                        }
+                    }
+                }
+            }
+            if !moved_bindings.is_empty() {
+                out.ensure_child_order("interfaces");
+                let ifs_root = out.children.entry("interfaces".into()).or_default();
+                for (phys, unit, vname, member) in moved_bindings {
+                    ifs_root.ensure_child_order(&phys);
+                    let if_node = ifs_root.children.entry(phys).or_default();
+                    if_node.ensure_child_order("unit");
+                    let uroot = if_node.children.entry("unit".into()).or_default();
+                    uroot.ensure_child_order(&unit);
+                    let unode = uroot.children.entry(unit).or_default();
+                    unode.ensure_child_order("family");
+                    let fam = unode.children.entry("family".into()).or_default();
+                    fam.ensure_child_order("ethernet-switching");
+                    let eth = fam.children.entry("ethernet-switching".into()).or_default();
+                    eth.ensure_child_order("vlan");
+                    let vn = eth.children.entry("vlan".into()).or_default();
+                    vn.ensure_child_order("members");
+                    let members = vn.children.entry("members".into()).or_default();
+                    insert_or_merge(members, vname, member);
+                }
+            }
+        }
+        SwitchOsMode::Legacy => {
+            // 1. Port-security: `ethernet-switching-options interface <if>` -> `ethernet-switching-options secure-access-port interface <if>`
+            if let Some(eso) = out.children.get_mut("ethernet-switching-options") {
+                if let Some(ifs) = eso.children.remove("interface") {
+                    eso.child_order.retain(|k| k != "interface");
+                    eso.ensure_child_order("secure-access-port");
+                    let sap = eso.children.entry("secure-access-port".into()).or_default();
+                    sap.ensure_child_order("interface");
+                    let dst_ifs = sap.children.entry("interface".into()).or_default();
+                    for (if_spec, mut inode) in ifs
+                        .ordered_children()
+                        .into_iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<Vec<_>>()
+                    {
+                        let top_pa = inode.children.remove("packet-action");
+                        if top_pa.is_some() {
+                            inode.child_order.retain(|k| k != "packet-action");
+                        }
+                        if let Some(mut iml) = inode.children.remove("interface-mac-limit") {
+                            inode.child_order.retain(|k| k != "interface-mac-limit");
+                            if let Some(pa) = iml.children.remove("packet-action") {
+                                iml.child_order.retain(|k| k != "packet-action");
+                                insert_or_merge(&mut iml, "action".to_string(), pa);
+                            }
+                            if let Some(pa) = top_pa {
+                                insert_or_merge(&mut iml, "action".to_string(), pa);
+                            }
+                            insert_or_merge(&mut inode, "mac-limit".to_string(), iml);
+                        } else if let Some(pa) = top_pa {
+                            let mut ml = ConfigNode::new();
+                            insert_or_merge(&mut ml, "action".to_string(), pa);
+                            insert_or_merge(&mut inode, "mac-limit".to_string(), ml);
+                        }
+                        insert_or_merge(dst_ifs, if_spec, inode);
+                    }
+                }
+            }
+
+            // 2. VLAN bindings: `interfaces <if> unit <unit> family ethernet-switching vlan members <name>` -> `vlans <name> interface <if>.<unit>`
+            let defined_vlan_names: BTreeSet<String> = out
+                .children
+                .get("vlans")
+                .map(|v| v.children.keys().cloned().collect())
+                .unwrap_or_default();
+            let mut moved_bindings: Vec<(String, String, ConfigNode)> = Vec::new();
+            if let Some(ifs_root) = out.children.get_mut("interfaces") {
+                for (phys, if_node) in &mut ifs_root.children {
+                    if let Some(uroot) = if_node.children.get_mut("unit") {
+                        for (unit, unode) in &mut uroot.children {
+                            if let Some(eth) = unode
+                                .children
+                                .get_mut("family")
+                                .and_then(|f| f.children.get_mut("ethernet-switching"))
+                            {
+                                let mut remove_vlan_node = false;
+                                if let Some(vn) = eth.children.get_mut("vlan") {
+                                    let mut remove_members_node = false;
+                                    if let Some(members) = vn.children.get_mut("members") {
+                                        let to_move: Vec<String> = members
+                                            .ordered_children()
+                                            .into_iter()
+                                            .map(|(k, _)| k.clone())
+                                            .filter(|m| m != "all" && defined_vlan_names.contains(m))
+                                            .collect();
+                                        for mname in to_move {
+                                            if let Some(mnode) = members.children.remove(&mname) {
+                                                members.child_order.retain(|k| k != &mname);
+                                                moved_bindings.push((
+                                                    mname,
+                                                    format!("{phys}.{unit}"),
+                                                    mnode,
+                                                ));
+                                            }
+                                        }
+                                        if members.children.is_empty() {
+                                            remove_members_node = true;
+                                        }
+                                    }
+                                    if remove_members_node {
+                                        vn.children.remove("members");
+                                        vn.child_order.retain(|k| k != "members");
+                                    }
+                                    if vn.children.is_empty() {
+                                        remove_vlan_node = true;
+                                    }
+                                }
+                                if remove_vlan_node {
+                                    eth.children.remove("vlan");
+                                    eth.child_order.retain(|k| k != "vlan");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !moved_bindings.is_empty() {
+                if let Some(vlans_root) = out.children.get_mut("vlans") {
+                    for (vname, if_spec, mnode) in moved_bindings {
+                        if let Some(vnode) = vlans_root.children.get_mut(&vname) {
+                            vnode.ensure_child_order("interface");
+                            let if_node = vnode.children.entry("interface".into()).or_default();
+                            insert_or_merge(if_node, if_spec, mnode);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn is_valid_interface_name(if_name: &str, is_switch: bool) -> bool {
+    if matches!(if_name, "lo0" | "irb" | "vlan" | "st0") {
+        return true;
+    }
+    if let Some(p) = if_name.strip_prefix("ge-0/0/") {
+        return p
+            .parse::<u8>()
+            .is_ok_and(|n| if is_switch { n <= 7 } else { n <= 5 });
+    }
+    if let Some(idx) = if_name.strip_prefix("ae") {
+        return !idx.is_empty()
+            && idx.bytes().all(|b| b.is_ascii_digit())
+            && idx.parse::<usize>().is_ok_and(|n| n < 16);
+    }
+    false
+}
+
+fn is_valid_if_next_hop(root: &ConfigNode, nh_s: &str) -> bool {
+    nh_s.starts_with("st0.")
+        || nh_s.starts_with("ge-")
+        || nh_s.starts_with("xe-")
+        || nh_s.starts_with("et-")
+        || nh_s.starts_with("irb.")
+        || nh_s.starts_with("vlan.")
+        || nh_s.starts_with("ae")
+        || nh_s == "lo0"
+        || nh_s.starts_with("lo0.")
+        || root
+            .get_path(&[
+                "interfaces".into(),
+                nh_s.split('.').next().unwrap_or(nh_s).into(),
+            ])
+            .is_some_and(|n| n.active)
+}
+
+fn validate_static_pref(node: &ConfigNode, ctx: &str) -> Result<(), String> {
+    if let Some(p_s) = node
+        .children
+        .get("preference")
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+    {
+        let p = p_s
+            .parse::<u32>()
+            .map_err(|_| format!("error: invalid preference '{p_s}' {ctx}"))?;
+        if p > 255 {
+            return Err(format!("error: preference {p} out of range (0..=255) {ctx}"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_static_routes_v4(st: &ConfigNode, root: &ConfigNode, ctx: &str) -> Result<(), String> {
+    let Some(routes) = st.children.get("route").filter(|n| n.active) else {
+        return Ok(());
+    };
+    for (pfx, rnode) in routes.ordered_children() {
+        if !rnode.active {
+            continue;
+        }
+        if pfx.parse::<Ipv4Cidr>().is_err() {
+            return Err(format!("error: invalid IPv4 static route prefix '{pfx}'{ctx}"));
+        }
+        validate_static_pref(rnode, &format!("for static route {pfx}{ctx}"))?;
+        if let Some(nh) = rnode.children.get("next-hop").filter(|n| n.active) {
+            for (nh_s, nhc) in nh.ordered_children() {
+                if !nhc.active {
+                    continue;
+                }
+                if nh_s.parse::<Ipv4Addr>().is_err() && !is_valid_if_next_hop(root, nh_s) {
+                    return Err(format!(
+                        "error: invalid IPv4 next-hop '{nh_s}' for static route {pfx}{ctx}"
+                    ));
+                }
+            }
+        }
+        if let Some(qnh) = rnode
+            .children
+            .get("qualified-next-hop")
+            .filter(|n| n.active)
+        {
+            for (nh_s, qnode) in qnh.ordered_children() {
+                if !qnode.active {
+                    continue;
+                }
+                if nh_s.parse::<Ipv4Addr>().is_err() && !is_valid_if_next_hop(root, nh_s) {
+                    return Err(format!(
+                        "error: invalid IPv4 qualified-next-hop '{nh_s}' for static route {pfx}{ctx}"
+                    ));
+                }
+                validate_static_pref(
+                    qnode,
+                    &format!("for qualified-next-hop '{nh_s}' on static route {pfx}{ctx}"),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> Result<(), String> {
+    let Some(routes6) = st6.children.get("route").filter(|n| n.active) else {
+        return Ok(());
+    };
+    for (pfx, rnode) in routes6.ordered_children() {
+        if !rnode.active {
+            continue;
+        }
+        if pfx.parse::<Ipv6Cidr>().is_err() {
+            return Err(format!("error: invalid IPv6 static route prefix '{pfx}'{ctx}"));
+        }
+        validate_static_pref(rnode, &format!("for IPv6 static route {pfx}{ctx}"))?;
+        if let Some(nh) = rnode.children.get("next-hop").filter(|n| n.active) {
+            for (nh_s, nhc) in nh.ordered_children() {
+                if nhc.active && nh_s.parse::<Ipv6Addr>().is_err() {
+                    return Err(format!(
+                        "error: invalid IPv6 next-hop '{nh_s}' for static route {pfx}{ctx}"
+                    ));
+                }
+            }
+        }
+        if let Some(qnh) = rnode
+            .children
+            .get("qualified-next-hop")
+            .filter(|n| n.active)
+        {
+            for (nh_s, qnode) in qnh.ordered_children() {
+                if !qnode.active {
+                    continue;
+                }
+                if nh_s.parse::<Ipv6Addr>().is_err() && !is_valid_if_next_hop(root, nh_s) {
+                    return Err(format!(
+                        "error: invalid IPv6 qualified-next-hop '{nh_s}' for static route {pfx}{ctx}"
+                    ));
+                }
+                validate_static_pref(
+                    qnode,
+                    &format!("for IPv6 qualified-next-hop '{nh_s}' on static route {pfx}{ctx}"),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_active_semantics(root: &ConfigNode, is_switch: bool) -> Result<(), String> {
+    // 0. Validate chassis aggregated-devices ethernet device-count
+    let ae_device_count = if let Some(dc_s) = root
+        .get_path(&[
+            "chassis".into(),
+            "aggregated-devices".into(),
+            "ethernet".into(),
+            "device-count".into(),
+        ])
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+    {
+        let cnt = dc_s.parse::<usize>().map_err(|_| {
+            format!("error: invalid aggregated-devices device-count '{dc_s}'")
+        })?;
+        if !(1..=16).contains(&cnt) {
+            return Err(format!(
+                "error: aggregated-devices device-count {cnt} out of range (1..=16)"
+            ));
+        }
+        Some(cnt)
+    } else {
+        None
+    };
+
+    // 1. Validate VLAN IDs (`1..=4094`), duplicate VLAN IDs, vlan-id-list/vlan-range, l3-interface, and collect defined VLAN names
     let mut defined_vlans = BTreeSet::new();
     defined_vlans.insert("default".to_string());
+    let mut seen_vlan_ids: BTreeMap<u16, String> = BTreeMap::new();
+    let mut register_vlan_id = |vid: u16, owner: &str| -> Result<(), String> {
+        if !(1..=4094).contains(&vid) {
+            return Err(format!(
+                "error: vlan-id {vid} out of range (1..4094) under vlans {owner}"
+            ));
+        }
+        if let Some(prev) = seen_vlan_ids.get(&vid) {
+            return Err(format!(
+                "error: duplicate vlan-id {vid} under vlans '{owner}' (already assigned to '{prev}')"
+            ));
+        }
+        seen_vlan_ids.insert(vid, owner.to_string());
+        Ok(())
+    };
+
     if let Some(vlans) = root.children.get("vlans").filter(|n| n.active) {
-        for (vname, vnode) in &vlans.children {
+        for (vname, vnode) in vlans.ordered_children() {
             if !vnode.active {
                 continue;
             }
@@ -2598,11 +3529,73 @@ fn validate_active_semantics(root: &ConfigNode, _is_switch: bool) -> Result<(), 
                     let vid = vid_s.parse::<u16>().map_err(|_| {
                         format!("error: invalid vlan-id '{vid_s}' under vlans {vname}")
                     })?;
-                    if !(1..=4094).contains(&vid) {
-                        return Err(format!(
-                            "error: vlan-id {vid} out of range (1..4094) under vlans {vname}"
-                        ));
+                    register_vlan_id(vid, vname)?;
+                }
+            } else if vname == "default" {
+                register_vlan_id(1, "default")?;
+            }
+            for list_key in ["vlan-id-list", "vlan-range"] {
+                if let Some(vlist) = vnode.children.get(list_key).filter(|n| n.active) {
+                    for (tok, vc) in vlist.ordered_children() {
+                        if !vc.active {
+                            continue;
+                        }
+                        if let Some((a, b)) = tok.split_once('-') {
+                            let s = a.parse::<u16>().map_err(|_| {
+                                format!("error: invalid {list_key} entry '{tok}' under vlans {vname}")
+                            })?;
+                            let e = b.parse::<u16>().map_err(|_| {
+                                format!("error: invalid {list_key} entry '{tok}' under vlans {vname}")
+                            })?;
+                            if !(1..=4094).contains(&s) || !(1..=4094).contains(&e) || s > e {
+                                return Err(format!(
+                                    "error: {list_key} range '{tok}' out of bounds (1..=4094, start <= end) under vlans {vname}"
+                                ));
+                            }
+                            for vid in s..=e {
+                                let sub_name = format!("{vname}_{vid}");
+                                register_vlan_id(vid, &sub_name)?;
+                                defined_vlans.insert(sub_name);
+                            }
+                        } else {
+                            let vid = tok.parse::<u16>().map_err(|_| {
+                                format!("error: invalid {list_key} entry '{tok}' under vlans {vname}")
+                            })?;
+                            let sub_name = format!("{vname}_{vid}");
+                            register_vlan_id(vid, &sub_name)?;
+                            defined_vlans.insert(sub_name);
+                        }
                     }
+                }
+            }
+            if let Some(l3_if) = vnode
+                .children
+                .get("l3-interface")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+            {
+                let Some((svi_kind, svi_unit)) = l3_if.split_once('.') else {
+                    return Err(format!(
+                        "error: invalid l3-interface '{l3_if}' under vlans {vname} (expected irb.<unit> or vlan.<unit>)"
+                    ));
+                };
+                if !matches!(svi_kind, "irb" | "vlan") || svi_unit.is_empty() {
+                    return Err(format!(
+                        "error: invalid l3-interface '{l3_if}' under vlans {vname} (expected irb.<unit> or vlan.<unit>)"
+                    ));
+                }
+                let unit_exists = root
+                    .get_path(&[
+                        "interfaces".into(),
+                        svi_kind.into(),
+                        "unit".into(),
+                        svi_unit.into(),
+                    ])
+                    .is_some_and(|n| n.active);
+                if !unit_exists {
+                    return Err(format!(
+                        "error: l3-interface '{l3_if}' referenced under vlans {vname} is not configured under [edit interfaces {svi_kind} unit {svi_unit}]"
+                    ));
                 }
             }
         }
@@ -2612,14 +3605,20 @@ fn validate_active_semantics(root: &ConfigNode, _is_switch: bool) -> Result<(), 
     let mut defined_filters_v4 = BTreeSet::new();
     let mut defined_filters_v6 = BTreeSet::new();
     if let Some(fw) = root.children.get("firewall").filter(|n| n.active) {
-        if let Some(f4) = fw.get_path(&["family".into(), "inet".into(), "filter".into()]).filter(|n| n.active) {
+        if let Some(f4) = fw
+            .get_path(&["family".into(), "inet".into(), "filter".into()])
+            .filter(|n| n.active)
+        {
             for (fname, fnode) in &f4.children {
                 if fnode.active {
                     defined_filters_v4.insert(fname.clone());
                 }
             }
         }
-        if let Some(f6) = fw.get_path(&["family".into(), "inet6".into(), "filter".into()]).filter(|n| n.active) {
+        if let Some(f6) = fw
+            .get_path(&["family".into(), "inet6".into(), "filter".into()])
+            .filter(|n| n.active)
+        {
             for (fname, fnode) in &f6.children {
                 if fnode.active {
                     defined_filters_v6.insert(fname.clone());
@@ -2639,27 +3638,212 @@ fn validate_active_semantics(root: &ConfigNode, _is_switch: bool) -> Result<(), 
         }
     }
 
-    // 2. Validate interfaces: IPv4/IPv6 CIDRs, filter references, and switch VLAN member refs
+    let validate_native_vlan = |tok: &str, ctx: &str| -> Result<(), String> {
+        if let Ok(vid) = tok.parse::<u16>() {
+            if !(1..=4094).contains(&vid) {
+                return Err(format!(
+                    "error: native-vlan-id {vid} out of range (1..4094) {ctx}"
+                ));
+            }
+            return Ok(());
+        }
+        if !defined_vlans.contains(tok) {
+            return Err(format!(
+                "error: native-vlan-id VLAN '{tok}' {ctx} is not defined under [edit vlans]"
+            ));
+        }
+        Ok(())
+    };
+
+    // 2. Validate interfaces: existence, mtu, mac, vlan-tagging, 802.3ad, CIDRs, filters, conflicts, VRRP, VLAN refs
     if let Some(ifs) = root.children.get("interfaces").filter(|n| n.active) {
-        for (if_name, if_node) in &ifs.children {
+        for (if_name, if_node) in ifs.ordered_children() {
             if !if_node.active {
                 continue;
             }
+            if !is_valid_interface_name(if_name, is_switch) {
+                return Err(format!(
+                    "error: interface '{if_name}' does not exist on this device"
+                ));
+            }
+            if let Some(ae_idx_s) = if_name.strip_prefix("ae") {
+                if let (Ok(idx), Some(cnt)) = (ae_idx_s.parse::<usize>(), ae_device_count) {
+                    if idx >= cnt {
+                        return Err(format!(
+                            "error: interface '{if_name}' exceeds configured chassis aggregated-devices device-count ({cnt})"
+                        ));
+                    }
+                }
+            }
+            if let Some(mtu_s) = if_node
+                .children
+                .get("mtu")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+            {
+                let mtu_val = mtu_s
+                    .parse::<u32>()
+                    .map_err(|_| format!("error: invalid mtu '{mtu_s}' on {if_name}"))?;
+                if !(256..=9216).contains(&mtu_val) {
+                    return Err(format!(
+                        "error: mtu {mtu_val} on {if_name} out of range (256..=9216)"
+                    ));
+                }
+            }
+            if let Some(mac_s) = if_node
+                .children
+                .get("mac")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+            {
+                if mac_s.parse::<MacAddr>().is_err() {
+                    return Err(format!("error: invalid MAC address '{mac_s}' on {if_name}"));
+                }
+            }
+            if let Some(ae_target) = if_node
+                .children
+                .get("ether-options")
+                .or_else(|| if_node.children.get("gigether-options"))
+                .filter(|n| n.active)
+                .and_then(|eo| eo.children.get("802.3ad"))
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+            {
+                let valid_ae = ae_target
+                    .strip_prefix("ae")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .is_some_and(|idx| {
+                        idx < 16 && ae_device_count.is_none_or(|cnt| idx < cnt)
+                    });
+                if !valid_ae {
+                    return Err(format!(
+                        "error: invalid 802.3ad target '{ae_target}' on {if_name}"
+                    ));
+                }
+            }
+            if let Some(nv_s) = if_node
+                .children
+                .get("native-vlan-id")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+            {
+                validate_native_vlan(nv_s, &format!("on {if_name}"))?;
+            }
+
+            let has_vlan_tagging = if_node.children.get("vlan-tagging").is_some_and(|n| n.active)
+                || if_node
+                    .children
+                    .get("flexible-vlan-tagging")
+                    .is_some_and(|n| n.active);
+            let is_logical_parent = matches!(if_name.as_str(), "lo0" | "irb" | "vlan" | "st0");
+
             if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
-                for (uid, u_node) in &units.children {
+                for (uid, u_node) in units.ordered_children() {
                     if !u_node.active {
                         continue;
                     }
+                    if let Some(vid_s) = u_node
+                        .children
+                        .get("vlan-id")
+                        .filter(|n| n.active)
+                        .and_then(first_active_key)
+                    {
+                        let vid = vid_s.parse::<u16>().map_err(|_| {
+                            format!("error: invalid vlan-id '{vid_s}' on {if_name}.{uid}")
+                        })?;
+                        if !(1..=4094).contains(&vid) {
+                            return Err(format!(
+                                "error: vlan-id {vid} out of range (1..4094) on {if_name}.{uid}"
+                            ));
+                        }
+                        if !has_vlan_tagging {
+                            return Err(format!(
+                                "error: 'unit {uid} vlan-id' on {if_name} requires 'vlan-tagging' or 'flexible-vlan-tagging' to be configured on {if_name}"
+                            ));
+                        }
+                    }
+                    if uid != "0" && !is_logical_parent && !has_vlan_tagging {
+                        return Err(format!(
+                            "error: non-zero unit '{uid}' on {if_name} requires 'vlan-tagging' or 'flexible-vlan-tagging'"
+                        ));
+                    }
+
                     let Some(fam) = u_node.children.get("family").filter(|n| n.active) else {
                         continue;
                     };
+                    let has_eth = fam
+                        .children
+                        .get("ethernet-switching")
+                        .is_some_and(|n| n.active);
+                    let has_inet = fam.children.get("inet").is_some_and(|n| n.active);
+                    let has_inet6 = fam.children.get("inet6").is_some_and(|n| n.active);
+
+                    if has_eth && (has_inet || has_inet6) {
+                        return Err(format!(
+                            "error: 'family ethernet-switching' cannot be combined with 'family inet/inet6' on {if_name}.{uid}"
+                        ));
+                    }
+                    if has_eth && uid != "0" {
+                        return Err(format!(
+                            "error: 'family ethernet-switching' is only supported on unit 0 ({if_name}.{uid})"
+                        ));
+                    }
+
                     if let Some(inet) = fam.children.get("inet").filter(|n| n.active) {
                         if let Some(addrs) = inet.children.get("address").filter(|n| n.active) {
-                            for (cidr_s, cnode) in &addrs.children {
-                                if cnode.active && cidr_s.parse::<Ipv4Cidr>().is_err() {
+                            for (cidr_s, cnode) in addrs.ordered_children() {
+                                if !cnode.active {
+                                    continue;
+                                }
+                                if cidr_s.parse::<Ipv4Cidr>().is_err() {
                                     return Err(format!(
                                         "error: invalid IPv4 CIDR '{cidr_s}' on {if_name}.{uid}"
                                     ));
+                                }
+                                if let Some(vg) =
+                                    cnode.children.get("vrrp-group").filter(|n| n.active)
+                                {
+                                    for (gid_s, gnode) in vg.ordered_children() {
+                                        if !gnode.active {
+                                            continue;
+                                        }
+                                        let gid = gid_s.parse::<u16>().map_err(|_| {
+                                            format!("error: invalid vrrp-group '{gid_s}' on {if_name}.{uid}")
+                                        })?;
+                                        if !(1..=255).contains(&gid) {
+                                            return Err(format!(
+                                                "error: vrrp-group {gid} out of range (1..=255) on {if_name}.{uid}"
+                                            ));
+                                        }
+                                        if let Some(prio_s) = gnode
+                                            .children
+                                            .get("priority")
+                                            .filter(|n| n.active)
+                                            .and_then(first_active_key)
+                                        {
+                                            let prio = prio_s.parse::<u16>().map_err(|_| {
+                                                format!("error: invalid VRRP priority '{prio_s}' on {if_name}.{uid} group {gid}")
+                                            })?;
+                                            if !(1..=254).contains(&prio) {
+                                                return Err(format!(
+                                                    "error: VRRP priority {prio} out of range (1..=254) on {if_name}.{uid} group {gid}"
+                                                ));
+                                            }
+                                        }
+                                        if let Some(vips) = gnode
+                                            .children
+                                            .get("virtual-address")
+                                            .filter(|n| n.active)
+                                        {
+                                            for (vip_s, vc) in vips.ordered_children() {
+                                                if vc.active && vip_s.parse::<Ipv4Addr>().is_err() {
+                                                    return Err(format!(
+                                                        "error: invalid VRRP virtual-address '{vip_s}' on {if_name}.{uid} group {gid}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2682,7 +3866,7 @@ fn validate_active_semantics(root: &ConfigNode, _is_switch: bool) -> Result<(), 
                     }
                     if let Some(inet6) = fam.children.get("inet6").filter(|n| n.active) {
                         if let Some(addrs) = inet6.children.get("address").filter(|n| n.active) {
-                            for (cidr_s, cnode) in &addrs.children {
+                            for (cidr_s, cnode) in addrs.ordered_children() {
                                 if cnode.active && cidr_s.parse::<Ipv6Cidr>().is_err() {
                                     return Err(format!(
                                         "error: invalid IPv6 CIDR '{cidr_s}' on {if_name}.{uid}"
@@ -2708,11 +3892,32 @@ fn validate_active_semantics(root: &ConfigNode, _is_switch: bool) -> Result<(), 
                         }
                     }
                     if let Some(eth) = fam.children.get("ethernet-switching").filter(|n| n.active) {
+                        if let Some(mode_s) = eth
+                            .children
+                            .get("interface-mode")
+                            .or_else(|| eth.children.get("port-mode"))
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                        {
+                            if !matches!(mode_s.as_str(), "access" | "trunk") {
+                                return Err(format!(
+                                    "error: invalid switching mode '{mode_s}' on {if_name}.{uid} (expected 'access' or 'trunk')"
+                                ));
+                            }
+                        }
+                        if let Some(nv_s) = eth
+                            .children
+                            .get("native-vlan-id")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                        {
+                            validate_native_vlan(nv_s, &format!("on {if_name}.{uid}"))?;
+                        }
                         if let Some(members) = eth
                             .get_path(&["vlan".into(), "members".into()])
                             .filter(|n| n.active)
                         {
-                            for (mname, mnode) in &members.children {
+                            for (mname, mnode) in members.ordered_children() {
                                 if !mnode.active || mname == "all" {
                                     continue;
                                 }
@@ -2732,66 +3937,57 @@ fn validate_active_semantics(root: &ConfigNode, _is_switch: bool) -> Result<(), 
         }
     }
 
-    // 3. Validate routing-options static routes
+    // 3. Validate routing-options static routes (IPv4 & IPv6)
     if let Some(ro) = root.children.get("routing-options").filter(|n| n.active) {
         if let Some(st) = ro.children.get("static").filter(|n| n.active) {
-            if let Some(routes) = st.children.get("route").filter(|n| n.active) {
-                for (pfx, rnode) in &routes.children {
-                    if !rnode.active {
-                        continue;
-                    }
-                    if pfx.parse::<Ipv4Cidr>().is_err() {
-                        return Err(format!("error: invalid IPv4 static route prefix '{pfx}'"));
-                    }
-                    if let Some(nh) = rnode.children.get("next-hop").filter(|n| n.active) {
-                        for (nh_s, nhc) in &nh.children {
-                            if !nhc.active {
-                                continue;
-                            }
-                            if nh_s.parse::<Ipv4Addr>().is_err() {
-                                let is_if_nh = nh_s.starts_with("st0.")
-                                    || nh_s.starts_with("ge-")
-                                    || nh_s.starts_with("xe-")
-                                    || nh_s.starts_with("et-")
-                                    || nh_s.starts_with("irb.")
-                                    || nh_s.starts_with("vlan.")
-                                    || nh_s.starts_with("ae")
-                                    || nh_s == "lo0"
-                                    || nh_s.starts_with("lo0.")
-                                    || root
-                                        .get_path(&["interfaces".into(), nh_s.split('.').next().unwrap_or(nh_s).into()])
-                                        .is_some_and(|n| n.active);
-                                if !is_if_nh {
-                                    return Err(format!(
-                                        "error: invalid IPv4 next-hop '{nh_s}' for static route {pfx}"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            validate_static_routes_v4(st, root, "")?;
         }
-        if let Some(routes6) = ro
-            .get_path(&["rib".into(), "inet6.0".into(), "static".into(), "route".into()])
+        if let Some(st6) = ro
+            .get_path(&["rib".into(), "inet6.0".into(), "static".into()])
             .filter(|n| n.active)
         {
-            for (pfx, rnode) in &routes6.children {
-                if !rnode.active {
-                    continue;
+            validate_static_routes_v6(st6, root, "")?;
+        }
+    }
+
+    // 3b. Validate routing-instances
+    if let Some(ris) = root.children.get("routing-instances").filter(|n| n.active) {
+        for (rname, rnode) in ris.ordered_children() {
+            if !rnode.active {
+                continue;
+            }
+            if let Some(it) = rnode
+                .children
+                .get("instance-type")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+            {
+                if !matches!(it.as_str(), "virtual-router" | "vrf") {
+                    return Err(format!(
+                        "error: invalid instance-type '{it}' in routing-instance '{rname}' (expected 'virtual-router' or 'vrf')"
+                    ));
                 }
-                if pfx.parse::<Ipv6Cidr>().is_err() {
-                    return Err(format!("error: invalid IPv6 static route prefix '{pfx}'"));
+            }
+            if let Some(rd) = rnode
+                .children
+                .get("route-distinguisher")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+            {
+                let valid_rd = rd
+                    .split_once(':')
+                    .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty());
+                if !valid_rd {
+                    return Err(format!(
+                        "error: invalid route-distinguisher '{rd}' in routing-instance '{rname}'"
+                    ));
                 }
-                if let Some(nh) = rnode.children.get("next-hop").filter(|n| n.active) {
-                    for (nh_s, nhc) in &nh.children {
-                        if nhc.active && nh_s.parse::<Ipv6Addr>().is_err() {
-                            return Err(format!(
-                                "error: invalid IPv6 next-hop '{nh_s}' for static route {pfx}"
-                            ));
-                        }
-                    }
-                }
+            }
+            if let Some(st) = rnode
+                .get_path(&["routing-options".into(), "static".into()])
+                .filter(|n| n.active)
+            {
+                validate_static_routes_v4(st, root, &format!(" in routing-instance '{rname}'"))?;
             }
         }
     }

@@ -76,6 +76,28 @@ pub(super) fn execute_show(
         }
     };
 
+    let is_l3 = dev.kind.is_l3_capable();
+    let is_switch = dev.kind.is_switch();
+    let is_legacy = is_switch && dev.os_mode == SwitchOsMode::Legacy;
+
+    let allowed = match resolved {
+        "arp" | "chassis" | "cli" | "configuration" | "dot1x" | "interfaces" | "ipv6"
+        | "lacp" | "lldp" | "log" | "route" | "system" | "version" => true,
+        "bgp" | "dhcp" | "firewall" | "isis" | "ldp" | "mpls" | "ospf" | "policy" | "rip"
+        | "security" | "vrrp" => is_l3,
+        "ethernet-switching" | "spanning-tree" | "vlans" => is_switch,
+        "poe" => is_legacy,
+        _ => false,
+    };
+    if !allowed {
+        let reason = match resolved {
+            "poe" => "only supported on Legacy Non-ELS switches",
+            "ethernet-switching" | "spanning-tree" | "vlans" => "only supported on switches",
+            _ => "not supported on this device platform",
+        };
+        return CliOutput::err(format!("error: 'show {resolved}' is {reason}"));
+    }
+
     if has_config_only_pipe_stage(stages) {
         let allow_cfg_pipe = resolved == "configuration"
             || (resolved == "system"
@@ -117,7 +139,7 @@ pub(super) fn execute_show(
         }
         "configuration" => show_configuration(dev, &args[1..], stages),
         "interfaces" => show_interfaces(dev, tokens, arg_start + 1),
-        "vlans" => show_vlans(dev, &args[1..]),
+        "vlans" => show_vlans(dev, tokens, arg_start + 1),
         "ethernet-switching" => show_ethernet_switching(dev, tokens, arg_start + 1),
         "spanning-tree" => show_spanning_tree(dev, tokens, arg_start + 1),
         "lldp" => show_lldp(topo, dev, tokens, arg_start + 1),
@@ -150,19 +172,27 @@ pub(super) fn execute_show(
     }
 }
 
+fn effective_junos_version(dev: &Device) -> &'static str {
+    if dev.kind.is_switch() {
+        match dev.os_mode {
+            SwitchOsMode::Legacy => "12.3R6.6",
+            SwitchOsMode::Els => dev.os_mode.junos_version(),
+        }
+    } else {
+        "23.4R1.9"
+    }
+}
+
 fn show_version(dev: &Device) -> CliOutput {
+    let model = effective_hw_model(dev);
+    let ver = effective_junos_version(dev);
     if dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy {
-        let model = match dev.kind {
-            DeviceKind::L2Switch => "ex2200-c-12t-2g",
-            DeviceKind::L3Switch => "ex3300-24t",
-            _ => dev.kind.sku_name(),
-        };
-        let ver = "12.3R6.6";
+        let model_low = model.to_ascii_lowercase();
         return CliOutput::ok(format!(
             "fpc0:\n\
              --------------------------------------------------------------------------\n\
              Hostname: {}\n\
-             Model: {model}\n\
+             Model: {model_low}\n\
              JUNOS Base OS boot [{ver}]\n\
              JUNOS Base OS Software Suite [{ver}]\n\
              JUNOS Kernel Software Suite [{ver}]\n\
@@ -174,15 +204,10 @@ fn show_version(dev: &Device) -> CliOutput {
         ));
     }
 
-    let ver = if dev.kind.is_switch() {
-        dev.os_mode.junos_version()
-    } else {
-        "23.4R1.9"
-    };
     CliOutput::ok(format!(
         "Hostname: {}\nModel: {} ({})\nJunos: {}\nJUNOS OS Simulator Core [LiteJunosLab]",
         dev.name,
-        effective_hw_model(dev),
+        model,
         dev.kind.display_name(),
         ver
     ))
@@ -209,6 +234,22 @@ fn show_configuration(dev: &Device, path: &[String], stages: Option<&[PipeStage]
         return CliOutput::err("error: no Junos configuration on this device");
     };
     if let Some(st) = stages {
+        let has_cmp = st.iter().any(|s| matches!(s, PipeStage::Compare(_)));
+        let has_set = st.iter().any(|s| matches!(s, PipeStage::DisplaySet));
+        let has_xml = st.iter().any(|s| matches!(s, PipeStage::DisplayXml));
+        let has_inh = st.iter().any(|s| matches!(s, PipeStage::DisplayInheritance));
+        let cfg_pipe_count = usize::from(has_cmp)
+            + usize::from(has_set)
+            + usize::from(has_xml)
+            + usize::from(has_inh);
+        if cfg_pipe_count > 1 {
+            return CliOutput::err(
+                "error: conflicting configuration pipe stages (combine only one of '| compare', '| display set', '| display xml', or '| display inheritance')",
+            );
+        }
+        if !path.is_empty() && !has_cmp && j.active.get_path(path).is_none() {
+            return CliOutput::err(format!("error: configuration path '{}' not found", path.join(" ")));
+        }
         for stage in st {
             if let PipeStage::Compare(rb_idx) = stage {
                 let d = match rb_idx {
@@ -252,7 +293,7 @@ fn show_configuration(dev: &Device, path: &[String], stages: Option<&[PipeStage]
                 });
             }
         }
-        if st.iter().any(|s| matches!(s, PipeStage::DisplaySet)) {
+        if has_set {
             let lines = if path.is_empty() {
                 j.active.render_set(&[])
             } else if let Some(sub_node) = j.active.get_path(path) {
@@ -262,7 +303,7 @@ fn show_configuration(dev: &Device, path: &[String], stages: Option<&[PipeStage]
             };
             return CliOutput::ok(lines.join("\n"));
         }
-        if st.iter().any(|s| matches!(s, PipeStage::DisplayXml)) {
+        if has_xml {
             let xml = j.active.render_xml(path);
             return CliOutput::ok(if xml.is_empty() {
                 "<configuration/>".into()
@@ -270,21 +311,25 @@ fn show_configuration(dev: &Device, path: &[String], stages: Option<&[PipeStage]
                 xml
             });
         }
+        if has_inh {
+            let text = j.active.render_with_inheritance(path);
+            if text.is_empty() {
+                return CliOutput::ok("## Empty configuration");
+            }
+            if path.is_empty() {
+                let ver = effective_junos_version(dev);
+                let last_commit = j
+                    .active_commit
+                    .as_ref()
+                    .map(|c| format!("{} by {}", c.timestamp, c.user))
+                    .unwrap_or_else(|| "active".to_string());
+                return CliOutput::ok(format!("## Last commit: {last_commit}\nversion {ver};\n{text}"));
+            }
+            return CliOutput::ok(text);
+        }
     }
-    if stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplayInheritance))) {
-        let text = j.active.render_with_inheritance(path);
-        if text.is_empty() {
-            return CliOutput::ok("## Empty configuration");
-        }
-        if path.is_empty() {
-            let ver = if dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy {
-                "12.3R6.6"
-            } else {
-                "23.4R1.9"
-            };
-            return CliOutput::ok(format!("## Last commit: active\nversion {ver};\n{text}"));
-        }
-        return CliOutput::ok(text);
+    if !path.is_empty() && j.active.get_path(path).is_none() {
+        return CliOutput::err(format!("error: configuration path '{}' not found", path.join(" ")));
     }
     let text = j.active.render_hierarchical(path);
     if text.is_empty() {
@@ -336,10 +381,17 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
         if iface.name == f {
             return true;
         }
+        if !f.contains('.') {
+            return iface.name.starts_with(&format!("{f}."));
+        }
         if !f.starts_with("irb.") && !f.starts_with("vlan.") && !f.starts_with("st0.") {
             let base = f.split('.').next().unwrap_or(f);
-            if iface.name == base && (f.ends_with(".0") || f == base) {
-                return true;
+            if iface.name == base && f.ends_with(".0") && !dev.interfaces.contains_key(f) {
+                let has_explicit_subifs = dev
+                    .interfaces
+                    .keys()
+                    .any(|k| k.starts_with(&format!("{base}.")));
+                return !has_explicit_subifs;
             }
         }
         false
@@ -432,6 +484,11 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
                         link,
                         iface.unit_description
                     ));
+                } else if iface.is_logical && !iface.unit_description.is_empty() && iface.description.is_empty() {
+                    out.push_str(&format!(
+                        "{:<15} {:<5} {:<4} {}\n",
+                        iface.name, admin, link, iface.unit_description
+                    ));
                 }
             }
             if out.is_empty() {
@@ -520,8 +577,13 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
                             "inet"
                         } else if !iface.ipv6.is_empty() {
                             "inet6"
-                        } else {
+                        } else if matches!(
+                            iface.port_mode,
+                            SwitchPortMode::Access { .. } | SwitchPortMode::Trunk { .. }
+                        ) {
                             "eth-switch"
+                        } else {
+                            "none"
                         };
                         out.push_str(&format!(
                             "  Logical interface {unit_name} (Index {}) (SNMP ifIndex {})\n\
@@ -591,27 +653,37 @@ fn format_port_mode(mode: &SwitchPortMode) -> String {
     }
 }
 
+fn format_es_unit(name: &str) -> String {
+    if name.contains('.') {
+        name.to_string()
+    } else {
+        format!("{name}.0")
+    }
+}
+
+fn is_switch_port_candidate(dev: &Device, iface: &Interface) -> bool {
+    (!iface.is_logical && !dev.lag_members.contains_key(&iface.name) && iface.name != "lo0")
+        || iface.name.starts_with("ae")
+}
+
 fn vlan_members(dev: &Device, vlan_id: u16) -> Vec<(String, bool, bool)> {
     // Returns (if_unit, is_active, is_tagged)
     let mut out = Vec::new();
     for iface in dev
         .interfaces
         .values()
-        .filter(|i| !i.is_logical || i.name.starts_with("ae"))
+        .filter(|i| is_switch_port_candidate(dev, i))
     {
-        if !iface.is_logical && dev.lag_members.contains_key(&iface.name) {
-            continue;
-        }
         match &iface.port_mode {
             SwitchPortMode::Access { vlan_id: v } if *v == vlan_id => {
-                out.push((format!("{}.0", iface.name), iface.is_up(), false));
+                out.push((format_es_unit(&iface.name), iface.is_up(), false));
             }
             SwitchPortMode::Trunk {
                 allowed_vlans,
                 native_vlan,
             } if allowed_vlans.contains(&vlan_id) => {
                 let tagged = *native_vlan != Some(vlan_id);
-                out.push((format!("{}.0", iface.name), iface.is_up(), tagged));
+                out.push((format_es_unit(&iface.name), iface.is_up(), tagged));
             }
             _ => {}
         }
@@ -619,39 +691,100 @@ fn vlan_members(dev: &Device, vlan_id: u16) -> Vec<(String, bool, bool)> {
     out
 }
 
-fn show_vlans(dev: &Device, args: &[String]) -> CliOutput {
-    if dev.vlans.is_empty() {
-        return CliOutput::ok("No VLANs configured.");
-    }
-
+fn show_vlans(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
     let mut mode = "brief";
     let mut explicit_mode = false;
     let mut target_vlan: Option<&str> = None;
 
-    for arg in args {
+    const VLAN_MODES: &[&str] = &["brief", "detail", "extensive", "summary"];
+    for (idx, arg) in args.iter().enumerate() {
         let low = arg.to_ascii_lowercase();
-        if matches_prefix(&low, "brief") {
-            mode = "brief";
-            explicit_mode = true;
-        } else if matches_prefix(&low, "detail") || matches_prefix(&low, "extensive") {
-            mode = "detail";
-            explicit_mode = true;
-        } else if matches_prefix(&low, "summary") {
-            mode = "summary";
-            explicit_mode = true;
-        } else {
+        // Exact VLAN name or numeric ID match takes priority over mode flags.
+        let matches_existing_vlan = dev
+            .vlans
+            .values()
+            .any(|v| v.name == *arg || v.vlan_id.to_string() == *arg);
+        if matches_existing_vlan && target_vlan.is_none() {
             target_vlan = Some(arg.as_str());
             if !explicit_mode {
                 mode = "detail";
+            }
+            continue;
+        }
+        match resolve_command_name(&low, VLAN_MODES) {
+            Ok("brief") if !explicit_mode => {
+                mode = "brief";
+                explicit_mode = true;
+            }
+            Ok("detail" | "extensive") if !explicit_mode => {
+                mode = "detail";
+                explicit_mode = true;
+            }
+            Ok("summary") if !explicit_mode => {
+                mode = "summary";
+                explicit_mode = true;
+            }
+            Ok(_) => {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + idx,
+                    "unexpected 'show vlans' argument",
+                ));
+            }
+            Err(e) if e.contains("ambiguous") => {
+                if matches_existing_vlan && target_vlan.is_none() {
+                    target_vlan = Some(arg.as_str());
+                    if !explicit_mode {
+                        mode = "detail";
+                    }
+                } else {
+                    return CliOutput::err(e);
+                }
+            }
+            Err(_) if target_vlan.is_none() => {
+                target_vlan = Some(arg.as_str());
+                if !explicit_mode {
+                    mode = "detail";
+                }
+            }
+            Err(_) => {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + idx,
+                    "unexpected 'show vlans' argument",
+                ));
             }
         }
     }
 
     if mode == "summary" {
+        if target_vlan.is_some() {
+            return CliOutput::err("error: cannot specify VLAN name with 'summary'");
+        }
         let total = dev.vlans.len();
+        let mut tagged_vlans = 0usize;
+        let mut untagged_vlans = 0usize;
+        for v in dev.vlans.values() {
+            let members = vlan_members(dev, v.vlan_id);
+            let has_tagged = members.iter().any(|(_, _, t)| *t);
+            let has_untagged = members.iter().any(|(_, _, t)| !*t);
+            if has_tagged {
+                tagged_vlans += 1;
+            } else if has_untagged {
+                untagged_vlans += 1;
+            }
+        }
         return CliOutput::ok(format!(
-            "VLANs summary:\n    Total: {total},   Configured VLANs: {total}\n    Internal VLANs: 0,  Temporary VLANs: 0\n\nDot1q VLANs summary:\n    Total: {total},  Tagged VLANs: {total}, Untagged VLANs: 0"
+            "VLANs summary:\n    Total: {total},   Configured VLANs: {total}\n    Internal VLANs: 0,  Temporary VLANs: 0\n\nDot1q VLANs summary:\n    Total: {total},  Tagged VLANs: {tagged_vlans}, Untagged VLANs: {untagged_vlans}"
         ));
+    }
+
+    if dev.vlans.is_empty() {
+        if let Some(name) = target_vlan {
+            return CliOutput::err(format!("error: vlan {name} not found"));
+        }
+        return CliOutput::ok("No VLANs configured.");
     }
 
     if mode == "detail" {
@@ -780,6 +913,11 @@ fn show_ethernet_switching(dev: &Device, tokens: &[String], arg_start: usize) ->
         ));
     }
     if resolved_es == "mac-learning-log" {
+        if dev.os_mode != SwitchOsMode::Legacy {
+            return CliOutput::err(
+                "error: 'show ethernet-switching mac-learning-log' is only supported in Legacy Non-ELS mode",
+            );
+        }
         if dev.mac_table.is_empty() {
             return CliOutput::ok("No MAC learning log entries.");
         }
@@ -791,7 +929,7 @@ fn show_ethernet_switching(dev: &Device, tokens: &[String], arg_start: usize) ->
                 .map(|v| v.name.as_str())
                 .unwrap_or("unknown");
             let verb = if e.dynamic {
-                format!("was learned on {}.0", e.interface)
+                format!("was learned on {}", format_es_unit(&e.interface))
             } else {
                 "was added".to_string()
             };
@@ -800,9 +938,18 @@ fn show_ethernet_switching(dev: &Device, tokens: &[String], arg_start: usize) ->
         return CliOutput::ok(out);
     }
     if resolved_es == "statistics" {
+        if dev.os_mode != SwitchOsMode::Legacy {
+            return CliOutput::err(
+                "error: 'show ethernet-switching statistics' is only supported in Legacy Non-ELS mode",
+            );
+        }
         let mut rx_total = 0u64;
         let mut tx_total = 0u64;
-        for iface in dev.interfaces.values().filter(|i| !i.is_logical) {
+        for iface in dev
+            .interfaces
+            .values()
+            .filter(|i| !i.is_logical && i.name != "lo0" && !matches!(i.port_mode, SwitchPortMode::Routed))
+        {
             rx_total += iface.rx_frames;
             tx_total += iface.tx_frames;
         }
@@ -849,10 +996,7 @@ fn show_eth_sw_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> 
         .interfaces
         .values()
         .enumerate()
-        .filter(|(_, i)| {
-            (!i.is_logical && !dev.lag_members.contains_key(&i.name) || i.name.starts_with("ae"))
-                && !matches!(i.port_mode, SwitchPortMode::Routed)
-        })
+        .filter(|(_, i)| is_switch_port_candidate(dev, i) && !matches!(i.port_mode, SwitchPortMode::Routed))
         .filter(|(_, i)| filter_if.is_none_or(|f| i.name == f))
         .collect();
 
@@ -894,11 +1038,11 @@ fn show_eth_sw_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> 
                 .values()
                 .filter(|m| m.interface == iface.name)
                 .count();
+            let unit_name = format_es_unit(&iface.name);
             out.push_str(&format!(
-                "Interface: {}.0, Index: {}, State: {state}, Port mode: {port_mode}\n\
+                "Interface: {unit_name}, Index: {}, State: {state}, Port mode: {port_mode}\n\
                  Ether type for the interface: 0x8100\n\
                  VLAN membership:\n",
-                iface.name,
                 68 + idx
             ));
             match &iface.port_mode {
@@ -958,7 +1102,7 @@ fn show_eth_sw_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> 
             } else {
                 "unblocked"
             };
-            let unit_name = format!("{}.0", iface.name);
+            let unit_name = format_es_unit(&iface.name);
             match &iface.port_mode {
                 SwitchPortMode::Access { vlan_id } => {
                     let vname = dev
@@ -980,6 +1124,12 @@ fn show_eth_sw_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> 
                     allowed_vlans,
                     native_vlan,
                 } => {
+                    if allowed_vlans.is_empty() {
+                        out.push_str(&format!(
+                            "{:<19} {:<10} {:<17} {:<5} {:<9} {}\n",
+                            unit_name, switching, "none", "-", "-", blocking
+                        ));
+                    }
                     for (i, vid) in allowed_vlans.iter().enumerate() {
                         let vname = dev
                             .vlans
@@ -1023,7 +1173,7 @@ fn show_eth_sw_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> 
         } else {
             "unblocked"
         };
-        let unit_name = format!("{}.0", iface.name);
+        let unit_name = format_es_unit(&iface.name);
         match &iface.port_mode {
             SwitchPortMode::Access { vlan_id } => {
                 let vname = dev
@@ -1045,6 +1195,12 @@ fn show_eth_sw_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> 
                 allowed_vlans,
                 native_vlan,
             } => {
+                if allowed_vlans.is_empty() {
+                    out.push_str(&format!(
+                        "{:<12} {:<6} {:<19} {:<5} {:<8} {}\n",
+                        unit_name, state, "none", "-", "-", blocking
+                    ));
+                }
                 for (i, vid) in allowed_vlans.iter().enumerate() {
                     let vname = dev
                         .vlans
@@ -1090,10 +1246,11 @@ fn show_eth_sw_table(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
                 let Some(vtok) = args.get(i + 1) else {
                     return CliOutput::err("error: missing VLAN name or ID after 'vlan'");
                 };
-                filter_vlan = vtok
-                    .parse::<u16>()
-                    .ok()
-                    .or_else(|| dev.vlans.values().find(|v| v.name == *vtok).map(|v| v.vlan_id));
+                filter_vlan = match vtok.parse::<u16>() {
+                    Ok(vid) if dev.vlans.contains_key(&vid) => Some(vid),
+                    Ok(_) => None,
+                    Err(_) => dev.vlans.values().find(|v| v.name == *vtok).map(|v| v.vlan_id),
+                };
                 if filter_vlan.is_none() {
                     return CliOutput::err(format!("error: vlan '{vtok}' not found"));
                 }
@@ -1103,7 +1260,15 @@ fn show_eth_sw_table(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
                 let Some(itok) = args.get(i + 1) else {
                     return CliOutput::err("error: missing interface name after 'interface'");
                 };
-                filter_if = Some(itok.split('.').next().unwrap_or(itok.as_str()).to_string());
+                let normalized = if dev.interfaces.contains_key(itok.as_str()) {
+                    itok.clone()
+                } else {
+                    itok.split('.').next().unwrap_or(itok.as_str()).to_string()
+                };
+                if !dev.interfaces.contains_key(&normalized) {
+                    return CliOutput::err(format!("error: interface '{itok}' not found"));
+                }
+                filter_if = Some(normalized);
                 i += 1;
             }
             Ok(_) => unreachable!(),
@@ -1130,24 +1295,36 @@ fn show_eth_sw_table(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
     let static_cnt = entries.len() - learned_cnt;
 
     if mode == "summary" {
-        let svi_cnt = dev
+        let matching_vlans: Vec<_> = dev
             .vlans
             .values()
+            .filter(|v| filter_vlan.is_none_or(|fv| v.vlan_id == fv))
+            .filter(|v| {
+                filter_if.as_ref().is_none_or(|fi| {
+                    vlan_members(dev, v.vlan_id)
+                        .iter()
+                        .any(|(m, _, _)| m == fi || m.split('.').next() == Some(fi.as_str()))
+                })
+            })
+            .collect();
+        let svi_cnt = matching_vlans
+            .iter()
             .filter(|v| v.l3_interface.is_some())
             .count();
-        let flood_cnt = dev.vlans.len();
+        let flood_cnt = matching_vlans.len();
         return CliOutput::ok(format!(
             "    Total                               : {}\n\
              \x20   L3 receive route entries            : {svi_cnt}\n\
              \x20   Dynamic entries                     : {learned_cnt}\n\
+             \x20   Static entries                      : {static_cnt}\n\
              \x20   Flood entries                       : {flood_cnt}",
-            entries.len() + svi_cnt + flood_cnt
+            learned_cnt + static_cnt + svi_cnt + flood_cnt
         ));
     }
 
     if mode == "detail" {
         if entries.is_empty() {
-            return CliOutput::ok("Ethernet-switching table: 0 entries, 0 learned, 0 persistent entries");
+            return CliOutput::ok("Ethernet-switching table (detail): 0 entries");
         }
         let mut out = String::new();
         for e in &entries {
@@ -1157,11 +1334,11 @@ fn show_eth_sw_table(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
                 .map(|v| v.name.as_str())
                 .unwrap_or("unknown");
             out.push_str(&format!(
-                "VLAN: {vname} (tag {}), MAC: {}, Type: {}, Age: 0, Logical interface: {}.0\n",
+                "VLAN: {vname} (tag {}), MAC: {}, Type: {}, Age: 0, Logical interface: {}\n",
                 e.vlan_id,
                 e.mac,
                 if e.dynamic { "Learn" } else { "Static" },
-                e.interface
+                format_es_unit(&e.interface)
             ));
         }
         return CliOutput::ok(out);
@@ -1183,11 +1360,11 @@ fn show_eth_sw_table(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
                 .unwrap_or("unknown");
             let flags = if e.dynamic { "D,L" } else { "S" };
             out.push_str(&format!(
-                "   {:<17} {:<19} {:<10} {}.0\n",
+                "   {:<17} {:<19} {:<10} {}\n",
                 vname,
                 e.mac.to_string(),
                 flags,
-                e.interface
+                format_es_unit(&e.interface)
             ));
         }
         return CliOutput::ok(out);
@@ -1210,12 +1387,12 @@ fn show_eth_sw_table(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
             .map(|v| v.name.as_str())
             .unwrap_or("unknown");
         out.push_str(&format!(
-            "  {:<17} {:<17} {:<12} {:>3} {}.0\n",
+            "  {:<17} {:<17} {:<12} {:>3} {}\n",
             vname,
             e.mac.to_string(),
             if e.dynamic { "Learn" } else { "Static" },
             0,
-            e.interface
+            format_es_unit(&e.interface)
         ));
     }
     CliOutput::ok(out)
@@ -1247,13 +1424,15 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
 
     let (proto_name, prio, hello, max_age, fwd_delay) = detect_stp_params(dev);
 
+    let stp_disabled = proto_name == "None (Disabled)";
+
     if resolved == "bridge" || resolved == "mstp" {
         let root_id = dev
             .stp_ports
             .values()
             .next()
             .map(|s| s.root_id.clone())
-            .unwrap_or_else(|| format!("{prio}.{}", base_mac.replace(':', "")));
+            .unwrap_or_else(|| format!("{prio}.{base_mac}"));
         return CliOutput::ok(format!(
             "STP bridge parameters\n\
              Context ID                          : 0\n\
@@ -1272,6 +1451,9 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
     }
 
     if resolved == "interface" {
+        if stp_disabled {
+            return CliOutput::ok("Spanning tree protocol is disabled.");
+        }
         let compact_mac = base_mac.replace(':', "");
         let mut out = String::from(
             "Spanning tree interface parameters for instance 0\n\n\
@@ -1279,16 +1461,11 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
              \x20                        port ID        bridge ID          Cost\n",
         );
         let mut count = 0;
-        for (idx, iface) in dev
-            .interfaces
-            .values()
-            .filter(|i| {
-                (!i.is_logical && !dev.lag_members.contains_key(&i.name) || i.name.starts_with("ae"))
-                    && !matches!(i.port_mode, SwitchPortMode::Routed)
-            })
-            .enumerate()
-        {
-            if !iface.is_up() {
+        for (idx, iface) in dev.interfaces.values().enumerate() {
+            if !is_switch_port_candidate(dev, iface)
+                || matches!(iface.port_mode, SwitchPortMode::Routed)
+                || !iface.is_up()
+            {
                 continue;
             }
             count += 1;
@@ -1306,7 +1483,7 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
                 };
             out.push_str(&format!(
                 "{:<12} {:>7}      {:>7}  {:<18} {:<7} {:<6} {}\n",
-                format!("{}.0", iface.name),
+                format_es_unit(&iface.name),
                 pid,
                 pid,
                 des_br,
@@ -1323,12 +1500,13 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
 
     if resolved == "statistics" {
         let mut out = String::from("Interface    BPDUs Transmitted    BPDUs Received\n");
+        let bpdu_tx = if stp_disabled { 0 } else { 12 };
         for iface in dev
             .interfaces
             .values()
-            .filter(|i| !i.is_logical && i.is_up() && !matches!(i.port_mode, SwitchPortMode::Routed))
+            .filter(|i| is_switch_port_candidate(dev, i) && i.is_up() && !matches!(i.port_mode, SwitchPortMode::Routed))
         {
-            out.push_str(&format!("{:<12} {:<20} {}\n", format!("{}.0", iface.name), 12, 0));
+            out.push_str(&format!("{:<12} {:<20} {}\n", format_es_unit(&iface.name), bpdu_tx, 0));
         }
         return CliOutput::ok(out);
     }
@@ -1379,9 +1557,33 @@ fn detect_stp_params(dev: &Device) -> (&'static str, String, String, String, Str
     (proto, prio, hello, max_age, fwd)
 }
 
+fn is_lldp_disabled(dev: &Device) -> bool {
+    dev.junos
+        .as_ref()
+        .and_then(|j| j.active.get_path(&["protocols".into(), "lldp".into(), "disable".into()]))
+        .is_some_and(|n| n.active)
+}
+
+fn is_lldp_if_disabled(dev: &Device, if_name: &str) -> bool {
+    if is_lldp_disabled(dev) {
+        return true;
+    }
+    let Some(j) = &dev.junos else {
+        return false;
+    };
+    j.active
+        .get_path(&[
+            "protocols".into(),
+            "lldp".into(),
+            "interface".into(),
+            if_name.into(),
+            "disable".into(),
+        ])
+        .is_some_and(|n| n.active)
+}
+
 fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
-    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     if args.len() > 1 {
         return CliOutput::err(syntax_caret(
             tokens,
@@ -1389,11 +1591,22 @@ fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
             "unknown 'show lldp' argument",
         ));
     }
-    let lldp_disabled = dev
-        .junos
-        .as_ref()
-        .and_then(|j| j.active.get_path(&["protocols".into(), "lldp".into(), "disable".into()]))
-        .is_some_and(|n| n.active);
+    let resolved = if let Some(raw) = args.first() {
+        let low = raw.to_ascii_lowercase();
+        match resolve_command_name(
+            &low,
+            &["detail", "local-information", "neighbors", "statistics"],
+        ) {
+            Ok(v) => v,
+            Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+            Err(_) => {
+                return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show lldp' argument"));
+            }
+        }
+    } else {
+        "detail"
+    };
+    let lldp_disabled = is_lldp_disabled(dev);
     let chassis_mac = dev
         .interfaces
         .values()
@@ -1401,7 +1614,7 @@ fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
         .map(|i| i.mac.to_string())
         .unwrap_or_else(|| "02:4a:00:00:00:00".to_string());
 
-    if sub.is_empty() || matches_prefix(&sub, "detail") {
+    if resolved == "detail" {
         let interval = dev
             .junos
             .as_ref()
@@ -1426,7 +1639,7 @@ fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
         ));
     }
 
-    if matches_prefix(&sub, "local-information") {
+    if resolved == "local-information" {
         let mut out = format!(
             "LLDP Local Information details\n\n\
              Chassis ID   : {chassis_mac}\n\
@@ -1437,10 +1650,15 @@ fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
              \x20   Enabled         : Bridge Router\n\n\
              Interface name    Parent Interface  SNMP Index      Interface description    Status\n",
             dev.name,
-            dev.kind.sku_name(),
-            dev.os_mode.junos_version()
+            effective_hw_model(dev),
+            effective_junos_version(dev)
         );
-        for (idx, iface) in dev.interfaces.values().filter(|i| !i.is_logical).enumerate() {
+        for (idx, iface) in dev
+            .interfaces
+            .values()
+            .filter(|i| !i.is_logical && i.name != "lo0")
+            .enumerate()
+        {
             if iface.is_up() {
                 out.push_str(&format!(
                     "{:<17} -                 {:<15} {:<24} Up\n",
@@ -1453,22 +1671,38 @@ fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
         return CliOutput::ok(out);
     }
 
-    if matches_prefix(&sub, "neighbors") {
+    if resolved == "neighbors" {
         if lldp_disabled {
             return CliOutput::ok("LLDP is disabled.");
         }
         let mut rows = Vec::new();
         if !dev.lldp_neighbors.is_empty() {
             for n in dev.lldp_neighbors.values() {
+                if is_lldp_if_disabled(dev, &n.local_if) {
+                    continue;
+                }
                 rows.push(format!(
                     "{:<18} {:<19} {:<19} {:<18} {}",
                     n.local_if, "-", n.chassis_mac, n.port_id, n.system_name
                 ));
             }
         } else {
-            for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.is_up()) {
+            for iface in dev
+                .interfaces
+                .values()
+                .filter(|i| !i.is_logical && i.name != "lo0" && i.is_up())
+            {
+                if is_lldp_if_disabled(dev, &iface.name) {
+                    continue;
+                }
                 if let Some((_, peer_id, peer_if)) = topo.peer_of(dev.id, &iface.name) {
                     if let Some(peer) = topo.devices.get(&peer_id) {
+                        if is_lldp_if_disabled(peer, &peer_if) {
+                            continue;
+                        }
+                        if peer.interfaces.get(&peer_if).is_some_and(|pi| !pi.is_up()) {
+                            continue;
+                        }
                         let peer_mac = peer
                             .interfaces
                             .get(&peer_if)
@@ -1497,10 +1731,22 @@ fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
         ));
     }
 
-    if matches_prefix(&sub, "statistics") {
+    if resolved == "statistics" {
         let mut out = String::from("Interface    Parent Interface  Received  Unknown TLVs  Transmitted\n");
-        for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.is_up()) {
-            out.push_str(&format!("{:<12} -                 10        0             12\n", iface.name));
+        for iface in dev
+            .interfaces
+            .values()
+            .filter(|i| !i.is_logical && i.name != "lo0" && i.is_up())
+        {
+            let (rx, tx) = if is_lldp_if_disabled(dev, &iface.name) {
+                (0, 0)
+            } else {
+                (10, 12)
+            };
+            out.push_str(&format!(
+                "{:<12} -                 {rx:<9} 0             {tx}\n",
+                iface.name
+            ));
         }
         return CliOutput::ok(out);
     }
@@ -1630,31 +1876,62 @@ fn show_system(
         return CliOutput::ok(lines.join("\n"));
     }
     if resolved_sys == "alarms" {
-        return CliOutput::ok("No alarms currently active");
+        if dev.security.alarms.is_empty() {
+            return CliOutput::ok("No alarms currently active");
+        }
+        return CliOutput::ok(format!(
+            "{} alarms currently active\n{}",
+            dev.security.alarms.len(),
+            dev.security.alarms.join("\n")
+        ));
     }
     if resolved_sys == "processes" {
-        return CliOutput::ok(
+        let mut out = String::from(
             "  PID TT  STAT      TIME COMMAND\n\
                  1 ??  ILs    0:01.02 /sbin/init\n\
                920 ??  Ss     0:03.10 /usr/sbin/mgd -N\n\
                945 ??  Ss     0:05.42 /usr/sbin/rpd -N\n\
-               960 ??  Ss     0:02.18 /usr/sbin/dcd -N\n\
-               972 ??  Ss     0:04.05 /usr/sbin/flowd_srx -N\n\
-               988 ??  Ss     0:01.40 /usr/sbin/iked -N",
+               960 ??  Ss     0:02.18 /usr/sbin/dcd -N",
         );
+        if dev.kind == DeviceKind::Router {
+            out.push_str(
+                "\n  972 ??  Ss     0:04.05 /usr/sbin/flowd_srx -N\n\
+                  988 ??  Ss     0:01.40 /usr/sbin/iked -N",
+            );
+        }
+        return CliOutput::ok(out);
     }
     if resolved_sys == "services" {
-        if args.get(1).is_some_and(|s| matches_prefix(&s.to_ascii_lowercase(), "dhcp")) {
-            return show_dhcp(dev, tokens, arg_start + 2);
-        }
-        if args.len() > 1 {
+        if let Some(s1) = args.get(1) {
+            if resolve_command_name(&s1.to_ascii_lowercase(), &["dhcp"]).is_ok() {
+                if !dev.kind.is_l3_capable() {
+                    return CliOutput::err("error: 'show system services dhcp' is not supported on this device platform");
+                }
+                return show_dhcp(dev, tokens, arg_start + 2);
+            }
             return CliOutput::err(syntax_caret(
                 tokens,
                 arg_start + 1,
                 "unknown 'show system services' argument",
             ));
         }
-        return CliOutput::ok("System services: ssh, netconf, web-management");
+        let configured: Vec<String> = dev
+            .junos
+            .as_ref()
+            .and_then(|j| j.active.get_path(&["system".into(), "services".into()]))
+            .filter(|n| n.active)
+            .map(|n| {
+                n.children
+                    .iter()
+                    .filter(|(_, c)| c.active)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if configured.is_empty() {
+            return CliOutput::ok("System services: ssh, netconf, web-management");
+        }
+        return CliOutput::ok(format!("System services: {}", configured.join(", ")));
     }
     if resolved_sys == "configuration" {
         return show_configuration(dev, &args[1..], stages);
@@ -1663,7 +1940,10 @@ fn show_system(
         let Some(j) = &dev.junos else {
             return CliOutput::err("error: no Junos config");
         };
-        if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("compare")) {
+        if args
+            .get(1)
+            .is_some_and(|a| resolve_command_name(&a.to_ascii_lowercase(), &["compare"]).is_ok())
+        {
             if args.len() > 4 {
                 return CliOutput::err(syntax_caret(
                     tokens,
@@ -1740,16 +2020,43 @@ fn show_system(
         };
         return match node_opt {
             Some(cfg) => {
-                if stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplaySet))) {
-                    CliOutput::ok(cfg.render_set(&[]).join("\n"))
-                } else if stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplayXml))) {
-                    let xml = cfg.render_xml(&[]);
-                    CliOutput::ok(if xml.is_empty() { "<configuration/>".into() } else { xml })
-                } else if stages.is_some_and(|st| st.iter().any(|s| matches!(s, PipeStage::DisplayInheritance))) {
-                    CliOutput::ok(cfg.render_with_inheritance(&[]))
-                } else {
-                    CliOutput::ok(cfg.render_hierarchical(&[]))
+                if let Some(st) = stages {
+                    for stage in st {
+                        if let PipeStage::Compare(rb_idx) = stage {
+                            let target_opt = match rb_idx {
+                                None | Some(0) => Some(&j.active),
+                                Some(n) => j.rollbacks.get(*n - 1).map(|e| &e.config),
+                            };
+                            let Some(target) = target_opt else {
+                                return CliOutput::err(format!(
+                                    "error: rollback {} not found",
+                                    rb_idx.unwrap_or(0)
+                                ));
+                            };
+                            let d = diff_configs(cfg, target);
+                            return CliOutput::ok(if d.is_empty() {
+                                "No differences".into()
+                            } else {
+                                d
+                            });
+                        }
+                    }
+                    if st.iter().any(|s| matches!(s, PipeStage::DisplaySet)) {
+                        return CliOutput::ok(cfg.render_set(&[]).join("\n"));
+                    }
+                    if st.iter().any(|s| matches!(s, PipeStage::DisplayXml)) {
+                        let xml = cfg.render_xml(&[]);
+                        return CliOutput::ok(if xml.is_empty() {
+                            "<configuration/>".into()
+                        } else {
+                            xml
+                        });
+                    }
+                    if st.iter().any(|s| matches!(s, PipeStage::DisplayInheritance)) {
+                        return CliOutput::ok(cfg.render_with_inheritance(&[]));
+                    }
                 }
+                CliOutput::ok(cfg.render_hierarchical(&[]))
             }
             None => CliOutput::err(format!("error: rollback {idx} not found")),
         };
@@ -1771,10 +2078,29 @@ fn show_chassis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput 
         ));
     }
     let sub = args[0].to_ascii_lowercase();
+    const CHASSIS_SUBS: &[&str] = &[
+        "alarms",
+        "environment",
+        "fpc",
+        "hardware",
+        "mac-addresses",
+        "routing-engine",
+    ];
+    let resolved_ch = match resolve_command_name(&sub, CHASSIS_SUBS) {
+        Ok(v) => v,
+        Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+        Err(_) => {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start,
+                "unknown 'show chassis' argument",
+            ));
+        }
+    };
     let model = effective_hw_model(dev);
     let serial = format!("LJLAB{:07}", dev.id.0);
 
-    if matches_prefix(&sub, "hardware") {
+    if resolved_ch == "hardware" {
         let psu_line = if dev.kind.is_switch() {
             "Power Supply 0                                           PS 30W AC"
         } else {
@@ -1789,10 +2115,10 @@ fn show_chassis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput 
              \x20 CPU                     BUILTIN      BUILTIN           FPC CPU\n\
              \x20 PIC 0                   BUILTIN      BUILTIN           {}x 10/100/1000 Base-T\n\
              {psu_line}",
-            dev.interfaces.values().filter(|i| !i.is_logical).count()
+            dev.interfaces.values().filter(|i| !i.is_logical && i.name != "lo0").count()
         ));
     }
-    if matches_prefix(&sub, "environment") {
+    if resolved_ch == "environment" {
         return CliOutput::ok(
             "Class Item                           Status     Measurement\n\
              Power FPC 0 Power Supply 0           OK\n\
@@ -1800,10 +2126,17 @@ fn show_chassis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput 
                    FPC 0 GEPHY2                   OK         25 degrees C / 77 degrees F",
         );
     }
-    if matches_prefix(&sub, "alarms") {
-        return CliOutput::ok("No alarms currently active");
+    if resolved_ch == "alarms" {
+        if dev.security.alarms.is_empty() {
+            return CliOutput::ok("No alarms currently active");
+        }
+        return CliOutput::ok(format!(
+            "{} alarms currently active\n{}",
+            dev.security.alarms.len(),
+            dev.security.alarms.join("\n")
+        ));
     }
-    if matches_prefix(&sub, "mac-addresses") {
+    if resolved_ch == "mac-addresses" {
         let base_mac = dev
             .interfaces
             .values()
@@ -1816,14 +2149,14 @@ fn show_chassis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput 
              \x20     Public count            64"
         ));
     }
-    if matches_prefix(&sub, "fpc") {
+    if resolved_ch == "fpc" {
         return CliOutput::ok(
             "                     Temp  CPU Utilization (%)   Memory    Utilization (%)\n\
              Slot State            (C)  Total  Interrupt      DRAM (MB) Heap     Buffer\n\
-               0  Online                   16          0       512                   49",
+               0  Online           25     16      0             512       12       49",
         );
     }
-    if matches_prefix(&sub, "routing-engine") {
+    if resolved_ch == "routing-engine" {
         let re_model = format!("RE-{model}");
         return CliOutput::ok(format!(
             "Routing Engine status:\n\
@@ -1869,7 +2202,7 @@ fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         "Interface    Admin       Oper    Max        Priority       Power          Class\n\
          \x20            status      status  power                     consumption\n",
     );
-    for iface in dev.interfaces.values().filter(|i| !i.is_logical) {
+    for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.name != "lo0") {
         let adm = if iface.poe_disabled {
             "Disabled"
         } else {
@@ -1914,10 +2247,72 @@ fn is_known_routing_table(dev: &Device, t: &str) -> bool {
     if matches!(t, "inet.0" | "inet6.0" | "inet.3" | "mpls.0") {
         return true;
     }
-    if let Some(vrf) = t.strip_suffix(".inet.0") {
+    if let Some(vrf) = t.strip_suffix(".inet.0").or_else(|| t.strip_suffix(".inet6.0")) {
         return dev.routing_instances.contains_key(vrf);
     }
     false
+}
+
+fn format_route_summary_from_table(
+    dev: &Device,
+    table: &str,
+    prefix_filter: Option<&str>,
+    proto_filter: Option<&str>,
+) -> String {
+    let text = format_routing_table_with_options(dev, Some(table), prefix_filter, proto_filter);
+    let mut destinations = 0usize;
+    let mut routes = 0usize;
+    let mut active = 0usize;
+    let mut by_proto: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    let mut in_route_block = false;
+    for line in text.lines() {
+        if line.contains('[') && line.contains('/') && line.contains(']') {
+            if let Some(bpos) = line.find('[') {
+                let before = line[..bpos].trim_end();
+                let is_active = before.ends_with('*');
+                let pfx_part = before.trim_end_matches('*').trim();
+                let is_new_dest = !pfx_part.is_empty() && pfx_part != line.trim();
+                if is_new_dest || !in_route_block {
+                    destinations += 1;
+                }
+                in_route_block = true;
+                let proto = line[bpos + 1..]
+                    .split('/')
+                    .next()
+                    .unwrap_or("Unknown")
+                    .to_string();
+                let entry = by_proto.entry(proto).or_default();
+                entry.0 += 1;
+                routes += 1;
+                if is_active {
+                    entry.1 += 1;
+                    active += 1;
+                }
+            }
+        } else if line.trim().is_empty() {
+            in_route_block = false;
+        }
+    }
+    let rid = dev
+        .primary_l3_ips()
+        .first()
+        .map(|(_, c)| c.addr.to_string())
+        .unwrap_or_else(|| "0.0.0.0".to_string());
+    let mut out = format!(
+        "Router ID: {rid}\n\n{table}: {destinations} destinations, {routes} routes ({active} active, 0 holddown, 0 hidden)\n"
+    );
+    for proto_order in [
+        "Direct", "Local", "Static", "OSPF", "IS-IS", "RIP", "BGP", "LDP", "MPLS",
+    ] {
+        if let Some((tot, act)) = by_proto.remove(proto_order) {
+            out.push_str(&format!("{proto_order:>20}: {tot:>6} routes, {act:>6} active\n"));
+        }
+    }
+    for (proto, (tot, act)) in by_proto {
+        out.push_str(&format!("{proto:>20}: {tot:>6} routes, {act:>6} active\n"));
+    }
+    out
 }
 
 fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
@@ -1932,6 +2327,7 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let mut summary = false;
     let mut terse = false;
     let mut detail = false;
+    let mut forwarding_table = false;
 
     const VALID_PROTOS: &[&str] = &[
         "bgp", "direct", "isis", "ldp", "local", "mpls", "ospf", "rip", "static",
@@ -1956,12 +2352,26 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             || args[i].parse::<Ipv6Cidr>().is_ok()
             || args[i].parse::<Ipv6Addr>().is_ok()
         {
+            if prefix_filter.is_some() {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + i,
+                    "duplicate prefix filter in 'show route'",
+                ));
+            }
             prefix_filter = Some(args[i].clone());
             i += 1;
             continue;
         }
         match resolve_command_name(&low, ROUTE_FLAGS) {
             Ok("table") => {
+                if table.is_some() {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i,
+                        "duplicate 'table'/'instance' filter in 'show route'",
+                    ));
+                }
                 let Some(tname) = args.get(i + 1) else {
                     return CliOutput::err("error: missing table name after 'table'");
                 };
@@ -1976,6 +2386,13 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                 i += 2;
             }
             Ok("protocol") => {
+                if proto_filter.is_some() {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i,
+                        "duplicate 'protocol' filter in 'show route'",
+                    ));
+                }
                 let Some(p) = args.get(i + 1) else {
                     return CliOutput::err("error: missing protocol name after 'protocol'");
                 };
@@ -2023,6 +2440,13 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                 i += 1;
             }
             Ok("instance") => {
+                if table.is_some() {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        arg_start + i,
+                        "duplicate 'table'/'instance' filter in 'show route'",
+                    ));
+                }
                 let Some(inst) = args.get(i + 1) else {
                     let names: Vec<_> = dev.routing_instances.keys().cloned().collect();
                     return CliOutput::ok(if names.is_empty() {
@@ -2042,19 +2466,8 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                 i += 2;
             }
             Ok("forwarding-table") => {
-                if i + 1 < args.len() {
-                    return CliOutput::err(syntax_caret(
-                        tokens,
-                        arg_start + i + 1,
-                        "unknown 'show route forwarding-table' argument",
-                    ));
-                }
-                let mut out = format_routing_table_for(dev, Some("inet.0"));
-                if !dev.mpls_lfib.is_empty() {
-                    out.push('\n');
-                    out.push_str(&format_routing_table_for(dev, Some("mpls.0")));
-                }
-                return CliOutput::ok(out);
+                forwarding_table = true;
+                i += 1;
             }
             Ok(_) => unreachable!(),
             Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
@@ -2072,66 +2485,62 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         }
     }
 
+    let is_v6_prefix = prefix_filter.as_deref().is_some_and(|p| p.contains(':'));
+    let default_table = if is_v6_prefix { "inet6.0" } else { "inet.0" };
+
+    if forwarding_table {
+        let mut tables: Vec<String> = Vec::new();
+        if let Some(ref t) = table {
+            tables.push(t.clone());
+        } else if is_v6_prefix {
+            tables.push("inet6.0".to_string());
+        } else {
+            tables.push("inet.0".to_string());
+            let has_v6 = dev.interfaces.values().any(|iface| !iface.ipv6.is_empty())
+                || !dev.static_routes_v6.is_empty();
+            if has_v6 {
+                tables.push("inet6.0".to_string());
+            }
+            if !dev.mpls_lfib.is_empty() {
+                tables.push("mpls.0".to_string());
+            }
+        }
+        if summary {
+            let parts: Vec<String> = tables
+                .iter()
+                .map(|t| {
+                    format_route_summary_from_table(
+                        dev,
+                        t,
+                        prefix_filter.as_deref(),
+                        proto_filter.as_deref(),
+                    )
+                })
+                .collect();
+            return CliOutput::ok(parts.join("\n"));
+        }
+        let parts: Vec<String> = tables
+            .iter()
+            .map(|t| {
+                format_routing_table_with_options(
+                    dev,
+                    Some(t),
+                    prefix_filter.as_deref(),
+                    proto_filter.as_deref(),
+                )
+            })
+            .collect();
+        return CliOutput::ok(parts.join("\n"));
+    }
+
     if summary {
-        let rid = dev
-            .primary_l3_ips()
-            .first()
-            .map(|(_, c)| c.addr.to_string())
-            .unwrap_or_else(|| "0.0.0.0".to_string());
-        let direct_cnt: usize = dev
-            .interfaces
-            .values()
-            .filter(|i| i.is_up() && i.routing_instance.is_none())
-            .map(|i| i.ipv4.len())
-            .sum();
-        let local_cnt = direct_cnt;
-        let static_cnt = dev.static_routes.len();
-        let ospf_cnt = dev
-            .dynamic_routes
-            .iter()
-            .filter(|r| r.vrf.is_none() && r.protocol == RoutingProtocol::Ospf)
-            .count();
-        let bgp_cnt = dev
-            .dynamic_routes
-            .iter()
-            .filter(|r| r.vrf.is_none() && r.protocol == RoutingProtocol::Bgp)
-            .count();
-        let isis_cnt = dev
-            .dynamic_routes
-            .iter()
-            .filter(|r| r.vrf.is_none() && r.protocol == RoutingProtocol::Isis)
-            .count();
-        let rip_cnt = dev
-            .dynamic_routes
-            .iter()
-            .filter(|r| r.vrf.is_none() && r.protocol == RoutingProtocol::Rip)
-            .count();
-        let total = direct_cnt + local_cnt + static_cnt + ospf_cnt + bgp_cnt + isis_cnt + rip_cnt;
-        let mut out = format!(
-            "Router ID: {rid}\n\ninet.0: {total} destinations, {total} routes ({total} active, 0 holddown, 0 hidden)\n"
-        );
-        if direct_cnt > 0 {
-            out.push_str(&format!("              Direct: {direct_cnt:>6} routes, {direct_cnt:>6} active\n"));
-        }
-        if local_cnt > 0 {
-            out.push_str(&format!("               Local: {local_cnt:>6} routes, {local_cnt:>6} active\n"));
-        }
-        if static_cnt > 0 {
-            out.push_str(&format!("              Static: {static_cnt:>6} routes, {static_cnt:>6} active\n"));
-        }
-        if ospf_cnt > 0 {
-            out.push_str(&format!("                OSPF: {ospf_cnt:>6} routes, {ospf_cnt:>6} active\n"));
-        }
-        if isis_cnt > 0 {
-            out.push_str(&format!("               IS-IS: {isis_cnt:>6} routes, {isis_cnt:>6} active\n"));
-        }
-        if rip_cnt > 0 {
-            out.push_str(&format!("                 RIP: {rip_cnt:>6} routes, {rip_cnt:>6} active\n"));
-        }
-        if bgp_cnt > 0 {
-            out.push_str(&format!("                 BGP: {bgp_cnt:>6} routes, {bgp_cnt:>6} active\n"));
-        }
-        return CliOutput::ok(out);
+        let target_table = table.as_deref().unwrap_or(default_table);
+        return CliOutput::ok(format_route_summary_from_table(
+            dev,
+            target_table,
+            prefix_filter.as_deref(),
+            proto_filter.as_deref(),
+        ));
     }
 
     let filtered = format_routing_table_with_options(
@@ -2147,53 +2556,60 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         let mut idx = 0usize;
         let mut last_dest = String::new();
         while idx < lines.len() {
-            if let Some(bpos) = lines[idx].find('[') {
-                if lines[idx][bpos..].contains('/') {
-                    let prefix_part = lines[idx][..bpos].trim_end_matches('*').trim();
+            let line = lines[idx];
+            if let Some(bpos) = line.find('[') {
+                if line[bpos..].contains('/') && line[bpos..].contains(']') {
+                    let prefix_part = line[..bpos].trim_end_matches('*').trim();
                     if !prefix_part.is_empty() {
                         last_dest = prefix_part.to_string();
                     }
-                    let meta = lines[idx][bpos.saturating_sub(1)..].trim();
-                    let hop = lines
-                        .get(idx + 1)
-                        .map(|h| h.trim().trim_start_matches('>').trim())
-                        .unwrap_or("");
+                    let meta = line[bpos.saturating_sub(1)..].trim();
                     let active = if meta.starts_with('*') { "*" } else { " " };
-                    let proto_ch = lines[idx][bpos + 1..].chars().next().unwrap_or('?');
-                    let pref = lines[idx][bpos..]
+                    let proto_ch = line[bpos + 1..].chars().next().unwrap_or('?');
+                    let pref = line[bpos..]
                         .split('/')
                         .nth(1)
                         .and_then(|s| s.split(']').next())
                         .unwrap_or("0");
-                    out.push_str(&format!(
-                        "{active} ? {last_dest:<18} {proto_ch} {pref:>3}                     {hop}\n"
-                    ));
-                    idx += if idx + 1 < lines.len() { 2 } else { 1 };
+                    let mut hop_idx = idx + 1;
+                    let mut emitted_hop = false;
+                    while hop_idx < lines.len() {
+                        let hline = lines[hop_idx].trim();
+                        if hline.is_empty() || (hline.contains('[') && hline.contains('/') && hline.contains(']')) {
+                            break;
+                        }
+                        if hline.starts_with('>') || hline.starts_with("to ") || hline.starts_with("Local via ") || hline.starts_with("Discard") || hline.starts_with("Reject") {
+                            let hop = hline.trim_start_matches('>').trim();
+                            if !emitted_hop {
+                                out.push_str(&format!(
+                                    "{active} ? {last_dest:<18} {proto_ch} {pref:>3}                     {hop}\n"
+                                ));
+                                emitted_hop = true;
+                            } else {
+                                out.push_str(&format!(
+                                    "                                               {hop}\n"
+                                ));
+                            }
+                            hop_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !emitted_hop {
+                        out.push_str(&format!(
+                            "{active} ? {last_dest:<18} {proto_ch} {pref:>3}\n"
+                        ));
+                    }
+                    idx = hop_idx;
                     continue;
                 }
             }
-            if idx + 2 < lines.len() && lines[idx + 1].contains('[') && lines[idx + 1].contains('/') {
-                let prefix_part = lines[idx].trim();
-                if !prefix_part.is_empty() {
+            if idx + 1 < lines.len() && lines[idx + 1].contains('[') && lines[idx + 1].contains('/') && lines[idx + 1].contains(']') {
+                let prefix_part = line.trim();
+                if !prefix_part.is_empty() && !prefix_part.contains(' ') {
                     last_dest = prefix_part.to_string();
                 }
-                let meta = lines[idx + 1].trim();
-                let hop = lines[idx + 2].trim().trim_start_matches('>').trim();
-                let active = if meta.starts_with('*') { "*" } else { " " };
-                let proto_ch = meta
-                    .split('[')
-                    .nth(1)
-                    .and_then(|s| s.chars().next())
-                    .unwrap_or('?');
-                let pref = meta
-                    .split('/')
-                    .nth(1)
-                    .and_then(|s| s.split(']').next())
-                    .unwrap_or("0");
-                out.push_str(&format!(
-                    "{active} ? {last_dest:<18} {proto_ch} {pref:>3}                     {hop}\n"
-                ));
-                idx += 3;
+                idx += 1;
             } else {
                 idx += 1;
             }
@@ -2202,8 +2618,22 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     }
 
     if detail {
-        let mut out = filtered;
-        out.push_str("\n  State: <Active Int Ext>\n  Task: RT\n");
+        let mut out = String::new();
+        let lines: Vec<&str> = filtered.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            out.push_str(line);
+            out.push('\n');
+            let is_hop = line.trim().starts_with('>')
+                || line.trim().starts_with("Local via ")
+                || line.trim().starts_with("to ");
+            let next_is_hop = lines.get(idx + 1).is_some_and(|n| {
+                let nt = n.trim();
+                nt.starts_with('>') || nt.starts_with("to ") || nt.starts_with("Local via ")
+            });
+            if is_hop && !next_is_hop {
+                out.push_str("                State: <Active Int Ext>\n                Task: RT\n");
+            }
+        }
         return CliOutput::ok(out);
     }
 
@@ -2269,27 +2699,59 @@ fn show_ospf(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             CliOutput::ok(out)
         }
         "database" => {
-            let mut out = String::from(
-                "    OSPF link state database, Area 0.0.0.0\nType       ID               Adv Rtr          Metric\n",
-            );
-            for n in &dev.ospf_neighbors {
-                out.push_str(&format!(
-                    "Router     {:<16} {:<16} 1\n",
-                    n.neighbor_id, n.neighbor_id
-                ));
-            }
             if dev.ospf_neighbors.is_empty() {
-                out.push_str("(no OSPF LSAs learned)\n");
+                return CliOutput::ok(
+                    "    OSPF link state database\nType       ID               Adv Rtr          Metric\n(no OSPF LSAs learned)\n",
+                );
+            }
+            let mut by_area: std::collections::BTreeMap<&str, Vec<_>> =
+                std::collections::BTreeMap::new();
+            for n in &dev.ospf_neighbors {
+                by_area.entry(n.area.as_str()).or_default().push(n);
+            }
+            let mut out = String::new();
+            for (area, nbrs) in by_area {
+                out.push_str(&format!(
+                    "    OSPF link state database, Area {area}\nType       ID               Adv Rtr          Metric\n"
+                ));
+                for n in nbrs {
+                    out.push_str(&format!(
+                        "Router     {:<16} {:<16} 1\n",
+                        n.neighbor_id, n.neighbor_id
+                    ));
+                }
             }
             CliOutput::ok(out)
         }
         "interface" => {
-            let mut out = String::from("Interface           State   Area            Neighbor Count\n");
+            let mut by_if: std::collections::BTreeMap<String, (String, usize)> =
+                std::collections::BTreeMap::new();
+            if let Some(j) = &dev.junos {
+                if let Some(areas) = j.active.get_path(&["protocols".into(), "ospf".into(), "area".into()]) {
+                    if areas.active {
+                        for (area_id, anode) in &areas.children {
+                            if !anode.active {
+                                continue;
+                            }
+                            if let Some(ifs) = anode.children.get("interface").filter(|n| n.active) {
+                                for (ifn, inode) in &ifs.children {
+                                    if inode.active && !inode.children.get("disable").is_some_and(|d| d.active) {
+                                        by_if.entry(ifn.clone()).or_insert_with(|| (area_id.clone(), 0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for n in &dev.ospf_neighbors {
-                out.push_str(&format!(
-                    "{:<19} PtToPt  {:<15} 1\n",
-                    n.interface, n.area
-                ));
+                let entry = by_if.entry(n.interface.clone()).or_insert_with(|| (n.area.clone(), 0));
+                entry.0 = n.area.clone();
+                entry.1 += 1;
+            }
+            let mut out = String::from("Interface           State   Area            Neighbor Count\n");
+            for (ifn, (area, cnt)) in by_if {
+                out.push_str(&format!("{ifn:<19} PtToPt  {area:<15} {cnt}\n"));
             }
             CliOutput::ok(out)
         }
@@ -2362,27 +2824,6 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             "unknown 'show bgp' argument",
         ));
     }
-    if dev.bgp_peers.is_empty() {
-        return CliOutput::ok("BGP is not running (no peers configured)");
-    }
-    if resolved == "group" {
-        let mut out = String::from("Group                Type       Peers   Established\n");
-        let groups: BTreeSet<&str> = dev.bgp_peers.iter().map(|p| p.group.as_str()).collect();
-        for g in groups {
-            let peers: Vec<_> = dev.bgp_peers.iter().filter(|p| p.group == g).collect();
-            let est = peers.iter().filter(|p| p.established).count();
-            let typ = if peers.first().is_some_and(|p| p.is_ibgp) {
-                "Internal"
-            } else {
-                "External"
-            };
-            out.push_str(&format!("{g:<20} {typ:<10} {:<7} {est}\n", peers.len()));
-        }
-        return CliOutput::ok(out);
-    }
-    if resolved == "bmp" || resolved == "replication" {
-        return CliOutput::ok(format!("BGP {resolved}: inactive"));
-    }
     if resolved == "neighbor" {
         if args.len() > 2 {
             return CliOutput::err(syntax_caret(
@@ -2391,23 +2832,29 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                 "unknown 'show bgp neighbor' argument",
             ));
         }
-        let filter_ip: Option<IpAddr> = if let Some(ip_s) = args.get(1) {
-            match ip_s.parse::<IpAddr>() {
+        let filter_ip: Option<Ipv4Addr> = if let Some(ip_s) = args.get(1) {
+            match ip_s.parse::<Ipv4Addr>() {
                 Ok(ip) => Some(ip),
                 Err(_) => {
                     return CliOutput::err(syntax_caret(
                         tokens,
                         arg_start + 1,
-                        "invalid BGP neighbor address",
+                        "invalid BGP neighbor IPv4 address",
                     ));
                 }
             }
         } else {
             None
         };
+        if dev.bgp_peers.is_empty() {
+            if filter_ip.is_some() {
+                return CliOutput::err("error: BGP peer not found");
+            }
+            return CliOutput::ok("BGP is not running (no peers configured)");
+        }
         let mut out = String::new();
         for p in &dev.bgp_peers {
-            if filter_ip.is_some_and(|ip| IpAddr::V4(p.peer_ip) != ip) {
+            if filter_ip.is_some_and(|ip| p.peer_ip != ip) {
                 continue;
             }
             let st = if p.established { "Established" } else { "Active" };
@@ -2440,6 +2887,27 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         }
         return CliOutput::ok(out);
     }
+    if dev.bgp_peers.is_empty() {
+        return CliOutput::ok("BGP is not running (no peers configured)");
+    }
+    if resolved == "group" {
+        let mut out = String::from("Group                Type       Peers   Established\n");
+        let groups: BTreeSet<&str> = dev.bgp_peers.iter().map(|p| p.group.as_str()).collect();
+        for g in groups {
+            let peers: Vec<_> = dev.bgp_peers.iter().filter(|p| p.group == g).collect();
+            let est = peers.iter().filter(|p| p.established).count();
+            let typ = if peers.first().is_some_and(|p| p.is_ibgp) {
+                "Internal"
+            } else {
+                "External"
+            };
+            out.push_str(&format!("{g:<20} {typ:<10} {:<7} {est}\n", peers.len()));
+        }
+        return CliOutput::ok(out);
+    }
+    if resolved == "bmp" || resolved == "replication" {
+        return CliOutput::ok(format!("BGP {resolved}: inactive"));
+    }
     let group_cnt = dev
         .bgp_peers
         .iter()
@@ -2459,13 +2927,13 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         } else {
             String::new()
         };
-        let st = if p.established {
-            format!("Establ ({} pfx){fam_note}", p.received_prefixes)
+        let (in_pkt, out_pkt, st) = if p.established {
+            (10, 10, format!("Establ ({} pfx){fam_note}", p.received_prefixes))
         } else {
-            format!("Active{fam_note}")
+            (0, 0, format!("Active{fam_note}"))
         };
         out.push_str(&format!(
-            "{:<24} {:<7} 10      10      0      0     00:05:00    {st}\n",
+            "{:<24} {:<7} {in_pkt:<7} {out_pkt:<7} 0      0     00:05:00    {st}\n",
             p.peer_ip, p.peer_as
         ));
     }
@@ -2677,6 +3145,9 @@ fn show_vrrp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         .filter(|v| filter_if.is_none_or(|f| v.interface == f))
         .collect();
     if groups.is_empty() {
+        if let Some(ifn) = filter_if {
+            return CliOutput::err(format!("error: no VRRP groups on interface '{ifn}'"));
+        }
         return CliOutput::ok("VRRP is not running on any interface.");
     }
     if mode == "summary" {
@@ -2787,17 +3258,17 @@ fn show_firewall(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput
             _ => unreachable!(),
         }
     }
+    if let Some(cn) = counter_name {
+        let Some(cnt) = dev.firewall_counters.get(cn).copied() else {
+            return CliOutput::err(format!("error: firewall counter '{cn}' not found"));
+        };
+        return CliOutput::ok(format!("Counter: {cn}\n  Packets: {cnt}"));
+    }
     if dev.firewall_filters.is_empty()
         && dev.firewall_filters_v6.is_empty()
         && dev.firewall_counters.is_empty()
     {
         return CliOutput::ok("No firewall filters configured.");
-    }
-    if let Some(cn) = counter_name {
-        let cnt = dev.firewall_counters.get(cn).copied().unwrap_or(0);
-        return CliOutput::ok(format!(
-            "Counter: {cn}\n  Packets: {cnt}"
-        ));
     }
     let mut out = String::new();
     let mut shown_counters = BTreeSet::new();
@@ -2884,14 +3355,24 @@ fn show_lacp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     if resolved == "statistics" {
         let mut out = String::from("Aggregated interface   Member interface   Rx LACPDU   Tx LACPDU\n");
         for (phys, ae) in &dev.lag_members {
-            out.push_str(&format!("{ae:<22} {phys:<18} 10          10\n"));
+            let cnt = if dev.interfaces.get(phys).is_some_and(|i| i.is_up()) {
+                10
+            } else {
+                0
+            };
+            out.push_str(&format!("{ae:<22} {phys:<18} {cnt:<11} {cnt}\n"));
         }
         return CliOutput::ok(out);
     }
     if resolved == "timeouts" {
         let mut out = String::from("Aggregated interface   Member interface   Timeout   Receive\n");
         for (phys, ae) in &dev.lag_members {
-            out.push_str(&format!("{ae:<22} {phys:<18} Fast      Current\n"));
+            let (timeout, recv) = if dev.interfaces.get(phys).is_some_and(|i| i.is_up()) {
+                ("Fast", "Current")
+            } else {
+                ("Slow", "Defaulted")
+            };
+            out.push_str(&format!("{ae:<22} {phys:<18} {timeout:<9} {recv}\n"));
         }
         return CliOutput::ok(out);
     }
@@ -3255,7 +3736,13 @@ fn show_security_log(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
         }
         lines.push(format!("Dec 18 00:02:00 {} RT_FLOW: {entry}", dev.name));
     }
-    if detail || (!dev.security.alarms.is_empty() && policy_filter.is_none()) {
+    if detail
+        || (!dev.security.alarms.is_empty()
+            && policy_filter.is_none()
+            && src_filter.is_none()
+            && dst_filter.is_none()
+            && proto_filter.is_none())
+    {
         for alarm in &dev.security.alarms {
             lines.push(format!("Dec 18 00:02:00 {} RT_IDS: {alarm}", dev.name));
         }
@@ -3284,6 +3771,16 @@ fn show_security_zones(dev: &Device, tokens: &[String], arg_start: usize) -> Cli
     while i < args.len() {
         let a = &args[i];
         let low = a.to_ascii_lowercase();
+        let is_exact_zone = dev.security.zones.contains_key(a.as_str()) || a == "junos-host";
+        let looks_like_type_flag = low == "type"
+            && args
+                .get(i + 1)
+                .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "security" | "functional"));
+        if is_exact_zone && filter_zone.is_none() && !looks_like_type_flag {
+            filter_zone = Some(a.as_str());
+            i += 1;
+            continue;
+        }
         match resolve_command_name(&low, ZONE_FLAGS) {
             Ok("terse") => {
                 terse = true;
@@ -3310,11 +3807,8 @@ fn show_security_zones(dev: &Device, tokens: &[String], arg_start: usize) -> Cli
             }
             Ok(_) => unreachable!(),
             Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
-            Err(_) if filter_zone.is_none()
-                && (dev.security.zones.contains_key(a.as_str()) || a == "junos-host") =>
-            {
-                filter_zone = Some(a.as_str());
-                i += 1;
+            Err(_) if filter_zone.is_none() => {
+                return CliOutput::err(format!("error: security zone '{a}' not found"));
             }
             Err(_) => {
                 return CliOutput::err(syntax_caret(
@@ -3327,13 +3821,18 @@ fn show_security_zones(dev: &Device, tokens: &[String], arg_start: usize) -> Cli
     }
 
     if filter_type.as_deref() == Some("functional") {
-        return CliOutput::ok("Functional zone: management\n  Interfaces bound: 0");
-    }
-
-    if let Some(zname) = filter_zone {
-        if !dev.security.zones.contains_key(zname) && zname != "junos-host" {
-            return CliOutput::err(format!("error: security zone '{zname}' not found"));
+        if let Some(zname) = filter_zone {
+            if zname != "management" {
+                return CliOutput::err(format!("error: security zone '{zname}' not found"));
+            }
         }
+        if terse {
+            return CliOutput::ok(
+                "Zone               Interfaces                     Screen           Inbound-services\n\
+                 management         -                              -                -\n",
+            );
+        }
+        return CliOutput::ok("Functional zone: management\n  Interfaces bound: 0");
     }
 
     if terse {
@@ -3355,6 +3854,9 @@ fn show_security_zones(dev: &Device, tokens: &[String], arg_start: usize) -> Cli
                 svcs.join(",")
             };
             out.push_str(&format!("{:<18} {:<30} {:<16} {svc_str}\n", z.name, ifs, scr));
+        }
+        if filter_zone.is_none() || filter_zone == Some("junos-host") {
+            out.push_str(&format!("{:<18} {:<30} {:<16} -\n", "junos-host", "-", "-"));
         }
         return CliOutput::ok(out);
     }
@@ -3414,69 +3916,73 @@ fn show_security_policies(dev: &Device, tokens: &[String], arg_start: usize) -> 
     let mut hit_count = false;
     let mut zone_context = false;
 
+    const POL_FLAGS: &[&str] = &[
+        "detail",
+        "from-zone",
+        "global",
+        "hit-count",
+        "policy-name",
+        "to-zone",
+        "zone-context",
+    ];
     let mut i = 0usize;
     while i < args.len() {
         let low = args[i].to_ascii_lowercase();
-        if matches_prefix(&low, "from-zone") {
-            let Some(val) = args.get(i + 1) else {
-                return CliOutput::err("error: missing zone name after 'from-zone'");
-            };
-            from_zone = Some(val.clone());
-            i += 2;
-        } else if matches_prefix(&low, "to-zone") {
-            let Some(val) = args.get(i + 1) else {
-                return CliOutput::err("error: missing zone name after 'to-zone'");
-            };
-            to_zone = Some(val.clone());
-            i += 2;
-        } else if matches_prefix(&low, "policy-name") {
-            let Some(val) = args.get(i + 1) else {
-                return CliOutput::err("error: missing policy name after 'policy-name'");
-            };
-            policy_name = Some(val.clone());
-            i += 2;
-        } else if matches_prefix(&low, "global") {
-            global_only = true;
-            i += 1;
-        } else if matches_prefix(&low, "detail") {
-            detail = true;
-            i += 1;
-        } else if matches_prefix(&low, "hit-count") {
-            hit_count = true;
-            i += 1;
-        } else if matches_prefix(&low, "zone-context") {
-            zone_context = true;
-            i += 1;
-        } else {
-            return CliOutput::err(syntax_caret(
-                tokens,
-                arg_start + i,
-                "unknown 'show security policies' argument",
-            ));
+        let resolved_flag = match resolve_command_name(&low, POL_FLAGS) {
+            Ok(f) => f,
+            Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
+            Err(_) => {
+                return CliOutput::err(syntax_caret(
+                    tokens,
+                    arg_start + i,
+                    "unknown 'show security policies' argument",
+                ));
+            }
+        };
+        match resolved_flag {
+            "from-zone" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing zone name after 'from-zone'");
+                };
+                from_zone = Some(val.clone());
+                i += 2;
+            }
+            "to-zone" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing zone name after 'to-zone'");
+                };
+                to_zone = Some(val.clone());
+                i += 2;
+            }
+            "policy-name" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::err("error: missing policy name after 'policy-name'");
+                };
+                policy_name = Some(val.clone());
+                i += 2;
+            }
+            "global" => {
+                global_only = true;
+                i += 1;
+            }
+            "detail" => {
+                detail = true;
+                i += 1;
+            }
+            "hit-count" => {
+                hit_count = true;
+                i += 1;
+            }
+            "zone-context" => {
+                zone_context = true;
+                i += 1;
+            }
+            _ => unreachable!(),
         }
     }
 
     if !dev.security.has_security_policies {
         return CliOutput::ok("No security policies configured (packet-mode forwarding active).");
-    }
-
-    if zone_context {
-        let mut counts: std::collections::BTreeMap<(&str, &str), usize> =
-            std::collections::BTreeMap::new();
-        for p in &dev.security.policies {
-            *counts.entry((&p.from_zone, &p.to_zone)).or_default() += 1;
-        }
-        let mut out = String::from("From zone          To zone            Policy count\n");
-        for ((fz, tz), cnt) in counts {
-            out.push_str(&format!("{fz:<18} {tz:<18} {cnt}\n"));
-        }
-        if !dev.security.global_policies.is_empty() {
-            out.push_str(&format!(
-                "Global             -                  {}\n",
-                dev.security.global_policies.len()
-            ));
-        }
-        return CliOutput::ok(out);
     }
 
     let filter_rule = |p: &SecurityPolicyRule| -> bool {
@@ -3497,18 +4003,56 @@ fn show_security_policies(dev: &Device, tokens: &[String], arg_start: usize) -> 
         }
         true
     };
+    let filter_global_rule = |p: &SecurityPolicyRule| -> bool {
+        policy_name.as_ref().is_none_or(|pn| &p.name == pn)
+            && from_zone.as_ref().is_none_or(|fz| p.from_zone == "any" || &p.from_zone == fz)
+            && to_zone.as_ref().is_none_or(|tz| p.to_zone == "any" || &p.to_zone == tz)
+    };
+
+    if zone_context {
+        let mut counts: std::collections::BTreeMap<(&str, &str), usize> =
+            std::collections::BTreeMap::new();
+        if !global_only {
+            for p in dev.security.policies.iter().filter(|p| filter_rule(p)) {
+                *counts.entry((&p.from_zone, &p.to_zone)).or_default() += 1;
+            }
+        }
+        let mut out = String::from("From zone          To zone            Policy count\n");
+        for ((fz, tz), cnt) in counts {
+            out.push_str(&format!("{fz:<18} {tz:<18} {cnt}\n"));
+        }
+        let g_cnt = dev
+            .security
+            .global_policies
+            .iter()
+            .filter(|p| filter_global_rule(p))
+            .count();
+        if g_cnt > 0 {
+            out.push_str(&format!("Global             -                  {g_cnt}\n"));
+        }
+        return CliOutput::ok(out);
+    }
 
     if hit_count {
         let mut out = String::from("Logical system: root-logical-system\nIndex  From zone        To zone          Name             Policy count\n");
         let mut idx = 1usize;
         let rules: Vec<&SecurityPolicyRule> = if global_only {
-            dev.security.global_policies.iter().filter(|p| filter_rule(p)).collect()
+            dev.security
+                .global_policies
+                .iter()
+                .filter(|p| filter_global_rule(p))
+                .collect()
         } else {
             dev.security
                 .policies
                 .iter()
-                .chain(dev.security.global_policies.iter())
                 .filter(|p| filter_rule(p))
+                .chain(
+                    dev.security
+                        .global_policies
+                        .iter()
+                        .filter(|p| filter_global_rule(p)),
+                )
                 .collect()
         };
         for p in rules {
@@ -3528,7 +4072,6 @@ fn show_security_policies(dev: &Device, tokens: &[String], arg_start: usize) -> 
     };
     let mut out = format!("Default policy: {def_str}\n");
     let mut last_ctx: Option<(&str, &str)> = None;
-    let mut global_idx = 4usize;
 
     if !global_only {
         for p in dev.security.policies.iter().filter(|p| filter_rule(p)) {
@@ -3537,8 +4080,7 @@ fn show_security_policies(dev: &Device, tokens: &[String], arg_start: usize) -> 
                 out.push_str(&format!("From zone: {}, To zone: {}\n", ctx.0, ctx.1));
                 last_ctx = Some(ctx);
             }
-            format_policy_entry(&mut out, p, global_idx, detail);
-            global_idx += 1;
+            format_policy_entry(&mut out, p, p.index, detail);
         }
     }
 
@@ -3546,17 +4088,12 @@ fn show_security_policies(dev: &Device, tokens: &[String], arg_start: usize) -> 
         .security
         .global_policies
         .iter()
-        .filter(|p| {
-            policy_name.as_ref().is_none_or(|pn| &p.name == pn)
-                && from_zone.as_ref().is_none_or(|fz| p.from_zone == "any" || &p.from_zone == fz)
-                && to_zone.as_ref().is_none_or(|tz| p.to_zone == "any" || &p.to_zone == tz)
-        })
+        .filter(|p| filter_global_rule(p))
         .collect();
     if !g_rules.is_empty() {
         out.push_str("Global policies:\n");
         for p in g_rules {
-            format_policy_entry(&mut out, p, global_idx, detail);
-            global_idx += 1;
+            format_policy_entry(&mut out, p, p.index, detail);
         }
     }
     CliOutput::ok(out)
@@ -3742,6 +4279,10 @@ fn show_security_match_policies(
     if is_global && from_zone.is_empty() {
         from_zone = "any".into();
         to_zone = "any".into();
+    } else if !is_global && (from_zone.is_empty() || to_zone.is_empty()) {
+        return CliOutput::err(
+            "Usage: show security match-policies from-zone <z1> to-zone <z2> source-ip <ip> destination-ip <ip> source-port <p> destination-port <p> protocol <proto>",
+        );
     }
     let mut sec_copy = dev.security.clone();
     let Some((pol_name, action, _, _)) = sec_copy.evaluate_policies_ip(
@@ -3805,7 +4346,12 @@ fn show_security_flow(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
                 "unknown 'show security flow status' argument",
             ));
         }
-        return CliOutput::ok("Flow forwarding mode: Inet: flow-based, Inet6: flow-based");
+        let mode = if dev.security.has_security_policies {
+            "flow-based"
+        } else {
+            "packet-based"
+        };
+        return CliOutput::ok(format!("Flow forwarding mode: Inet: {mode}, Inet6: {mode}"));
     }
     if resolved_flow == "statistics" {
         if args.len() > 1 {
@@ -4099,9 +4645,18 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
                 "unknown 'show security nat interface-nat-ports' argument",
             ));
         }
+        let iface_pat_sessions = dev
+            .nat_sessions
+            .values()
+            .filter(|nat_ip| {
+                !dev.security
+                    .nat_pools
+                    .iter()
+                    .any(|p| p.kind == NatKind::SourcePat && p.address.contains(**nat_ip))
+            })
+            .count();
         return CliOutput::ok(format!(
-            "Interface NAT port allocation:\n  Active translated sessions: {}\n  Allocated port ranges: 1024-65535",
-            dev.nat_sessions.len()
+            "Interface NAT port allocation:\n  Active translated sessions: {iface_pat_sessions}\n  Allocated port ranges: 1024-65535"
         ));
     }
     if resolved_nat == "resource-usage" {
@@ -4130,16 +4685,20 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
             .security
             .nat_pools
             .iter()
-            .filter(|p| {
+            .enumerate()
+            .filter(|(_, p)| {
                 p.kind == NatKind::SourcePat
                     && (target_pool == "all" || p.name == target_pool)
             })
             .collect();
         if matched_pools.is_empty() {
+            if target_pool != "all" {
+                return CliOutput::err(format!("error: source NAT pool '{target_pool}' not found"));
+            }
             return CliOutput::ok("No source NAT pools configured.");
         }
         let mut out = String::new();
-        for p in matched_pools {
+        for (pool_idx, p) in matched_pools {
             let rule_hits: u64 = dev
                 .nat_rules
                 .iter()
@@ -4149,12 +4708,18 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
                 })
                 .map(|r| r.hit_count)
                 .sum();
+            let active_in_pool = dev
+                .nat_sessions
+                .values()
+                .filter(|nat_ip| p.address.contains(**nat_ip))
+                .count();
             out.push_str(&format!(
-                "Pool name: {}, Pool id: 1\n  Address: {}\n  Translation hits: {}\n  Active NAT sessions: {}\n",
+                "Pool name: {}, Pool id: {}\n  Address: {}\n  Translation hits: {}\n  Active NAT sessions: {}\n",
                 p.name,
+                pool_idx + 1,
                 p.address,
                 rule_hits,
-                dev.nat_sessions.len(),
+                active_in_pool,
             ));
         }
         return CliOutput::ok(out);
@@ -4232,16 +4797,22 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
     if mode == "pool" {
         let matched_pools: Vec<_> = pools
             .into_iter()
-            .filter(|p| target_name == "all" || p.name == target_name)
+            .enumerate()
+            .filter(|(_, p)| target_name == "all" || p.name == target_name)
             .collect();
         if matched_pools.is_empty() {
+            if target_name != "all" {
+                return CliOutput::err(format!("error: NAT pool '{target_name}' not found"));
+            }
             return CliOutput::ok("No NAT pools configured.");
         }
         let mut out = String::new();
-        for p in matched_pools {
+        for (pool_idx, p) in matched_pools {
             out.push_str(&format!(
-                "Pool name: {}, Pool id: 1\n  Address: {}\n",
-                p.name, p.address
+                "Pool name: {}, Pool id: {}\n  Address: {}\n",
+                p.name,
+                pool_idx + 1,
+                p.address
             ));
             if let Some(port) = p.port {
                 out.push_str(&format!("  Port: {port}\n"));
@@ -4256,6 +4827,9 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
             .filter(|r| target_name == "all" || r.name == target_name)
             .collect();
         if matched_rules.is_empty() {
+            if target_name != "all" {
+                return CliOutput::err(format!("error: NAT rule '{target_name}' not found"));
+            }
             return CliOutput::ok("No NAT rules configured.");
         }
         let mut out = String::new();
@@ -4272,7 +4846,7 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
                     r.pool_name.as_deref().unwrap_or(&r.translated_ip.to_string()),
                     r.translated_port.map(|p| format!(" port {p}")).unwrap_or_default()
                 ),
-                NatKind::StaticOneToOne => format!("prefix {}", r.src_match),
+                NatKind::StaticOneToOne => format!("prefix {}", r.translated_ip),
             };
             out.push_str(&format!(
                 "Rule name: {}, Rule-set: {rs}\n  From zone: {fz}, To zone: {tz}\n  Action: {act}\n  Translation hits: {}\n",
@@ -4283,10 +4857,18 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
     }
 
     // Default: summary
+    let src_pool_sessions = dev
+        .nat_sessions
+        .values()
+        .filter(|nat_ip| {
+            pools
+                .iter()
+                .any(|p| p.kind == NatKind::SourcePat && p.address.contains(**nat_ip))
+        })
+        .count();
     let mut out = match kind_filter {
         Some(NatKind::SourcePat) => format!(
-            "Total port number usage for port translation pool: {}\nTotal pools: {}\n\nTotal rules: {}\n",
-            dev.nat_sessions.len(),
+            "Total port number usage for port translation pool: {src_pool_sessions}\nTotal pools: {}\n\nTotal rules: {}\n",
             pools.len(),
             rules.len()
         ),
@@ -4372,12 +4954,15 @@ fn show_security_screen(dev: &Device, tokens: &[String], arg_start: usize) -> Cl
     if resolved_scr == "statistics" {
         let mut zone_filter: Option<&str> = None;
         if let Some(zflag) = args.get(1) {
-            if matches_prefix(&zflag.to_ascii_lowercase(), "zone") {
+            if resolve_command_name(&zflag.to_ascii_lowercase(), &["zone"]).is_ok() {
                 let Some(zn) = args.get(2) else {
                     return CliOutput::err("error: missing zone name after 'zone'");
                 };
                 if args.len() > 3 {
                     return CliOutput::err(syntax_caret(tokens, arg_start + 3, "unexpected argument"));
+                }
+                if !dev.security.zones.contains_key(zn) && !dev.security.screen_stats.contains_key(zn) {
+                    return CliOutput::err(format!("error: security zone '{zn}' not found"));
                 }
                 zone_filter = Some(zn.as_str());
             } else {
@@ -4469,7 +5054,7 @@ fn show_security_ike(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
     match resolved {
         "security-associations" => {
             if dev.security.ike_gateways.is_empty() {
-                return CliOutput::ok("");
+                return CliOutput::ok("No IKE security associations.");
             }
             let mut rows = vec![
                 "Index   State  Initiator cookie  Responder cookie  Mode           Remote Address"
@@ -4673,8 +5258,9 @@ fn show_ipv6(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             .interfaces
             .values()
             .find(|i| i.is_up() && i.ipv6.iter().any(|c| c.contains(*ip6)))
+            .or_else(|| dev.interfaces.values().find(|i| i.is_up() && !i.ipv6.is_empty()))
             .map(|i| i.name.as_str())
-            .unwrap_or("ge-0/0/0.0");
+            .unwrap_or("unknown");
         out.push_str(&format!("{ip6:<36} {mac:<18} reachable   {iface}\n"));
     }
     CliOutput::ok(out)
@@ -4797,21 +5383,127 @@ fn show_log(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     ) {
         return CliOutput::err(format!("error: log file '{fname}' not found"));
     }
-    let mut lines = vec![
-        format!("Dec 18 00:00:01 {} init: JUNOS OS Simulator initialized", dev.name),
-        format!("Dec 18 00:00:03 {} rpd[945]: RPD routing process started", dev.name),
-    ];
-    if let Some(j) = &dev.junos {
-        if let Some(ac) = &j.active_commit {
-            lines.push(format!(
-                "Dec 18 00:01:00 {} mgd[920]: UI_COMMIT: User '{}' committed configuration ({})",
-                dev.name, ac.user, ac.timestamp
-            ));
+    let lines = match fname {
+        "messages" => {
+            let mut l = vec![
+                format!("Dec 18 00:00:01 {} init: JUNOS OS Simulator initialized", dev.name),
+                format!("Dec 18 00:00:03 {} rpd[945]: RPD routing process started", dev.name),
+            ];
+            if let Some(j) = &dev.junos {
+                if let Some(ac) = &j.active_commit {
+                    l.push(format!(
+                        "Dec 18 00:01:00 {} mgd[920]: UI_COMMIT: User '{}' committed configuration ({})",
+                        dev.name, ac.user, ac.timestamp
+                    ));
+                }
+            }
+            for entry in &dev.security.security_logs {
+                l.push(format!("Dec 18 00:02:00 {} RT_FLOW: {entry}", dev.name));
+            }
+            for alarm in &dev.security.alarms {
+                l.push(format!("Dec 18 00:02:00 {} RT_IDS: {alarm}", dev.name));
+            }
+            l
         }
-    }
-    for entry in &dev.security.security_logs {
-        lines.push(format!("Dec 18 00:02:00 {} RT_FLOW: {entry}", dev.name));
-    }
+        "rtlogd" => {
+            let mut l: Vec<String> = dev
+                .security
+                .security_logs
+                .iter()
+                .map(|entry| format!("Dec 18 00:02:00 {} RT_FLOW: {entry}", dev.name))
+                .collect();
+            for alarm in &dev.security.alarms {
+                l.push(format!("Dec 18 00:02:00 {} RT_IDS: {alarm}", dev.name));
+            }
+            if l.is_empty() {
+                l.push(format!(
+                    "Dec 18 00:00:03 {} rtlogd: No security flow logs recorded",
+                    dev.name
+                ));
+            }
+            l
+        }
+        "interactive-commands" | "user" => {
+            let mut l = Vec::new();
+            if let Some(j) = &dev.junos {
+                if let Some(ac) = &j.active_commit {
+                    l.push(format!(
+                        "Dec 18 00:01:00 {} mgd[920]: UI_COMMIT: User '{}' committed configuration ({})",
+                        dev.name, ac.user, ac.timestamp
+                    ));
+                }
+                for (idx, r) in j.rollbacks.iter().enumerate() {
+                    l.push(format!(
+                        "Dec 18 00:00:50 {} mgd[920]: UI_COMMIT: rollback {} by {} ({})",
+                        dev.name,
+                        idx + 1,
+                        r.user,
+                        r.timestamp
+                    ));
+                }
+            }
+            if l.is_empty() {
+                l.push(format!(
+                    "Dec 18 00:00:01 {} mgd[920]: No interactive commit events recorded",
+                    dev.name
+                ));
+            }
+            l
+        }
+        "kmd" => {
+            let mut l = Vec::new();
+            for gw in dev.security.ike_gateways.values() {
+                let st = if gw.established { "UP" } else { "DOWN" };
+                l.push(format!(
+                    "Dec 18 00:01:30 {} kmd[988]: IKE gateway '{}' state {st}",
+                    dev.name, gw.name
+                ));
+            }
+            for vpn in dev.security.ipsec_vpns.values() {
+                let st = if vpn.established { "UP" } else { "DOWN" };
+                l.push(format!(
+                    "Dec 18 00:01:31 {} kmd[988]: IPsec VPN '{}' state {st}",
+                    dev.name, vpn.name
+                ));
+            }
+            if l.is_empty() {
+                l.push(format!(
+                    "Dec 18 00:00:03 {} kmd[988]: No IKE/IPsec events",
+                    dev.name
+                ));
+            }
+            l
+        }
+        "nsd" => {
+            vec![format!(
+                "Dec 18 00:00:03 {} nsd: {} security zones, {} policies, {} NAT rules",
+                dev.name,
+                dev.security.zones.len(),
+                dev.security.policies.len() + dev.security.global_policies.len(),
+                dev.nat_rules.len()
+            )]
+        }
+        "chassisd" => {
+            let model = effective_hw_model(dev);
+            let mut l = vec![format!(
+                "Dec 18 00:00:02 {} chassisd: CHASSISD initialized for {model}",
+                dev.name
+            )];
+            for alarm in &dev.security.alarms {
+                l.push(format!("Dec 18 00:02:00 {} chassisd: ALARM: {alarm}", dev.name));
+            }
+            l
+        }
+        "dcd" => {
+            let up_ifs = dev.interfaces.values().filter(|i| !i.is_logical && i.is_up()).count();
+            let total_ifs = dev.interfaces.values().filter(|i| !i.is_logical).count();
+            vec![format!(
+                "Dec 18 00:00:02 {} dcd[960]: Interface state summary: {up_ifs}/{total_ifs} physical interfaces up",
+                dev.name
+            )]
+        }
+        _ => unreachable!(),
+    };
     CliOutput::ok(lines.join("\n"))
 }
 

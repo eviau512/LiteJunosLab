@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::SimEngine;
 use crate::junos::cli_help::{
-    configuration_candidates, matches_prefix, operational_candidates, pipe_candidates,
+    configuration_candidates, matches_prefix, operational_candidates, pipe_candidates_for_mode,
+    validate_edit_path,
 };
 use crate::junos::cli_show::execute_show;
 use crate::junos::config_tree::{apply_junos_config, diff_configs, ConfigNode, JunosConfigState};
@@ -88,6 +89,8 @@ pub struct CliSession {
     #[serde(default)]
     pub loading_hierarchical: bool,
     #[serde(default)]
+    pub loading_relative: bool,
+    #[serde(default)]
     pub loading_buffer: Vec<String>,
 }
 
@@ -108,6 +111,7 @@ impl Default for CliSession {
             timestamp: false,
             custom_prompt: None,
             loading_hierarchical: false,
+            loading_relative: false,
             loading_buffer: Vec::new(),
         }
     }
@@ -160,6 +164,66 @@ impl CliOutput {
     }
 }
 
+fn reset_loading_state(session: &mut CliSession) {
+    session.loading_set = false;
+    session.loading_override = false;
+    session.loading_hierarchical = false;
+    session.loading_relative = false;
+    session.loading_buffer.clear();
+}
+
+fn finish_load_session(
+    topo: &mut Topology,
+    dev_id: DeviceId,
+    session: &mut CliSession,
+) -> CliOutput {
+    if session.loading_hierarchical {
+        let buffered = std::mem::take(&mut session.loading_buffer);
+        let refs: Vec<&str> = buffered.iter().map(String::as_str).collect();
+        let res = load_hierarchical_block(topo, dev_id, session, &refs);
+        reset_loading_state(session);
+        return res;
+    }
+    reset_loading_state(session);
+    CliOutput::ok("load complete")
+}
+
+fn looks_like_hierarchical_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("/*") || trimmed == "}" {
+        return true;
+    }
+    let first_word = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(first_word.as_str(), "set" | "delete" | "activate" | "deactivate") {
+        return false;
+    }
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut last_non_ws = None;
+    for ch in trimmed.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            last_non_ws = Some(ch);
+            continue;
+        }
+        if !in_quotes && !ch.is_whitespace() {
+            last_non_ws = Some(ch);
+        }
+    }
+    matches!(last_non_ws, Some('{') | Some(';') | Some('}'))
+}
+
 pub fn execute_cli_line(
     topo: &mut Topology,
     engine: &mut SimEngine,
@@ -168,61 +232,45 @@ pub fn execute_cli_line(
     raw_line: &str,
 ) -> CliOutput {
     if raw_line.contains('\n') {
-        if session.loading_set {
-            let trimmed_block: Vec<&str> = raw_line
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect();
-            let is_hierarchical = session.loading_hierarchical
-                || trimmed_block
-                    .iter()
-                    .any(|l| l.ends_with('{') || l.ends_with(';') || *l == "}");
-            if is_hierarchical {
-                let mut combined = std::mem::take(&mut session.loading_buffer);
-                combined.extend(trimmed_block.into_iter().map(str::to_string));
-                let refs: Vec<&str> = combined.iter().map(String::as_str).collect();
-                session.loading_hierarchical = false;
-                let res = load_hierarchical_block(topo, dev_id, session, &refs);
-                if raw_line.lines().any(|l| is_load_eof(l.trim())) {
-                    session.loading_set = false;
-                    session.loading_override = false;
-                }
-                return res;
-            }
-        }
+        let lines: Vec<&str> = raw_line.lines().collect();
         let mut outputs = Vec::new();
-        for line in raw_line.lines() {
+        for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if session.loading_set && is_load_eof(trimmed) {
-                if session.loading_hierarchical {
-                    let buffered = std::mem::take(&mut session.loading_buffer);
-                    let refs: Vec<&str> = buffered.iter().map(String::as_str).collect();
-                    session.loading_hierarchical = false;
-                    let res = load_hierarchical_block(topo, dev_id, session, &refs);
-                    session.loading_set = false;
-                    session.loading_override = false;
-                    if res.is_error {
-                        return res;
-                    }
+                let res = finish_load_session(topo, dev_id, session);
+                if res.is_error {
+                    return res;
+                }
+                if !res.text.is_empty() {
                     outputs.push(res.text);
+                }
+                continue;
+            }
+            if session.loading_set {
+                if session.loading_hierarchical || looks_like_hierarchical_line(trimmed) {
+                    session.loading_hierarchical = true;
+                    session.loading_buffer.push(trimmed.to_string());
                     continue;
                 }
-                session.loading_set = false;
-                session.loading_override = false;
-                outputs.push("load complete".to_string());
+                let out = apply_load_set_statement(topo, dev_id, session, trimmed);
+                if out.is_error {
+                    if lines[idx + 1..].iter().any(|l| is_load_eof(l.trim())) {
+                        reset_loading_state(session);
+                    }
+                    return out;
+                }
+                if !out.text.is_empty() {
+                    outputs.push(out.text);
+                }
                 continue;
             }
             let out = execute_single_cli_line(topo, engine, dev_id, session, trimmed);
             if out.is_error {
-                if session.loading_set && raw_line.lines().any(|l| is_load_eof(l.trim())) {
-                    session.loading_set = false;
-                    session.loading_override = false;
-                    session.loading_hierarchical = false;
-                    session.loading_buffer.clear();
+                if session.loading_set && lines[idx + 1..].iter().any(|l| is_load_eof(l.trim())) {
+                    reset_loading_state(session);
                 }
                 return out;
             }
@@ -234,18 +282,7 @@ pub fn execute_cli_line(
     }
 
     if session.loading_set && is_load_eof(raw_line.trim()) {
-        if session.loading_hierarchical {
-            let buffered = std::mem::take(&mut session.loading_buffer);
-            let refs: Vec<&str> = buffered.iter().map(String::as_str).collect();
-            session.loading_hierarchical = false;
-            let res = load_hierarchical_block(topo, dev_id, session, &refs);
-            session.loading_set = false;
-            session.loading_override = false;
-            return res;
-        }
-        session.loading_set = false;
-        session.loading_override = false;
-        return CliOutput::ok("load complete");
+        return finish_load_session(topo, dev_id, session);
     }
 
     execute_single_cli_line(topo, engine, dev_id, session, raw_line)
@@ -258,19 +295,73 @@ struct HierarchicalStmt {
     protected: bool,
 }
 
+fn strip_hierarchical_comments(line: &str, in_block_comment: &mut bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        if *in_block_comment {
+            if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = chars[i];
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            out.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_quotes {
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                *in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if ch == '#' {
+                break;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bool), String> {
     let mut stack: Vec<Vec<String>> = Vec::new();
     let mut stmts: Vec<HierarchicalStmt> = Vec::new();
     let mut saw_eof = false;
+    let mut in_block_comment = false;
 
     for &raw in lines {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("/*") {
-            continue;
-        }
-        if is_load_eof(line) {
+        let trimmed_raw = raw.trim();
+        if !in_block_comment && is_load_eof(trimmed_raw) {
             saw_eof = true;
             break;
+        }
+        let stripped = strip_hierarchical_comments(trimmed_raw, &mut in_block_comment);
+        let line = stripped.trim();
+        if line.is_empty() {
+            continue;
         }
         if line == "}" {
             if stack.pop().is_none() {
@@ -293,7 +384,7 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
             }
         }
         if let Some(before_brace) = rest.strip_suffix('{') {
-            let toks = split_shell_tokens(before_brace.trim());
+            let toks = split_shell_tokens_checked(before_brace.trim())?;
             if toks.is_empty() {
                 return Err("error: empty block header before '{'".into());
             }
@@ -308,7 +399,7 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
                 });
             }
         } else if let Some(stmt_body) = rest.strip_suffix(';') {
-            let mut toks = split_shell_tokens(stmt_body.trim());
+            let mut toks = split_shell_tokens_checked(stmt_body.trim())?;
             if toks.is_empty() {
                 continue;
             }
@@ -317,7 +408,13 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
             }
             let base: Vec<String> = stack.iter().flatten().cloned().collect();
             let mut flag_path = base.clone();
-            if toks.len() >= 2 {
+            if toks.last().is_some_and(|t| t == "]") {
+                if let Some(lb_idx) = toks.iter().position(|t| t == "[") {
+                    flag_path.extend_from_slice(&toks[..lb_idx]);
+                } else {
+                    flag_path.extend_from_slice(&toks);
+                }
+            } else if toks.len() >= 2 {
                 flag_path.extend_from_slice(&toks[..toks.len() - 1]);
             } else {
                 flag_path.extend_from_slice(&toks);
@@ -335,6 +432,9 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
         }
     }
 
+    if in_block_comment {
+        return Err("error: unclosed '/*' comment in hierarchical config".into());
+    }
     if !stack.is_empty() {
         return Err("error: unclosed '{' in hierarchical config".into());
     }
@@ -449,14 +549,15 @@ fn load_hierarchical_block(
     }
     apply_parsed_hierarchical_stmts(cand, stmts);
     if saw_eof {
-        session.loading_set = false;
+        reset_loading_state(session);
+    } else {
         session.loading_override = false;
     }
     CliOutput::ok("load complete")
 }
 
 fn is_load_eof(trimmed: &str) -> bool {
-    matches!(trimmed, "^D" | "\x04" | "." | "eof" | "end")
+    matches!(trimmed, "^D" | "\x04")
 }
 
 #[derive(Debug, Clone)]
@@ -490,7 +591,16 @@ pub(super) fn has_config_only_pipe_stage(stages: Option<&[PipeStage]>) -> bool {
 
 pub(super) fn split_outside_quotes_once(input: &str, delim: char) -> Option<(&str, &str)> {
     let mut in_quotes = false;
+    let mut escaped = false;
     for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
         if ch == '"' {
             in_quotes = !in_quotes;
         } else if ch == delim && !in_quotes {
@@ -502,11 +612,42 @@ pub(super) fn split_outside_quotes_once(input: &str, delim: char) -> Option<(&st
     None
 }
 
+fn find_last_outside_quotes(input: &str, delim: char) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut last = None;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == delim && !in_quotes {
+            last = Some(idx);
+        }
+    }
+    last
+}
+
 fn split_outside_quotes_all(input: &str, delim: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
+    let mut escaped = false;
     let mut start = 0usize;
     for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
         if ch == '"' {
             in_quotes = !in_quotes;
         } else if ch == delim && !in_quotes {
@@ -518,6 +659,39 @@ fn split_outside_quotes_all(input: &str, delim: char) -> Vec<&str> {
     parts
 }
 
+fn parse_pipe_pattern(rest: &str) -> Result<String, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some(inner) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        let mut closed = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                closed = true;
+                break;
+            }
+            out.push(ch);
+        }
+        if !closed {
+            return Err("syntax error: unclosed quote in pipe pattern".into());
+        }
+        return Ok(out);
+    }
+    Ok(trimmed.to_string())
+}
+
 pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
     let mut stages = Vec::new();
     for raw_stage in split_outside_quotes_all(pipe, '|') {
@@ -525,20 +699,45 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
         if stage.is_empty() {
             return Err("syntax error: empty pipe stage after '|'".into());
         }
-        let toks = split_shell_tokens(stage);
-        if toks.is_empty() {
-            return Err("syntax error: empty pipe stage after '|'".into());
-        }
-        let first = toks[0].to_ascii_lowercase();
+        let first_end = stage
+            .find(char::is_whitespace)
+            .unwrap_or(stage.len());
+        let first_raw = &stage[..first_end];
+        let rest = stage[first_end..].trim();
+        let first = first_raw.to_ascii_lowercase();
         const PIPE_CMDS: &[&str] = &[
             "compare", "count", "display", "except", "find", "last", "match", "no-more", "trim",
         ];
         let matched = resolve_command_name(&first, PIPE_CMDS)?;
         match matched {
+            "match" | "except" | "find" => {
+                let pat = parse_pipe_pattern(rest)?;
+                if pat.is_empty() {
+                    return Err(format!("syntax error: missing pattern for '{matched}'"));
+                }
+                compile_regex(&pat)?;
+                match matched {
+                    "match" => stages.push(PipeStage::Match(pat)),
+                    "except" => stages.push(PipeStage::Except(pat)),
+                    "find" => stages.push(PipeStage::Find(pat)),
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let toks = split_shell_tokens_checked(stage)?;
+        if toks.is_empty() {
+            return Err("syntax error: empty pipe stage after '|'".into());
+        }
+        match matched {
             "display" => {
                 let Some(sub) = toks.get(1).map(|s| s.to_ascii_lowercase()) else {
                     return Err("syntax error: missing argument after 'display'".into());
                 };
+                if toks.len() > 2 {
+                    return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                }
                 let sub_m = resolve_command_name(&sub, &["inheritance", "set", "xml"])?;
                 match sub_m {
                     "set" => stages.push(PipeStage::DisplaySet),
@@ -554,6 +753,9 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
                     let Some(idx_s) = toks.get(2) else {
                         return Err("syntax error: missing rollback number after 'compare rollback'".into());
                     };
+                    if toks.len() > 3 {
+                        return Err(syntax_caret(&toks, 3, "unexpected argument"));
+                    }
                     let idx = idx_s
                         .parse::<usize>()
                         .map_err(|_| format!("syntax error: invalid rollback index '{idx_s}'"))?;
@@ -562,30 +764,22 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
                     return Err(syntax_caret(&toks, 1, "unknown argument to 'compare'"));
                 }
             }
-            "match" => {
-                let pat = toks.get(1..).map(|s| s.join(" ")).unwrap_or_default();
-                if pat.is_empty() {
-                    return Err("syntax error: missing pattern for 'match'".into());
+            "count" => {
+                if toks.len() > 1 {
+                    return Err(syntax_caret(&toks, 1, "unexpected argument"));
                 }
-                stages.push(PipeStage::Match(pat));
+                stages.push(PipeStage::Count);
             }
-            "except" => {
-                let pat = toks.get(1..).map(|s| s.join(" ")).unwrap_or_default();
-                if pat.is_empty() {
-                    return Err("syntax error: missing pattern for 'except'".into());
+            "no-more" => {
+                if toks.len() > 1 {
+                    return Err(syntax_caret(&toks, 1, "unexpected argument"));
                 }
-                stages.push(PipeStage::Except(pat));
+                stages.push(PipeStage::NoMore);
             }
-            "find" => {
-                let pat = toks.get(1..).map(|s| s.join(" ")).unwrap_or_default();
-                if pat.is_empty() {
-                    return Err("syntax error: missing pattern for 'find'".into());
-                }
-                stages.push(PipeStage::Find(pat));
-            }
-            "count" => stages.push(PipeStage::Count),
-            "no-more" => stages.push(PipeStage::NoMore),
             "last" => {
+                if toks.len() > 2 {
+                    return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                }
                 let n = if let Some(ns) = toks.get(1) {
                     ns.parse::<usize>()
                         .map_err(|_| format!("syntax error: invalid count '{ns}' for 'last'"))?
@@ -595,6 +789,9 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
                 stages.push(PipeStage::Last(n));
             }
             "trim" => {
+                if toks.len() > 2 {
+                    return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                }
                 let Some(cs) = toks.get(1) else {
                     return Err("syntax error: missing column count for 'trim'".into());
                 };
@@ -609,7 +806,16 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
     Ok(stages)
 }
 
-pub(super) fn resolve_command_name<'a>(input: &str, allowed: &[&'a str]) -> Result<&'a str, String> {
+#[derive(Debug, Clone)]
+enum CommandResolveError {
+    Unknown,
+    Ambiguous(String),
+}
+
+fn resolve_command_typed<'a>(
+    input: &str,
+    allowed: &[&'a str],
+) -> Result<&'a str, CommandResolveError> {
     if let Some(&exact) = allowed.iter().find(|&&c| c == input) {
         return Ok(exact);
     }
@@ -619,17 +825,24 @@ pub(super) fn resolve_command_name<'a>(input: &str, allowed: &[&'a str]) -> Resu
         .filter(|c| matches_prefix(input, c))
         .collect();
     match matches.len() {
-        0 => Err(format!("syntax error: unknown command '{input}'")),
+        0 => Err(CommandResolveError::Unknown),
         1 => Ok(matches[0]),
-        _ => Err(format!(
+        _ => Err(CommandResolveError::Ambiguous(format!(
             "error: '{input}' is ambiguous.\nPossible completions:\n{}",
             matches
                 .iter()
                 .map(|m| format!("  {m}"))
                 .collect::<Vec<_>>()
                 .join("\n")
-        )),
+        ))),
     }
+}
+
+pub(super) fn resolve_command_name<'a>(input: &str, allowed: &[&'a str]) -> Result<&'a str, String> {
+    resolve_command_typed(input, allowed).map_err(|err| match err {
+        CommandResolveError::Unknown => format!("syntax error: unknown command '{input}'"),
+        CommandResolveError::Ambiguous(msg) => msg,
+    })
 }
 
 fn execute_single_cli_line(
@@ -646,25 +859,9 @@ fn execute_single_cli_line(
 
     if session.loading_set {
         if is_load_eof(trimmed) {
-            if session.loading_hierarchical {
-                let buffered = std::mem::take(&mut session.loading_buffer);
-                let refs: Vec<&str> = buffered.iter().map(String::as_str).collect();
-                session.loading_hierarchical = false;
-                let res = load_hierarchical_block(topo, dev_id, session, &refs);
-                session.loading_set = false;
-                session.loading_override = false;
-                return res;
-            }
-            session.loading_set = false;
-            session.loading_override = false;
-            return CliOutput::ok("load complete");
+            return finish_load_session(topo, dev_id, session);
         }
-        if session.loading_hierarchical
-            || trimmed.ends_with('{')
-            || trimmed.ends_with(';')
-            || trimmed == "}"
-            || trimmed.starts_with("/*")
-        {
+        if session.loading_hierarchical || looks_like_hierarchical_line(trimmed) {
             session.loading_hierarchical = true;
             session.loading_buffer.push(trimmed.to_string());
             return CliOutput::ok("");
@@ -688,7 +885,10 @@ fn execute_single_cli_line(
         None
     };
 
-    let tokens: Vec<String> = split_shell_tokens(cmd_part);
+    let tokens: Vec<String> = match split_shell_tokens_checked(cmd_part) {
+        Ok(t) => t,
+        Err(e) => return CliOutput::err(e),
+    };
     if tokens.is_empty() {
         return CliOutput::ok("");
     }
@@ -702,9 +902,9 @@ fn execute_single_cli_line(
             const CONFIG_TOP_CMDS: &[&str] = &[
                 "activate", "annotate", "commit", "copy", "deactivate", "delete", "edit", "exit",
                 "help", "insert", "load", "protect", "quit", "rename", "replace", "rollback",
-                "run", "save", "set", "show", "status", "top", "unprotect", "up", "wildcard",
+                "run", "set", "save", "show", "status", "top", "unprotect", "up", "wildcard",
             ];
-            let resolved_top = resolve_command_name(&cmd, CONFIG_TOP_CMDS);
+            let resolved_top = resolve_command_typed(&cmd, CONFIG_TOP_CMDS);
             match resolved_top {
                 Ok("run") => {
                     if tokens.len() > 1 {
@@ -729,12 +929,9 @@ fn execute_single_cli_line(
                     resolved,
                     pipe_stages.as_deref(),
                 ),
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        CliOutput::err(e)
-                    } else {
-                        CliOutput::err(syntax_caret(&tokens, 0, "unknown configuration command"))
-                    }
+                Err(CommandResolveError::Ambiguous(e)) => CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
+                    CliOutput::err(syntax_caret(&tokens, 0, "unknown configuration command"))
                 }
             }
         }
@@ -748,6 +945,40 @@ fn execute_single_cli_line(
     out
 }
 
+fn validate_set_syntax(tokens: &[String]) -> Result<(), String> {
+    if tokens.is_empty() {
+        return Err("error: incomplete 'set' statement".into());
+    }
+    if tokens.iter().all(|t| t.is_empty()) || tokens[0].is_empty() {
+        return Err("syntax error: empty statement".into());
+    }
+    let mut bracket_depth = 0usize;
+    let mut items_in_bracket = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok == "[" {
+            if bracket_depth > 0 {
+                return Err(syntax_caret(tokens, i, "nested '[' is not supported"));
+            }
+            bracket_depth = 1;
+            items_in_bracket = 0;
+        } else if tok == "]" {
+            if bracket_depth == 0 {
+                return Err(syntax_caret(tokens, i, "unmatched ']'"));
+            }
+            if items_in_bracket == 0 {
+                return Err(syntax_caret(tokens, i, "empty bracket list '[]'"));
+            }
+            bracket_depth = 0;
+        } else if bracket_depth > 0 {
+            items_in_bracket += 1;
+        }
+    }
+    if bracket_depth != 0 {
+        return Err("syntax error: unclosed '[' bracket".into());
+    }
+    Ok(())
+}
+
 fn apply_load_set_statement(
     topo: &mut Topology,
     dev_id: DeviceId,
@@ -757,9 +988,21 @@ fn apply_load_set_statement(
     if trimmed.starts_with('#') {
         return CliOutput::ok("");
     }
-    let tokens = split_shell_tokens(trimmed);
+    let tokens = match split_shell_tokens_checked(trimmed) {
+        Ok(t) => t,
+        Err(e) => return CliOutput::err(e),
+    };
     if tokens.is_empty() {
         return CliOutput::ok("");
+    }
+    let first = tokens[0].to_ascii_lowercase();
+    if !matches!(first.as_str(), "set" | "delete" | "activate" | "deactivate") || tokens.len() < 2 {
+        return CliOutput::err(syntax_caret(&tokens, 0, "expected set/delete/activate/deactivate"));
+    }
+    if first == "set" {
+        if let Err(e) = validate_set_syntax(&tokens[1..]) {
+            return CliOutput::err(e);
+        }
     }
     let Some(dev) = topo.devices.get_mut(&dev_id) else {
         return CliOutput::err("error: device not found");
@@ -767,49 +1010,58 @@ fn apply_load_set_statement(
     let Some(junos) = &mut dev.junos else {
         return CliOutput::err("error: device does not run Junos OS");
     };
-    let edit_path = match &session.mode {
-        CliMode::Configuration { edit_path } => edit_path.clone(),
-        CliMode::Operational => Vec::new(),
+    let base_path = if session.loading_relative {
+        match &session.mode {
+            CliMode::Configuration { edit_path } => edit_path.clone(),
+            CliMode::Operational => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
+    let mut full = base_path;
+    full.extend(tokens[1..].iter().cloned());
+    let is_override = session.loading_override;
+    if is_override && has_any_protected(effective_candidate(junos, session)) {
+        return CliOutput::err("error: cannot override protected configuration");
+    }
+    if is_override {
+        session.loading_override = false;
+    }
     let cand = effective_candidate_mut(junos, session);
-    let first = tokens[0].to_ascii_lowercase();
-    if first == "set" && tokens.len() > 1 {
-        let mut full = edit_path;
-        full.extend(tokens[1..].iter().cloned());
-        if cand.would_clobber_protected(&full) {
-            return CliOutput::err("error: statement is protected");
-        }
-        cand.set(&full);
-        return CliOutput::ok("");
+    if is_override {
+        *cand = ConfigNode::new();
     }
-    if first == "delete" && tokens.len() > 1 {
-        let mut full = edit_path;
-        full.extend(tokens[1..].iter().cloned());
-        if cand.is_path_or_descendant_protected(&full) {
-            return CliOutput::err("error: statement is protected");
+    match first.as_str() {
+        "set" => {
+            if cand.would_clobber_protected(&full) {
+                return CliOutput::err("error: statement is protected");
+            }
+            cand.set(&full);
+            CliOutput::ok("")
         }
-        cand.delete(&full);
-        return CliOutput::ok("");
-    }
-    if first == "deactivate" && tokens.len() > 1 {
-        let mut full = edit_path;
-        full.extend(tokens[1..].iter().cloned());
-        if cand.is_path_or_descendant_protected(&full) {
-            return CliOutput::err("error: statement is protected");
+        "delete" => {
+            if cand.is_path_or_descendant_protected(&full) {
+                return CliOutput::err("error: statement is protected");
+            }
+            cand.delete(&full);
+            CliOutput::ok("")
         }
-        cand.set_active(&full, false);
-        return CliOutput::ok("");
-    }
-    if first == "activate" && tokens.len() > 1 {
-        let mut full = edit_path;
-        full.extend(tokens[1..].iter().cloned());
-        if cand.is_path_or_descendant_protected(&full) {
-            return CliOutput::err("error: statement is protected");
+        "deactivate" => {
+            if cand.is_path_or_descendant_protected(&full) {
+                return CliOutput::err("error: statement is protected");
+            }
+            cand.set_active(&full, false);
+            CliOutput::ok("")
         }
-        cand.set_active(&full, true);
-        return CliOutput::ok("");
+        "activate" => {
+            if cand.is_path_or_descendant_protected(&full) {
+                return CliOutput::err("error: statement is protected");
+            }
+            cand.set_active(&full, true);
+            CliOutput::ok("")
+        }
+        _ => unreachable!(),
     }
-    CliOutput::err(syntax_caret(&tokens, 0, "expected set/delete/activate/deactivate"))
 }
 
 fn execute_operational(
@@ -842,12 +1094,10 @@ fn execute_operational(
         ]
     };
 
-    let resolved = match resolve_command_name(&cmd, allowed) {
+    let resolved = match resolve_command_typed(&cmd, allowed) {
         Ok(r) => r,
-        Err(e) => {
-            if e.contains("ambiguous") {
-                return CliOutput::err(e);
-            }
+        Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+        Err(CommandResolveError::Unknown) => {
             return CliOutput::err(syntax_caret(tokens, 0, "unknown command"));
         }
     };
@@ -867,10 +1117,10 @@ fn execute_operational(
             let mut saw_dynamic = false;
             for (idx, arg) in tokens.iter().enumerate().skip(1) {
                 let low = arg.to_ascii_lowercase();
-                let m = match resolve_command_name(&low, CFG_MODES) {
+                let m = match resolve_command_typed(&low, CFG_MODES) {
                     Ok(v) => v,
-                    Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
-                    Err(_) => {
+                    Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                    Err(CommandResolveError::Unknown) => {
                         return CliOutput::err(syntax_caret(
                             tokens,
                             idx,
@@ -923,6 +1173,11 @@ fn execute_operational(
             }
             if (saw_exclusive || saw_private) && saw_dynamic {
                 return CliOutput::err("error: 'dynamic' cannot be combined with 'exclusive' or 'private'");
+            }
+            if saw_batch && (saw_exclusive || saw_private || saw_dynamic) {
+                return CliOutput::err(
+                    "error: 'batch' cannot be combined with 'exclusive', 'private', or 'dynamic'",
+                );
             }
             let target_mode = if saw_exclusive {
                 ConfigEditMode::Exclusive
@@ -995,40 +1250,64 @@ fn execute_operational(
                 CliOutput::ok("Entering configuration mode\n[edit]")
             }
         }
-        "exit" | "quit" => CliOutput::ok("Session remains open in operational mode."),
-        "help" => CliOutput::ok(
-            [
-                "Operational mode commands:",
-                "  configure [exclusive | private]         Enter configuration mode",
-                "  show version                            Display Junos OS & SKU info",
-                "  show configuration [| display set]      Display active configuration",
-                "  show interfaces [terse|brief|detail|descriptions|media]",
-                "  show vlans [brief|detail|summary|<name>] Display configured VLANs",
-                "  show ethernet-switching interfaces [brief|detail|<if>]",
-                "  show ethernet-switching table [brief|detail|vlan|interface]",
-                "  show ethernet-switching mac-learning-log",
-                "  show spanning-tree [bridge|interface|statistics]",
-                "  show lldp [neighbors|local-information|statistics]",
-                "  show chassis [hardware|environment|alarms|mac-addresses|fpc]",
-                "  show system [uptime|users|storage|commit|alarms|rollback]",
-                "  show arp / show route                   Display ARP / inet.0 routing table",
-                "  ping <ip> [count <n> rapid size <n> source <ip> ttl <n>]",
-                "  traceroute <ip> [ttl <n> source <ip> no-resolve]",
-                "  clear arp / clear lldp neighbors / clear interfaces statistics",
-                "  clear ethernet-switching table [vlan <name>|interface <if>]",
-                "  request system configuration rescue <save|delete>",
-            ]
-            .join("\n"),
-        ),
+        "exit" | "quit" => {
+            if tokens.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
+            }
+            CliOutput::ok("Session remains open in operational mode.")
+        }
+        "help" => {
+            if tokens.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
+            }
+            CliOutput::ok(
+                [
+                    "Operational mode commands:",
+                    "  configure [exclusive | private | batch | dynamic]",
+                    "                                          Enter configuration mode",
+                    "  show version                            Display Junos OS & SKU info",
+                    "  show configuration [| display set|xml|inheritance | compare [rollback <n>]]",
+                    "  show interfaces [terse|brief|detail|descriptions|media]",
+                    "  show vlans [brief|detail|summary|<name>] Display configured VLANs",
+                    "  show ethernet-switching interfaces [brief|detail|<if>]",
+                    "  show ethernet-switching table [brief|detail|vlan|interface]",
+                    "  show ethernet-switching mac-learning-log",
+                    "  show spanning-tree [bridge|interface|statistics]",
+                    "  show lldp [neighbors|local-information|statistics]",
+                    "  show chassis [hardware|environment|alarms|mac-addresses|fpc]",
+                    "  show system [uptime|users|storage|commit|alarms|rollback]",
+                    "  show arp / show route / show ipv6       Display ARP / routing / IPv6 tables",
+                    "  show security [zones|policies|flow|nat|screen|ike|ipsec|log]",
+                    "  ping <ip> [count <n> rapid size <n> source <ip> ttl <n> routing-instance <name>]",
+                    "  traceroute <ip> [ttl <n> source <ip> no-resolve routing-instance <name>]",
+                    "  clear arp / clear lldp neighbors / clear interfaces statistics",
+                    "  clear ethernet-switching table [vlan <name>|interface <if>]",
+                    "  clear firewall [all|<name>] / clear bgp / clear ospf / clear security",
+                    "  file <list|show|delete> [filename]      Manage saved configuration files",
+                    "  test <policy <name> <prefix> | configuration>",
+                    "  set cli <screen-length|screen-width|complete-on-space|idle-timeout|timestamp|prompt> <val>",
+                    "  request system configuration rescue <save|delete>",
+                    "  request system reboot                   Reboot from active configuration",
+                    "  request security <ike re-initiate | internal-security-association>",
+                ]
+                .join("\n"),
+            )
+        }
         "ping" => execute_ping(topo, engine, dev_id, tokens),
         "traceroute" => execute_traceroute(topo, engine, dev_id, tokens),
         "clear" => execute_clear(topo, dev_id, tokens),
         "file" => execute_file(topo, dev_id, tokens),
         "test" => execute_test(topo, dev_id, tokens),
-        "request" => execute_request(topo, dev_id, tokens),
+        "request" => execute_request(topo, dev_id, session, tokens),
         "set" => {
+            if tokens.len() < 2 {
+                return CliOutput::err("error: incomplete 'set' command");
+            }
             if tokens.get(1).is_some_and(|s| matches_prefix(&s.to_ascii_lowercase(), "cli")) {
-                let prop = tokens.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                let Some(prop_raw) = tokens.get(2) else {
+                    return CliOutput::err("error: incomplete 'set cli' command");
+                };
+                let prop = prop_raw.to_ascii_lowercase();
                 let val_opt = tokens.get(3).map(String::as_str);
                 const CLI_PROPS: &[&str] = &[
                     "complete-on-space",
@@ -1038,17 +1317,18 @@ fn execute_operational(
                     "screen-width",
                     "timestamp",
                 ];
-                let resolved_prop = match resolve_command_name(&prop, CLI_PROPS) {
+                let resolved_prop = match resolve_command_typed(&prop, CLI_PROPS) {
                     Ok(p) => p,
-                    Err(e) => {
-                        if e.contains("ambiguous") {
-                            return CliOutput::err(e);
-                        }
+                    Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                    Err(CommandResolveError::Unknown) => {
                         return CliOutput::err(syntax_caret(tokens, 2, "unknown cli setting"));
                     }
                 };
                 match resolved_prop {
                     "screen-length" => {
+                        if tokens.len() > 4 {
+                            return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
+                        }
                         let Some(val_s) = val_opt else {
                             return CliOutput::err(syntax_caret(tokens, 2, "missing numeric screen-length"));
                         };
@@ -1059,6 +1339,9 @@ fn execute_operational(
                         CliOutput::ok(format!("Screen length set to {n}"))
                     }
                     "screen-width" => {
+                        if tokens.len() > 4 {
+                            return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
+                        }
                         let Some(val_s) = val_opt else {
                             return CliOutput::err(syntax_caret(tokens, 2, "missing numeric screen-width"));
                         };
@@ -1069,7 +1352,13 @@ fn execute_operational(
                         CliOutput::ok(format!("Screen width set to {n}"))
                     }
                     "complete-on-space" => {
-                        let val = val_opt.unwrap_or("on").to_ascii_lowercase();
+                        if tokens.len() > 4 {
+                            return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
+                        }
+                        let Some(val_s) = val_opt else {
+                            return CliOutput::err(syntax_caret(tokens, 2, "missing value ('on' or 'off')"));
+                        };
+                        let val = val_s.to_ascii_lowercase();
                         match val.as_str() {
                             "on" => session.complete_on_space = true,
                             "off" => session.complete_on_space = false,
@@ -1078,6 +1367,9 @@ fn execute_operational(
                         CliOutput::ok(format!("Complete-on-space set to {val}"))
                     }
                     "idle-timeout" => {
+                        if tokens.len() > 4 {
+                            return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
+                        }
                         let Some(val_s) = val_opt else {
                             return CliOutput::err(syntax_caret(tokens, 2, "missing numeric idle-timeout"));
                         };
@@ -1088,7 +1380,13 @@ fn execute_operational(
                         CliOutput::ok(format!("Idle timeout set to {n} minutes"))
                     }
                     "timestamp" => {
-                        let val = val_opt.unwrap_or("on").to_ascii_lowercase();
+                        if tokens.len() > 4 {
+                            return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
+                        }
+                        let Some(val_s) = val_opt else {
+                            return CliOutput::err(syntax_caret(tokens, 2, "missing value ('on' or 'off')"));
+                        };
+                        let val = val_s.to_ascii_lowercase();
                         match val.as_str() {
                             "on" => session.timestamp = true,
                             "off" => session.timestamp = false,
@@ -1097,10 +1395,11 @@ fn execute_operational(
                         CliOutput::ok(format!("CLI timestamp set to {val}"))
                     }
                     "prompt" => {
-                        let Some(p) = val_opt else {
+                        if tokens.len() < 4 {
                             return CliOutput::err(syntax_caret(tokens, 2, "missing prompt string"));
-                        };
-                        session.custom_prompt = Some(p.to_string());
+                        }
+                        let p = tokens[3..].join(" ");
+                        session.custom_prompt = Some(p.clone());
                         CliOutput::ok(format!("CLI prompt set to '{p}'"))
                     }
                     _ => unreachable!(),
@@ -1140,34 +1439,61 @@ fn execute_ping(
     let mut i = 2usize;
     while i < tokens.len() {
         let flag = tokens[i].to_ascii_lowercase();
-        let resolved_flag = match resolve_command_name(&flag, PING_FLAGS) {
+        let resolved_flag = match resolve_command_typed(&flag, PING_FLAGS) {
             Ok(f) => f,
-            Err(_) => return CliOutput::err(syntax_caret(tokens, i, "unknown ping option")),
+            Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+            Err(CommandResolveError::Unknown) => {
+                return CliOutput::err(syntax_caret(tokens, i, "unknown ping option"));
+            }
         };
         match resolved_flag {
             "rapid" => rapid = true,
             "count" => {
-                if let Some(n) = tokens.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
-                    count = Some(n.clamp(1, 20));
-                    i += 1;
-                } else {
+                let Some(val_s) = tokens.get(i + 1) else {
                     return CliOutput::err(syntax_caret(tokens, i, "missing numeric count"));
+                };
+                match val_s.parse::<u16>() {
+                    Ok(n) if n >= 1 => {
+                        count = Some(n.min(20));
+                        i += 1;
+                    }
+                    Ok(_) => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "count must be >= 1"));
+                    }
+                    Err(_) => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "invalid numeric count"));
+                    }
                 }
             }
             "size" => {
-                if let Some(n) = tokens.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
-                    size = n;
-                    i += 1;
-                } else {
+                let Some(val_s) = tokens.get(i + 1) else {
                     return CliOutput::err(syntax_caret(tokens, i, "missing numeric size"));
+                };
+                match val_s.parse::<u16>() {
+                    Ok(n) => {
+                        size = n;
+                        i += 1;
+                    }
+                    Err(_) => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "invalid numeric size"));
+                    }
                 }
             }
             "ttl" => {
-                if let Some(n) = tokens.get(i + 1).and_then(|s| s.parse::<u8>().ok()) {
-                    ttl = n.max(1);
-                    i += 1;
-                } else {
+                let Some(val_s) = tokens.get(i + 1) else {
                     return CliOutput::err(syntax_caret(tokens, i, "missing numeric ttl"));
+                };
+                match val_s.parse::<u8>() {
+                    Ok(n) if n >= 1 => {
+                        ttl = n;
+                        i += 1;
+                    }
+                    Ok(_) => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "ttl must be >= 1"));
+                    }
+                    Err(_) => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "invalid numeric ttl"));
+                    }
                 }
             }
             "routing-instance" => {
@@ -1179,10 +1505,10 @@ fn execute_ping(
                 }
             }
             "source" => {
-                let Some(src_ip) = tokens
-                    .get(i + 1)
-                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-                else {
+                let Some(src_tok) = tokens.get(i + 1) else {
+                    return CliOutput::err(syntax_caret(tokens, i, "missing source IP address"));
+                };
+                let Ok(src_ip) = src_tok.parse::<std::net::IpAddr>() else {
                     return CliOutput::err(syntax_caret(tokens, i + 1, "invalid source IP address"));
                 };
                 source_ip = Some(src_ip);
@@ -1197,6 +1523,11 @@ fn execute_ping(
     let wire_bytes = size as usize + 8;
     match dst_ip {
         std::net::IpAddr::V6(v6) => {
+            if vrf.is_some() {
+                return CliOutput::err(
+                    "error: routing-instance is not supported for IPv6 ping",
+                );
+            }
             let v6_src = match source_ip {
                 Some(std::net::IpAddr::V6(s)) => Some(s),
                 Some(std::net::IpAddr::V4(_)) => {
@@ -1347,9 +1678,12 @@ fn execute_traceroute(
     let mut i = 2usize;
     while i < tokens.len() {
         let flag = tokens[i].to_ascii_lowercase();
-        let resolved_flag = match resolve_command_name(&flag, TRACE_FLAGS) {
+        let resolved_flag = match resolve_command_typed(&flag, TRACE_FLAGS) {
             Ok(f) => f,
-            Err(_) => return CliOutput::err(syntax_caret(tokens, i, "unknown traceroute option")),
+            Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+            Err(CommandResolveError::Unknown) => {
+                return CliOutput::err(syntax_caret(tokens, i, "unknown traceroute option"));
+            }
         };
         match resolved_flag {
             "no-resolve" => _no_resolve = true,
@@ -1362,18 +1696,27 @@ fn execute_traceroute(
                 }
             }
             "ttl" => {
-                if let Some(n) = tokens.get(i + 1).and_then(|s| s.parse::<u8>().ok()) {
-                    max_ttl = n.clamp(1, 30);
-                    i += 1;
-                } else {
+                let Some(val_s) = tokens.get(i + 1) else {
                     return CliOutput::err(syntax_caret(tokens, i, "missing numeric ttl"));
+                };
+                match val_s.parse::<u8>() {
+                    Ok(n) if n >= 1 => {
+                        max_ttl = n.min(30);
+                        i += 1;
+                    }
+                    Ok(_) => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "ttl must be >= 1"));
+                    }
+                    Err(_) => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "invalid numeric ttl"));
+                    }
                 }
             }
             "source" => {
-                let Some(ip) = tokens
-                    .get(i + 1)
-                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-                else {
+                let Some(ip_tok) = tokens.get(i + 1) else {
+                    return CliOutput::err(syntax_caret(tokens, i, "missing source IP address"));
+                };
+                let Ok(ip) = ip_tok.parse::<std::net::IpAddr>() else {
                     return CliOutput::err(syntax_caret(tokens, i + 1, "invalid source IP address"));
                 };
                 source_ip = Some(ip);
@@ -1386,6 +1729,11 @@ fn execute_traceroute(
 
     match dst_ip {
         std::net::IpAddr::V6(v6) => {
+            if vrf.is_some() {
+                return CliOutput::err(
+                    "error: routing-instance is not supported for IPv6 traceroute",
+                );
+            }
             let v6_src = match source_ip {
                 Some(std::net::IpAddr::V6(s)) => Some(s),
                 Some(std::net::IpAddr::V4(_)) => {
@@ -1463,12 +1811,10 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
         "ospf",
         "security",
     ];
-    let resolved_clear = match resolve_command_name(&sub, CLEAR_TARGETS) {
+    let resolved_clear = match resolve_command_typed(&sub, CLEAR_TARGETS) {
         Ok(c) => c,
-        Err(e) => {
-            if e.contains("ambiguous") {
-                return CliOutput::err(e);
-            }
+        Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+        Err(CommandResolveError::Unknown) => {
             return CliOutput::err(syntax_caret(tokens, 1, "unknown clear target"));
         }
     };
@@ -1481,15 +1827,13 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
         "arp" => {
             if let Some(arg) = tokens.get(2) {
                 let low = arg.to_ascii_lowercase();
-                let resolved_arp = match resolve_command_name(
+                let resolved_arp = match resolve_command_typed(
                     &low,
                     &["all", "hostname", "interface", "logical-system", "vpn"],
                 ) {
                     Ok(v) => v,
-                    Err(e) => {
-                        if e.contains("ambiguous") {
-                            return CliOutput::err(e);
-                        }
+                    Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                    Err(CommandResolveError::Unknown) => {
                         return CliOutput::err(syntax_caret(tokens, 2, "unknown clear arp argument"));
                     }
                 };
@@ -1507,10 +1851,19 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     if resolved_arp == "interface" {
                         let if_tok = &tokens[3];
                         let phys = crate::protocols::security::normalize_protocol_if_name(if_tok);
+                        let exists = dev.interfaces.contains_key(if_tok.as_str())
+                            || (!if_tok.contains('.') && dev.interfaces.contains_key(&phys))
+                            || dev.interfaces.contains_key(&phys);
+                        if !exists {
+                            return CliOutput::err(format!("error: interface '{if_tok}' not found"));
+                        }
                         dev.arp_table
                             .retain(|_, e| e.interface != *if_tok && e.interface != phys);
                         return CliOutput::ok(format!("ARP cache cleared on {if_tok}."));
                     }
+                    return CliOutput::err(format!(
+                        "error: clearing ARP by '{resolved_arp}' is not supported in simulation"
+                    ));
                 }
             }
             dev.arp_table.clear();
@@ -1520,12 +1873,10 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
             let Some(sub2) = tokens.get(2).map(|s| s.to_ascii_lowercase()) else {
                 return CliOutput::err("error: incomplete 'clear ipv6' command");
             };
-            let resolved_v6 = match resolve_command_name(&sub2, &["neighbors", "router-advertisement"]) {
+            let resolved_v6 = match resolve_command_typed(&sub2, &["neighbors", "router-advertisement"]) {
                 Ok(v) => v,
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        return CliOutput::err(e);
-                    }
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
                     return CliOutput::err(syntax_caret(tokens, 2, "unknown clear ipv6 target"));
                 }
             };
@@ -1536,7 +1887,9 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 dev.ndp_table.clear();
                 CliOutput::ok("IPv6 neighbor cache cleared.")
             } else {
-                CliOutput::ok("IPv6 router advertisement cache cleared.")
+                CliOutput::err(
+                    "error: 'clear ipv6 router-advertisement' is not implemented in simulation",
+                )
             }
         }
         "firewall" => {
@@ -1544,25 +1897,35 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
             }
             let target = tokens.get(2).map(|s| s.as_str()).unwrap_or("all");
-            if target == "all"
-                || dev.firewall_filters.contains_key(target)
-                || dev.firewall_filters_v6.contains_key(target)
-            {
+            if target == "all" {
                 dev.firewall_counters.clear();
                 return CliOutput::ok("Firewall counters cleared.");
             }
-            CliOutput::err(format!("error: firewall filter '{target}' not found"))
+            let filter_opt = dev
+                .firewall_filters
+                .get(target)
+                .or_else(|| dev.firewall_filters_v6.get(target));
+            let Some(flt) = filter_opt else {
+                return CliOutput::err(format!("error: firewall filter '{target}' not found"));
+            };
+            let counter_names: Vec<String> = flt
+                .terms
+                .iter()
+                .filter_map(|t| t.count_name.clone())
+                .collect();
+            for cname in counter_names {
+                dev.firewall_counters.remove(&cname);
+            }
+            CliOutput::ok(format!("Firewall counters cleared for filter '{target}'."))
         }
         "bgp" => {
             let Some(sub2) = tokens.get(2).map(|s| s.to_ascii_lowercase()) else {
                 return CliOutput::err("error: incomplete 'clear bgp' command");
             };
-            let resolved_bgp = match resolve_command_name(&sub2, &["damping", "neighbor", "table"]) {
+            let resolved_bgp = match resolve_command_typed(&sub2, &["damping", "neighbor", "table"]) {
                 Ok(v) => v,
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        return CliOutput::err(e);
-                    }
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
                     return CliOutput::err(syntax_caret(tokens, 2, "unknown clear bgp target"));
                 }
             };
@@ -1582,8 +1945,8 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 recompute_control_plane(topo);
                 return CliOutput::ok(format!("Cleared BGP neighbor {target}."));
             }
-            if tokens.len() > 4 {
-                return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
+            if tokens.len() > 3 {
+                return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
             }
             recompute_control_plane(topo);
             CliOutput::ok(format!("Cleared BGP {resolved_bgp}."))
@@ -1592,7 +1955,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
             let Some(sub2) = tokens.get(2).map(|s| s.to_ascii_lowercase()) else {
                 return CliOutput::err("error: incomplete 'clear ospf' command");
             };
-            let resolved_ospf = match resolve_command_name(
+            let resolved_ospf = match resolve_command_typed(
                 &sub2,
                 &[
                     "database",
@@ -1604,10 +1967,8 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 ],
             ) {
                 Ok(v) => v,
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        return CliOutput::err(e);
-                    }
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
                     return CliOutput::err(syntax_caret(tokens, 2, "unknown clear ospf target"));
                 }
             };
@@ -1622,7 +1983,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 None => "all".to_string(),
                 Some(t) => {
                     let low = t.to_ascii_lowercase();
-                    match resolve_command_name(&low, &["all", "area", "instance", "interface"]) {
+                    match resolve_command_typed(&low, &["all", "area", "instance", "interface"]) {
                         Ok("all") => {
                             if tokens.len() > 4 {
                                 return CliOutput::err(syntax_caret(
@@ -1668,10 +2029,10 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                             }
                             format!("{kw} {val}")
                         }
-                        Err(e) if e.contains("ambiguous") => {
+                        Err(CommandResolveError::Ambiguous(e)) => {
                             return CliOutput::err(e);
                         }
-                        Err(_) => {
+                        Err(CommandResolveError::Unknown) => {
                             if t.parse::<std::net::Ipv4Addr>().is_ok()
                                 || dev.interfaces.contains_key(t)
                                 || dev.interfaces.contains_key(&format!("{t}.0"))
@@ -1713,8 +2074,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     }
                     return CliOutput::ok("Cleared 802.1X sessions on all interfaces.");
                 }
-                let phys = target.split('.').next().unwrap_or(target);
-                if let Some(p) = dev.dot1x_ports.get_mut(phys) {
+                if let Some(p) = dev.dot1x_ports.get_mut(target) {
                     p.authenticated_macs.clear();
                     return CliOutput::ok(format!("Cleared 802.1X sessions on {target}."));
                 }
@@ -1745,15 +2105,13 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
             let Some(sub2) = tokens.get(2).map(|s| s.to_ascii_lowercase()) else {
                 return CliOutput::err("error: incomplete 'clear security' command");
             };
-            let resolved_sec = match resolve_command_name(
+            let resolved_sec = match resolve_command_typed(
                 &sub2,
                 &["alarms", "flow", "ike", "ipsec", "log", "nat", "policies", "screen"],
             ) {
                 Ok(v) => v,
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        return CliOutput::err(e);
-                    }
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
                     return CliOutput::err(syntax_caret(tokens, 2, "unknown clear security target"));
                 }
             };
@@ -1763,9 +2121,16 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     if tokens.len() > 4 {
                         return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
                     }
-                    if sub3.is_empty()
-                        || resolve_command_name(&sub3, &["hit-count", "statistics"]).is_ok()
-                    {
+                    let valid = if sub3.is_empty() {
+                        true
+                    } else {
+                        match resolve_command_typed(&sub3, &["hit-count", "statistics"]) {
+                            Ok(_) => true,
+                            Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                            Err(CommandResolveError::Unknown) => false,
+                        }
+                    };
+                    if valid {
                         for p in &mut dev.security.policies {
                             p.hit_count = 0;
                         }
@@ -1790,25 +2155,24 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                         let count = dev.security.clear_flow_sessions_with_logging();
                         return CliOutput::ok(format!("{count} sessions cleared"));
                     }
-                    match resolve_command_name(&sub3, &["ip-action", "session", "statistics"]) {
+                    match resolve_command_typed(&sub3, &["ip-action", "session", "statistics"]) {
                         Ok("session") => {
                             let count = dev.security.clear_flow_sessions_with_logging();
                             CliOutput::ok(format!("{count} sessions cleared"))
                         }
-                        Ok("ip-action") => CliOutput::ok("Flow ip-action table cleared."),
-                        Ok("statistics") => CliOutput::ok("Flow statistics cleared."),
+                        Ok("ip-action") => CliOutput::err(
+                            "error: 'clear security flow ip-action' is not implemented in simulation",
+                        ),
+                        Ok("statistics") => CliOutput::err(
+                            "error: 'clear security flow statistics' is not implemented in simulation",
+                        ),
                         Ok(_) => unreachable!(),
-                        Err(e) => {
-                            if e.contains("ambiguous") {
-                                CliOutput::err(e)
-                            } else {
-                                CliOutput::err(syntax_caret(
-                                    tokens,
-                                    3,
-                                    "unknown clear security flow target",
-                                ))
-                            }
-                        }
+                        Err(CommandResolveError::Ambiguous(e)) => CliOutput::err(e),
+                        Err(CommandResolveError::Unknown) => CliOutput::err(syntax_caret(
+                            tokens,
+                            3,
+                            "unknown clear security flow target",
+                        )),
                     }
                 }
                 "nat" => {
@@ -1820,7 +2184,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                         .map(|s| s.to_ascii_lowercase())
                         .unwrap_or_else(|| "all".into());
                     // Support live SRX300 (`incoming-table`, `source`, `statistics`) plus backwards-compat aliases
-                    let resolved_nat = match resolve_command_name(
+                    let resolved_nat = match resolve_command_typed(
                         &kind_tok,
                         &[
                             "all",
@@ -1832,10 +2196,8 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                         ],
                     ) {
                         Ok(v) => v,
-                        Err(e) => {
-                            if e.contains("ambiguous") {
-                                return CliOutput::err(e);
-                            }
+                        Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                        Err(CommandResolveError::Unknown) => {
                             return CliOutput::err(syntax_caret(
                                 tokens,
                                 3,
@@ -1891,15 +2253,13 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     let Some(sub3) = tokens.get(3).map(|s| s.to_ascii_lowercase()) else {
                         return CliOutput::err("error: incomplete 'clear security ike' command");
                     };
-                    let resolved_ike = match resolve_command_name(
+                    let resolved_ike = match resolve_command_typed(
                         &sub3,
                         &["respond-bad-spi-count", "security-associations"],
                     ) {
                         Ok(v) => v,
-                        Err(e) => {
-                            if e.contains("ambiguous") {
-                                return CliOutput::err(e);
-                            }
+                        Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                        Err(CommandResolveError::Unknown) => {
                             return CliOutput::err(syntax_caret(
                                 tokens,
                                 3,
@@ -1948,13 +2308,15 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     if tokens.len() > 4 {
                         return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
                     }
-                    CliOutput::ok("Cleared IKE bad SPI count.")
+                    CliOutput::err(
+                        "error: 'clear security ike respond-bad-spi-count' is not implemented in simulation",
+                    )
                 }
                 "ipsec" => {
                     let Some(sub3) = tokens.get(3).map(|s| s.to_ascii_lowercase()) else {
                         return CliOutput::err("error: incomplete 'clear security ipsec' command");
                     };
-                    let resolved_ipsec = match resolve_command_name(
+                    let resolved_ipsec = match resolve_command_typed(
                         &sub3,
                         &[
                             "security-associations",
@@ -1963,10 +2325,8 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                         ],
                     ) {
                         Ok(v) => v,
-                        Err(e) => {
-                            if e.contains("ambiguous") {
-                                return CliOutput::err(e);
-                            }
+                        Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                        Err(CommandResolveError::Unknown) => {
                             return CliOutput::err(syntax_caret(
                                 tokens,
                                 3,
@@ -1985,7 +2345,9 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                         recompute_control_plane(topo);
                         return CliOutput::ok("Cleared IPsec security associations.");
                     }
-                    CliOutput::ok("Cleared IPsec statistics.")
+                    CliOutput::err(format!(
+                        "error: 'clear security ipsec {resolved_ipsec}' is not implemented in simulation"
+                    ))
                 }
                 "screen" => {
                     if tokens.len() > 4 {
@@ -2024,12 +2386,10 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
             let resolved_es = if sub2.is_empty() {
                 "table"
             } else {
-                match resolve_command_name(&sub2, &["mac-learning-log", "statistics", "table"]) {
+                match resolve_command_typed(&sub2, &["mac-learning-log", "statistics", "table"]) {
                     Ok(v) => v,
-                    Err(e) => {
-                        if e.contains("ambiguous") {
-                            return CliOutput::err(e);
-                        }
+                    Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                    Err(CommandResolveError::Unknown) => {
                         return CliOutput::err(syntax_caret(
                             tokens,
                             2,
@@ -2044,12 +2404,10 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     dev.mac_table.clear();
                     return CliOutput::ok("Ethernet switching table cleared.");
                 }
-                let resolved_tbl = match resolve_command_name(&sub3, &["interface", "vlan"]) {
+                let resolved_tbl = match resolve_command_typed(&sub3, &["interface", "vlan"]) {
                     Ok(v) => v,
-                    Err(e) => {
-                        if e.contains("ambiguous") {
-                            return CliOutput::err(e);
-                        }
+                    Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                    Err(CommandResolveError::Unknown) => {
                         return CliOutput::err(syntax_caret(
                             tokens,
                             3,
@@ -2078,6 +2436,12 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     return CliOutput::err("error: missing interface name");
                 };
                 let target_if = itok.split('.').next().unwrap_or(itok.as_str());
+                let exists = dev.interfaces.contains_key(itok.as_str())
+                    || (!itok.contains('.') && dev.interfaces.contains_key(target_if))
+                    || dev.interfaces.contains_key(target_if);
+                if !exists {
+                    return CliOutput::err(format!("error: interface '{itok}' not found"));
+                }
                 dev.mac_table.retain(|_, e| e.interface != target_if);
                 return CliOutput::ok(format!("Cleared MAC entries on interface {itok}."));
             }
@@ -2085,8 +2449,9 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
             }
             if resolved_es == "mac-learning-log" {
-                dev.mac_table.retain(|_, e| !e.dynamic);
-                return CliOutput::ok("MAC learning log cleared.");
+                return CliOutput::err(
+                    "error: 'clear ethernet-switching mac-learning-log' is not implemented in simulation",
+                );
             }
             for iface in dev.interfaces.values_mut() {
                 iface.rx_frames = 0;
@@ -2098,7 +2463,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
             let Some(sub2) = tokens.get(2).map(|s| s.to_ascii_lowercase()) else {
                 return CliOutput::err("error: incomplete 'clear interfaces' command");
             };
-            let resolved_if = match resolve_command_name(
+            let resolved_if = match resolve_command_typed(
                 &sub2,
                 &[
                     "interface-set",
@@ -2109,10 +2474,8 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 ],
             ) {
                 Ok(v) => v,
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        return CliOutput::err(e);
-                    }
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
                     return CliOutput::err(syntax_caret(tokens, 2, "unknown clear interfaces target"));
                 }
             };
@@ -2120,7 +2483,9 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
             }
             if resolved_if != "statistics" {
-                return CliOutput::ok(format!("Cleared interfaces {resolved_if}."));
+                return CliOutput::err(format!(
+                    "error: 'clear interfaces {resolved_if}' is not implemented in simulation"
+                ));
             }
             let target = tokens.get(3).map(|s| s.as_str()).unwrap_or("all");
             if target == "all" {
@@ -2130,13 +2495,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 }
                 return CliOutput::ok("Cleared statistics for all interfaces.");
             }
-            let phys = target.split('.').next().unwrap_or(target);
-            let key = if dev.interfaces.contains_key(target) {
-                target
-            } else {
-                phys
-            };
-            if let Some(iface) = dev.interfaces.get_mut(key) {
+            if let Some(iface) = dev.interfaces.get_mut(target) {
                 iface.rx_frames = 0;
                 iface.tx_frames = 0;
                 return CliOutput::ok(format!("Cleared statistics for interface {target}."));
@@ -2151,12 +2510,10 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
             if tokens.len() > 3 {
                 return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
             }
-            let resolved_lldp = match resolve_command_name(&sub2, &["neighbors", "statistics"]) {
+            let resolved_lldp = match resolve_command_typed(&sub2, &["neighbors", "statistics"]) {
                 Ok(v) => v,
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        return CliOutput::err(e);
-                    }
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
                     return CliOutput::err(syntax_caret(tokens, 2, "unknown clear lldp target"));
                 }
             };
@@ -2164,7 +2521,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 dev.lldp_neighbors.clear();
                 return CliOutput::ok("LLDP neighbor information cleared.");
             }
-            CliOutput::ok("LLDP statistics cleared.")
+            CliOutput::err("error: 'clear lldp statistics' is not implemented in simulation")
         }
         _ => unreachable!(),
     }
@@ -2179,6 +2536,9 @@ fn execute_file(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cli
     };
     let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "list".into());
     if matches_prefix(&sub, "list") {
+        if tokens.len() > 2 {
+            return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+        }
         if junos.saved_files.is_empty() {
             return CliOutput::ok("/var/home/lab:\n(no saved files)");
         }
@@ -2192,6 +2552,9 @@ fn execute_file(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cli
         let Some(fname) = tokens.get(2) else {
             return CliOutput::err("Usage: file show <filename>");
         };
+        if tokens.len() > 3 {
+            return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+        }
         return match junos.saved_files.get(fname) {
             Some(content) => CliOutput::ok(content.clone()),
             None => CliOutput::err(format!("error: file '{fname}' not found")),
@@ -2201,6 +2564,9 @@ fn execute_file(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cli
         let Some(fname) = tokens.get(2) else {
             return CliOutput::err("Usage: file delete <filename>");
         };
+        if tokens.len() > 3 {
+            return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+        }
         return if junos.saved_files.remove(fname).is_some() {
             CliOutput::ok(format!("deleted '{fname}'"))
         } else {
@@ -2222,6 +2588,9 @@ fn execute_test(topo: &Topology, dev_id: DeviceId, tokens: &[String]) -> CliOutp
         let Some(pfx_s) = tokens.get(3) else {
             return CliOutput::err("Usage: test policy <policy-name> <prefix>");
         };
+        if tokens.len() > 4 {
+            return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
+        }
         let cidr = pfx_s
             .parse::<Ipv4Cidr>()
             .ok()
@@ -2269,36 +2638,46 @@ fn execute_test(topo: &Topology, dev_id: DeviceId, tokens: &[String]) -> CliOutp
         return CliOutput::ok(details.join("\n"));
     }
     if matches_prefix(&sub, "configuration") {
+        if tokens.len() > 2 {
+            return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+        }
         let Some(j) = &dev.junos else {
             return CliOutput::err("error: device does not run Junos OS");
         };
-        return match j.commit_check(dev.os_mode, dev.kind.is_switch()) {
-            Ok(msg) => CliOutput::ok(msg),
+        return match JunosConfigState::validate_node_for_kind(&j.candidate, dev.os_mode, dev.kind) {
+            Ok(()) => CliOutput::ok("configuration check succeeds"),
             Err(e) => CliOutput::err(e),
         };
     }
     CliOutput::err(syntax_caret(tokens, 1, "unknown test command"))
 }
 
-fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> CliOutput {
+fn execute_request(
+    topo: &mut Topology,
+    dev_id: DeviceId,
+    session: &mut CliSession,
+    tokens: &[String],
+) -> CliOutput {
     let Some(sub1_raw) = tokens.get(1) else {
         return CliOutput::err("error: incomplete 'request' command");
     };
     let sub1 = sub1_raw.to_ascii_lowercase();
-    let resolved_top = match resolve_command_name(&sub1, &["security", "system"]) {
+    let resolved_top = match resolve_command_typed(&sub1, &["security", "system"]) {
         Ok(v) => v,
-        Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
-        Err(_) => return CliOutput::err(syntax_caret(tokens, 1, "unknown request command")),
+        Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+        Err(CommandResolveError::Unknown) => {
+            return CliOutput::err(syntax_caret(tokens, 1, "unknown request command"));
+        }
     };
     if resolved_top == "system" {
         let Some(sub2_raw) = tokens.get(2) else {
             return CliOutput::err("error: incomplete 'request system' command");
         };
         let sub2 = sub2_raw.to_ascii_lowercase();
-        let resolved_sys = match resolve_command_name(&sub2, &["configuration", "reboot"]) {
+        let resolved_sys = match resolve_command_typed(&sub2, &["configuration", "reboot"]) {
             Ok(v) => v,
-            Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
-            Err(_) => {
+            Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+            Err(CommandResolveError::Unknown) => {
                 return CliOutput::err(syntax_caret(tokens, 2, "unknown request system command"));
             }
         };
@@ -2313,10 +2692,10 @@ fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> 
                 return CliOutput::err(syntax_caret(tokens, 4, "expected save or delete"));
             };
             let resolved_op =
-                match resolve_command_name(&op_tok.to_ascii_lowercase(), &["delete", "save"]) {
+                match resolve_command_typed(&op_tok.to_ascii_lowercase(), &["delete", "save"]) {
                     Ok(v) => v,
-                    Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
-                    Err(_) => {
+                    Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                    Err(CommandResolveError::Unknown) => {
                         return CliOutput::err(syntax_caret(tokens, 4, "expected save or delete"));
                     }
                 };
@@ -2354,6 +2733,10 @@ fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> 
             }
             apply_junos_config(dev);
         }
+        session.mode = CliMode::Operational;
+        session.config_mode = ConfigEditMode::Shared;
+        session.private_candidate = None;
+        reset_loading_state(session);
         topo.recompute_link_states();
         return CliOutput::ok(
             "Rebooting system...\nSystem rebooted cleanly from active configuration.",
@@ -2371,12 +2754,10 @@ fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> 
         "user-identification",
         "utm",
     ];
-    let resolved_sec = match resolve_command_name(&sub2, REQ_SEC_SUBS) {
+    let resolved_sec = match resolve_command_typed(&sub2, REQ_SEC_SUBS) {
         Ok(v) => v,
-        Err(e) => {
-            if e.contains("ambiguous") {
-                return CliOutput::err(e);
-            }
+        Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+        Err(CommandResolveError::Unknown) => {
             return CliOutput::err(syntax_caret(tokens, 2, "unknown request security target"));
         }
     };
@@ -2385,15 +2766,13 @@ fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> 
             let Some(sub3) = tokens.get(3).map(|s| s.to_ascii_lowercase()) else {
                 return CliOutput::err("error: incomplete 'request security ike' command");
             };
-            let resolved_ike = match resolve_command_name(
+            let resolved_ike = match resolve_command_typed(
                 &sub3,
                 &["debug-disable", "debug-enable", "re-initiate"],
             ) {
                 Ok(v) => v,
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        return CliOutput::err(e);
-                    }
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
                     return CliOutput::err(syntax_caret(
                         tokens,
                         3,
@@ -2416,7 +2795,9 @@ fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> 
                 recompute_control_plane(topo);
                 return CliOutput::ok("IKE/IPsec security associations re-initiated.");
             }
-            CliOutput::ok(format!("Security request 'ike {resolved_ike}' completed."))
+            CliOutput::err(format!(
+                "error: 'request security ike {resolved_ike}' is not implemented in simulation"
+            ))
         }
         "internal-security-association" => {
             if tokens.len() > 3 {
@@ -2437,7 +2818,7 @@ fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> 
             let Some(sub3) = tokens.get(3).map(|s| s.to_ascii_lowercase()) else {
                 return CliOutput::err("error: incomplete 'request security pki' command");
             };
-            let resolved_pki = match resolve_command_name(
+            let resolved_pki = match resolve_command_typed(
                 &sub3,
                 &[
                     "ca-certificate",
@@ -2450,10 +2831,8 @@ fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> 
                 ],
             ) {
                 Ok(v) => v,
-                Err(e) => {
-                    if e.contains("ambiguous") {
-                        return CliOutput::err(e);
-                    }
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
                     return CliOutput::err(syntax_caret(
                         tokens,
                         3,
@@ -2464,16 +2843,60 @@ fn execute_request(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> 
             if tokens.len() > 4 {
                 return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
             }
-            CliOutput::ok(format!("Security request 'pki {resolved_pki}' completed."))
+            CliOutput::err(format!(
+                "error: 'request security pki {resolved_pki}' is not implemented in simulation"
+            ))
         }
         other => {
             if tokens.len() > 3 {
                 return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
             }
-            recompute_control_plane(topo);
-            CliOutput::ok(format!("Security request '{other}' completed."))
+            CliOutput::err(format!(
+                "error: 'request security {other}' is not implemented in simulation"
+            ))
         }
     }
+}
+
+fn allows_config_pipe_completion(session: &CliSession, before_pipe: &str) -> bool {
+    let tokens = split_shell_tokens(before_pipe.trim());
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let first_low = first.to_ascii_lowercase();
+    let op_tokens = match session.mode {
+        CliMode::Configuration { .. } => {
+            if matches_prefix(&first_low, "show") && first_low.len() >= 2 {
+                return true;
+            }
+            if matches_prefix(&first_low, "run") && first_low.len() >= 2 {
+                tokens.get(1..).unwrap_or(&[])
+            } else {
+                return false;
+            }
+        }
+        CliMode::Operational => tokens.as_slice(),
+    };
+    let Some(op_cmd) = op_tokens.first() else {
+        return false;
+    };
+    if !(matches_prefix(&op_cmd.to_ascii_lowercase(), "show") && op_cmd.len() >= 2) {
+        return false;
+    }
+    let Some(sub) = op_tokens.get(1) else {
+        return false;
+    };
+    let sub_low = sub.to_ascii_lowercase();
+    if matches_prefix(&sub_low, "configuration") && sub_low.len() >= 2 {
+        return true;
+    }
+    matches_prefix(&sub_low, "system")
+        && sub_low.len() >= 2
+        && op_tokens.get(2).is_some_and(|s| {
+            let low = s.to_ascii_lowercase();
+            (matches_prefix(&low, "configuration") || matches_prefix(&low, "rollback"))
+                && !low.is_empty()
+        })
 }
 
 fn execute_configuration(
@@ -2496,6 +2919,9 @@ fn execute_configuration(
 
     match resolved_cmd {
         "exit" | "quit" => {
+            if tokens.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
+            }
             if edit_path.is_empty() {
                 let is_ephemeral = matches!(
                     session.config_mode,
@@ -2532,12 +2958,18 @@ fn execute_configuration(
             return CliOutput::ok(banner);
         }
         "top" => {
+            if tokens.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
+            }
             session.mode = CliMode::Configuration {
                 edit_path: Vec::new(),
             };
             return CliOutput::ok("[edit]");
         }
         "up" => {
+            if tokens.len() > 2 {
+                return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+            }
             let levels = if let Some(lvl_s) = tokens.get(1) {
                 match lvl_s.parse::<usize>() {
                     Ok(n) if n >= 1 => n,
@@ -2546,9 +2978,7 @@ fn execute_configuration(
             } else {
                 1
             };
-            for _ in 0..levels {
-                edit_path.pop();
-            }
+            edit_path.truncate(edit_path.len().saturating_sub(levels));
             session.mode = CliMode::Configuration {
                 edit_path: edit_path.clone(),
             };
@@ -2558,13 +2988,22 @@ fn execute_configuration(
             if tokens.len() < 2 {
                 return CliOutput::err("error: missing hierarchy path for 'edit'");
             }
-            edit_path.extend(tokens[1..].iter().cloned());
+            let Some(dev) = topo.devices.get(&dev_id) else {
+                return CliOutput::err("error: device not found");
+            };
+            let resolved_path = match validate_edit_path(dev, &edit_path, &tokens[1..]) {
+                Ok(p) => p,
+                Err(e) => return CliOutput::err(e),
+            };
             session.mode = CliMode::Configuration {
-                edit_path: edit_path.clone(),
+                edit_path: resolved_path,
             };
             return CliOutput::ok(session.edit_banner().unwrap_or_default());
         }
         "status" => {
+            if tokens.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
+            }
             let banner = session.edit_banner().unwrap_or_else(|| "[edit]".into());
             let lines = topo
                 .devices
@@ -2606,21 +3045,31 @@ fn execute_configuration(
             ));
         }
         "help" => {
+            if tokens.len() > 1 {
+                return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
+            }
             return CliOutput::ok(
                 [
                     "Configuration mode commands:",
                     "  edit <hierarchy>          Navigate into hierarchy",
-                    "  up [n] / top / exit       Move up or exit configuration mode",
+                    "  up [n] / top / exit / quit Move up or exit configuration mode",
                     "  set <path>                Add or modify configuration statement",
                     "  delete <path>             Remove configuration statement",
                     "  wildcard delete <pat>     Delete statements matching wildcard pattern",
                     "  copy <src> to <dst>       Copy a configuration statement",
                     "  rename <old> to <new>     Rename a configuration statement",
-                    "  annotate <path> \"<msg>\"   Add comment to a statement",
+                    "  insert <path> before|after <target>",
+                    "                            Reorder list statement relative to target",
+                    "  replace pattern <old> with <new>",
+                    "                            Replace pattern under current hierarchy",
+                    "  protect / unprotect <path> Protect or unprotect configuration statement",
+                    "  annotate [path] \"<msg>\"   Add comment to a statement",
                     "  deactivate / activate     Disable or re-enable statement",
-                    "  load set terminal         Paste multi-line set commands",
+                    "  load <set|merge|override> <terminal|relative|filename>",
+                    "  load factory-default      Reset candidate to factory defaults",
+                    "  save <terminal|filename>  Save candidate configuration",
                     "  status                    Show users editing configuration",
-                    "  show [| display set | display inheritance | compare [rollback <n>]]",
+                    "  show [| display <set|xml|inheritance> | compare [rollback <n>]]",
                     "  commit [check | confirmed [min] | and-quit | comment \"...\"]",
                     "  rollback [0..49 | rescue] Restore candidate configuration",
                     "  run <op-cmd>              Run operational command",
@@ -2635,6 +3084,16 @@ fn execute_configuration(
         return CliOutput::err("error: device not found");
     };
     let dev_name = dev.name.clone();
+    if resolved_cmd == "set" && tokens.len() >= 2 && !edit_path.is_empty() {
+        if let Err(e) = validate_edit_path(dev, &[], &edit_path) {
+            if e.contains("is a leaf statement") {
+                let leaf = edit_path.last().map(String::as_str).unwrap_or("");
+                return CliOutput::err(format!(
+                    "error: cannot run 'set' under leaf statement '{leaf}'"
+                ));
+            }
+        }
+    }
     let dev_kind = dev.kind;
     let os_mode = dev.os_mode;
     let is_switch = dev.kind.is_switch();
@@ -2646,6 +3105,9 @@ fn execute_configuration(
         "set" => {
             if tokens.len() < 2 {
                 return CliOutput::err("error: incomplete 'set' statement");
+            }
+            if let Err(e) = validate_set_syntax(&tokens[1..]) {
+                return CliOutput::err(e);
             }
             let mut full = edit_path.clone();
             full.extend(tokens[1..].iter().cloned());
@@ -2669,7 +3131,7 @@ fn execute_configuration(
             if cand.delete(&full) {
                 CliOutput::ok("")
             } else {
-                CliOutput::err("warning: statement not found")
+                CliOutput::ok("warning: statement not found")
             }
         }
         "wildcard" => {
@@ -2686,11 +3148,11 @@ fn execute_configuration(
             if removed > 0 {
                 CliOutput::ok(format!("matched and deleted {removed} statement(s)"))
             } else {
-                CliOutput::err("warning: no matching statements found")
+                CliOutput::ok("warning: no matching statements found")
             }
         }
         "copy" | "rename" => {
-            let Some(to_pos) = tokens.iter().position(|t| t == "to") else {
+            let Some(to_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("to")) else {
                 return CliOutput::err(format!("Usage: {resolved_cmd} <source> to <destination>"));
             };
             if to_pos <= 1 || to_pos + 1 >= tokens.len() {
@@ -2726,7 +3188,24 @@ fn execute_configuration(
             let mut full = edit_path.clone();
             full.extend(tokens[1..rel_pos].iter().cloned());
             let before = tokens[rel_pos].eq_ignore_ascii_case("before");
-            let target = &tokens[rel_pos + 1];
+            let rhs = &tokens[rel_pos + 1..];
+            let target = if rhs.len() == 1 {
+                &rhs[0]
+            } else {
+                let prefix_len = rhs.len() - 1;
+                if full.len() <= prefix_len {
+                    return CliOutput::err(syntax_caret(tokens, rel_pos + 1, "invalid insert target"));
+                }
+                let parent_tail = &full[full.len() - 1 - prefix_len..full.len() - 1];
+                if parent_tail != &rhs[..prefix_len] {
+                    return CliOutput::err(syntax_caret(
+                        tokens,
+                        rel_pos + 1,
+                        "insert target hierarchy does not match source statement",
+                    ));
+                }
+                &rhs[rhs.len() - 1]
+            };
             let cand = effective_candidate_mut(junos, session);
             match cand.insert_relative(&full, before, target) {
                 Ok(()) => CliOutput::ok(""),
@@ -2739,6 +3218,9 @@ fn execute_configuration(
                 || !tokens[3].eq_ignore_ascii_case("with")
             {
                 return CliOutput::err("Usage: replace pattern <old> with <new>");
+            }
+            if tokens.len() > 5 {
+                return CliOutput::err(syntax_caret(tokens, 5, "unexpected argument"));
             }
             let cand = effective_candidate_mut(junos, session);
             match cand.replace_pattern(&edit_path, &tokens[2], &tokens[4]) {
@@ -2760,7 +3242,7 @@ fn execute_configuration(
             if cand.set_protected(&full, prot) {
                 CliOutput::ok("")
             } else {
-                CliOutput::err("warning: statement not found")
+                CliOutput::ok("warning: statement not found")
             }
         }
         "deactivate" | "activate" => {
@@ -2779,26 +3261,32 @@ fn execute_configuration(
             if cand.set_active(&full, active) {
                 CliOutput::ok("")
             } else {
-                CliOutput::err("warning: statement not found")
+                CliOutput::ok("warning: statement not found")
             }
         }
         "annotate" => {
-            if tokens.len() < 3 {
+            if tokens.len() < 2 || (tokens.len() == 2 && edit_path.is_empty()) {
                 return CliOutput::err("Usage: annotate <path-token...> \"<comment>\"");
             }
             let mut full = edit_path.clone();
             full.extend(tokens[1..tokens.len() - 1].iter().cloned());
             let text = tokens[tokens.len() - 1].clone();
             let cand = effective_candidate_mut(junos, session);
+            if cand.is_path_or_descendant_protected(&full) {
+                return CliOutput::err("error: statement is protected");
+            }
             if cand.annotate(&full, text) {
                 CliOutput::ok("")
             } else {
-                CliOutput::err("warning: statement not found")
+                CliOutput::ok("warning: statement not found")
             }
         }
         "load" => {
             let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
             if matches_prefix(&sub, "factory-default") {
+                if tokens.len() > 2 {
+                    return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+                }
                 let def = JunosConfigState::new_default(&dev_name, dev_kind, os_mode);
                 let cand = effective_candidate_mut(junos, session);
                 if has_any_protected(cand) {
@@ -2818,13 +3306,19 @@ fn execute_configuration(
             let Some(src) = tokens.get(2) else {
                 return CliOutput::err("Usage: load <set|merge|override> <terminal|filename>");
             };
+            if tokens.len() > 3 {
+                return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+            }
             let src_low = src.to_ascii_lowercase();
-            if matches_prefix(&src_low, "terminal") || (is_set && matches_prefix(&src_low, "relative")) {
+            let is_terminal = src_low == "terminal";
+            let is_relative = is_set && src_low == "relative";
+            if is_terminal || is_relative {
                 if is_override && has_any_protected(effective_candidate(junos, session)) {
                     return CliOutput::err("error: cannot override protected configuration");
                 }
                 session.loading_set = true;
                 session.loading_override = is_override;
+                session.loading_relative = is_relative;
                 session.loading_hierarchical = false;
                 session.loading_buffer.clear();
                 return CliOutput::ok("[Type ^D at a new line to end input]");
@@ -2841,9 +3335,7 @@ fn execute_configuration(
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
                 .collect();
-            let is_hierarchical = lines
-                .iter()
-                .any(|l| l.ends_with('{') || l.ends_with(';') || *l == "}");
+            let is_hierarchical = lines.iter().any(|l| looks_like_hierarchical_line(l));
             let cand = effective_candidate_mut(junos, session);
             if is_hierarchical {
                 let (stmts, _) = match parse_hierarchical_lines(&lines) {
@@ -2856,45 +3348,91 @@ fn execute_configuration(
                 apply_parsed_hierarchical_stmts(cand, stmts);
                 return CliOutput::ok("load complete");
             }
-            if is_override {
-                *cand = ConfigNode::new();
-            }
-            for line in lines {
+            let mut next_cand = if is_override {
+                ConfigNode::new()
+            } else {
+                cand.clone()
+            };
+            for (line_idx, line) in lines.iter().enumerate() {
                 if line.starts_with('#') {
                     continue;
                 }
-                let ltoks = split_shell_tokens(line);
+                let ltoks = match split_shell_tokens_checked(line) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return CliOutput::err(format!("line {}: {e}", line_idx + 1));
+                    }
+                };
                 if ltoks.is_empty() {
                     continue;
                 }
                 let op = ltoks[0].to_ascii_lowercase();
-                if op == "set" && ltoks.len() > 1 {
-                    if !cand.would_clobber_protected(&ltoks[1..]) {
-                        cand.set(&ltoks[1..]);
+                if ltoks.len() < 2 {
+                    return CliOutput::err(format!(
+                        "error: line {}: incomplete '{op}' statement in '{src}'",
+                        line_idx + 1
+                    ));
+                }
+                match op.as_str() {
+                    "set" => {
+                        if let Err(e) = validate_set_syntax(&ltoks[1..]) {
+                            return CliOutput::err(format!("line {}: {e}", line_idx + 1));
+                        }
+                        if next_cand.would_clobber_protected(&ltoks[1..]) {
+                            return CliOutput::err(format!(
+                                "error: line {}: statement is protected",
+                                line_idx + 1
+                            ));
+                        }
+                        next_cand.set(&ltoks[1..]);
                     }
-                } else if op == "delete" && ltoks.len() > 1 {
-                    if !cand.is_path_or_descendant_protected(&ltoks[1..]) {
-                        cand.delete(&ltoks[1..]);
+                    "delete" => {
+                        if next_cand.is_path_or_descendant_protected(&ltoks[1..]) {
+                            return CliOutput::err(format!(
+                                "error: line {}: statement is protected",
+                                line_idx + 1
+                            ));
+                        }
+                        next_cand.delete(&ltoks[1..]);
                     }
-                } else if op == "deactivate" && ltoks.len() > 1 {
-                    if !cand.is_path_or_descendant_protected(&ltoks[1..]) {
-                        cand.set_active(&ltoks[1..], false);
+                    "deactivate" => {
+                        if next_cand.is_path_or_descendant_protected(&ltoks[1..]) {
+                            return CliOutput::err(format!(
+                                "error: line {}: statement is protected",
+                                line_idx + 1
+                            ));
+                        }
+                        next_cand.set_active(&ltoks[1..], false);
                     }
-                } else if op == "activate"
-                    && ltoks.len() > 1
-                    && !cand.is_path_or_descendant_protected(&ltoks[1..])
-                {
-                    cand.set_active(&ltoks[1..], true);
+                    "activate" => {
+                        if next_cand.is_path_or_descendant_protected(&ltoks[1..]) {
+                            return CliOutput::err(format!(
+                                "error: line {}: statement is protected",
+                                line_idx + 1
+                            ));
+                        }
+                        next_cand.set_active(&ltoks[1..], true);
+                    }
+                    _ => {
+                        return CliOutput::err(format!(
+                            "error: line {}: expected set/delete/activate/deactivate in '{src}'",
+                            line_idx + 1
+                        ));
+                    }
                 }
             }
+            *cand = next_cand;
             CliOutput::ok("load complete")
         }
         "save" => {
             let Some(target) = tokens.get(1) else {
                 return CliOutput::err("Usage: save <terminal | filename>");
             };
+            if tokens.len() > 2 {
+                return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+            }
             let body = effective_candidate(junos, session).render_hierarchical(&[]);
-            if matches_prefix(&target.to_ascii_lowercase(), "terminal") {
+            if target.eq_ignore_ascii_case("terminal") {
                 CliOutput::ok(body)
             } else {
                 let line_count = body.lines().count();
@@ -2909,6 +3447,23 @@ fn execute_configuration(
             path.extend(tokens[1..].iter().cloned());
             let cand = effective_candidate(junos, session);
             if let Some(stages) = pipe_stages {
+                let config_only_count = stages
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s,
+                            PipeStage::DisplaySet
+                                | PipeStage::DisplayInheritance
+                                | PipeStage::DisplayXml
+                                | PipeStage::Compare(_)
+                        )
+                    })
+                    .count();
+                if config_only_count > 1 {
+                    return CliOutput::err(
+                        "error: cannot combine multiple '| display ...' or '| compare' pipe stages",
+                    );
+                }
                 if let Some(PipeStage::Compare(rb_idx)) = stages.iter().find(|s| matches!(s, PipeStage::Compare(_))) {
                     let idx = rb_idx.unwrap_or(0);
                     let diff = if idx == 0 {
@@ -2933,7 +3488,11 @@ fn execute_configuration(
                         return CliOutput::err(format!("error: rollback {idx} not found"));
                     };
                     return CliOutput::ok(if diff.is_empty() {
-                        "No differences between candidate and active configuration.".into()
+                        if idx == 0 {
+                            "No differences between candidate and active configuration.".into()
+                        } else {
+                            format!("No differences between candidate and rollback {idx}.")
+                        }
                     } else {
                         diff
                     });
@@ -2973,17 +3532,27 @@ fn execute_configuration(
             })
         }
         "rollback" => {
+            if tokens.len() > 2 {
+                return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+            }
             if let Some(arg) = tokens.get(1) {
                 if matches_prefix(&arg.to_ascii_lowercase(), "rescue") {
                     let Some(rescue) = junos.rescue.clone() else {
                         return CliOutput::err("error: no rescue configuration saved");
                     };
-                    *effective_candidate_mut(junos, session) = rescue;
+                    let cand = effective_candidate_mut(junos, session);
+                    if has_any_protected(cand) {
+                        return CliOutput::err("error: cannot rollback over protected configuration");
+                    }
+                    *cand = rescue;
                     return CliOutput::ok("load complete");
                 }
                 let Ok(idx) = arg.parse::<usize>() else {
                     return CliOutput::err(syntax_caret(tokens, 1, "invalid rollback number (expected 0..49 or rescue)"));
                 };
+                if has_any_protected(effective_candidate(junos, session)) {
+                    return CliOutput::err("error: cannot rollback over protected configuration");
+                }
                 if session.config_mode == ConfigEditMode::Private {
                     if idx > 0 {
                         return CliOutput::err(
@@ -2997,13 +3566,18 @@ fn execute_configuration(
                     Ok(msg) => CliOutput::ok(msg),
                     Err(e) => CliOutput::err(e),
                 }
-            } else if session.config_mode == ConfigEditMode::Private {
-                session.private_candidate = Some(junos.active.clone());
-                CliOutput::ok("load complete")
             } else {
-                match junos.rollback(0) {
-                    Ok(msg) => CliOutput::ok(msg),
-                    Err(e) => CliOutput::err(e),
+                if has_any_protected(effective_candidate(junos, session)) {
+                    return CliOutput::err("error: cannot rollback over protected configuration");
+                }
+                if session.config_mode == ConfigEditMode::Private {
+                    session.private_candidate = Some(junos.active.clone());
+                    CliOutput::ok("load complete")
+                } else {
+                    match junos.rollback(0) {
+                        Ok(msg) => CliOutput::ok(msg),
+                        Err(e) => CliOutput::err(e),
+                    }
                 }
             }
         }
@@ -3017,19 +3591,30 @@ fn execute_configuration(
             let mut i = 1usize;
             while i < tokens.len() {
                 let raw_tok = tokens[i].to_ascii_lowercase();
-                let flag = match resolve_command_name(&raw_tok, COMMIT_FLAGS) {
+                let flag = match resolve_command_typed(&raw_tok, COMMIT_FLAGS) {
                     Ok(f) => f,
-                    Err(e) => {
-                        if e.contains("ambiguous") {
-                            return CliOutput::err(e);
-                        }
+                    Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                    Err(CommandResolveError::Unknown) => {
                         return CliOutput::err(syntax_caret(tokens, i, "unknown commit option"));
                     }
                 };
                 match flag {
-                    "check" => is_check = true,
-                    "and-quit" => is_and_quit = true,
+                    "check" => {
+                        if is_check {
+                            return CliOutput::err(syntax_caret(tokens, i, "duplicate 'check' option"));
+                        }
+                        is_check = true;
+                    }
+                    "and-quit" => {
+                        if is_and_quit {
+                            return CliOutput::err(syntax_caret(tokens, i, "duplicate 'and-quit' option"));
+                        }
+                        is_and_quit = true;
+                    }
                     "comment" => {
+                        if comment.is_some() {
+                            return CliOutput::err(syntax_caret(tokens, i, "duplicate 'comment' option"));
+                        }
                         let Some(c) = tokens.get(i + 1) else {
                             return CliOutput::err(syntax_caret(tokens, i, "missing comment string"));
                         };
@@ -3037,29 +3622,38 @@ fn execute_configuration(
                         i += 1;
                     }
                     "confirmed" => {
+                        if confirmed_mins.is_some() {
+                            return CliOutput::err(syntax_caret(tokens, i, "duplicate 'confirmed' option"));
+                        }
                         if let Some(next_tok) = tokens.get(i + 1) {
                             let next_low = next_tok.to_ascii_lowercase();
-                            if resolve_command_name(&next_low, COMMIT_FLAGS).is_ok() {
-                                confirmed_mins = Some(10);
-                            } else {
-                                match next_tok.parse::<u32>() {
-                                    Ok(m) if (1..=65535).contains(&m) => {
-                                        confirmed_mins = Some(m);
-                                        i += 1;
-                                    }
-                                    Ok(_) => {
-                                        return CliOutput::err(syntax_caret(
-                                            tokens,
-                                            i + 1,
-                                            "confirmed minutes out of range (1..65535)",
-                                        ));
-                                    }
-                                    Err(_) => {
-                                        return CliOutput::err(syntax_caret(
-                                            tokens,
-                                            i + 1,
-                                            "invalid confirmed minutes (expected 1..65535)",
-                                        ));
+                            match resolve_command_typed(&next_low, COMMIT_FLAGS) {
+                                Ok(_) => {
+                                    confirmed_mins = Some(10);
+                                }
+                                Err(CommandResolveError::Ambiguous(e)) => {
+                                    return CliOutput::err(e);
+                                }
+                                Err(CommandResolveError::Unknown) => {
+                                    match next_tok.parse::<u32>() {
+                                        Ok(m) if (1..=65535).contains(&m) => {
+                                            confirmed_mins = Some(m);
+                                            i += 1;
+                                        }
+                                        Ok(_) => {
+                                            return CliOutput::err(syntax_caret(
+                                                tokens,
+                                                i + 1,
+                                                "confirmed minutes out of range (1..65535)",
+                                            ));
+                                        }
+                                        Err(_) => {
+                                            return CliOutput::err(syntax_caret(
+                                                tokens,
+                                                i + 1,
+                                                "invalid confirmed minutes (expected 1..65535)",
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -3080,8 +3674,8 @@ fn execute_configuration(
 
             if is_check {
                 let cand = effective_candidate(junos, session);
-                return match JunosConfigState::commit_check_node(cand, os_mode, is_switch) {
-                    Ok(msg) => CliOutput::ok(msg),
+                return match JunosConfigState::validate_node_for_kind(cand, os_mode, dev_kind) {
+                    Ok(()) => CliOutput::ok("configuration check succeeds"),
                     Err(e) => CliOutput::err(e),
                 };
             }
@@ -3096,6 +3690,11 @@ fn execute_configuration(
                     .private_candidate
                     .clone()
                     .unwrap_or_else(|| junos.active.clone());
+                if let Err(e) =
+                    JunosConfigState::validate_node_for_kind(&priv_cand, os_mode, dev_kind)
+                {
+                    return CliOutput::err(e);
+                }
                 let res = junos.commit_node(
                     &priv_cand,
                     os_mode,
@@ -3109,6 +3708,11 @@ fn execute_configuration(
                 }
                 res
             } else {
+                if let Err(e) =
+                    JunosConfigState::validate_node_for_kind(&junos.candidate, os_mode, dev_kind)
+                {
+                    return CliOutput::err(e);
+                }
                 junos.commit(os_mode, is_switch, &session.user, comment)
             };
 
@@ -3174,10 +3778,11 @@ fn has_protected_wildcard_match(node: &ConfigNode, path: &[String]) -> bool {
     let pat = &path[0];
     for (k, child) in &node.children {
         if wildcard_matches(pat, k) {
-            if child.protected {
-                return true;
-            }
-            if path.len() > 1 && has_protected_wildcard_match(child, &path[1..]) {
+            if path.len() == 1 {
+                if child.has_protected_descendant() {
+                    return true;
+                }
+            } else if child.protected || has_protected_wildcard_match(child, &path[1..]) {
                 return true;
             }
         }
@@ -3221,6 +3826,383 @@ fn delete_wildcard_paths(node: &mut ConfigNode, path: &[String]) -> usize {
     count
 }
 
+#[derive(Clone, Debug)]
+enum RegexClassItem {
+    Char(char),
+    Range(char, char),
+    Digit,
+    Word,
+    Space,
+}
+
+#[derive(Clone, Debug)]
+enum NfaState {
+    Literal(char, usize),
+    Any(usize),
+    Class {
+        negated: bool,
+        items: Vec<RegexClassItem>,
+        next: usize,
+    },
+    Split(usize, usize),
+    Jump(usize),
+    AnchorStart(usize),
+    AnchorEnd(usize),
+    Match,
+}
+
+struct CompiledRegex {
+    states: Vec<NfaState>,
+    start: usize,
+}
+
+struct RegexParser {
+    chars: Vec<char>,
+    pos: usize,
+    states: Vec<NfaState>,
+}
+
+impl RegexParser {
+    fn new(pattern: &str) -> Self {
+        Self {
+            chars: pattern.chars().collect(),
+            pos: 0,
+            states: Vec::new(),
+        }
+    }
+
+    fn push_state(&mut self, s: NfaState) -> usize {
+        let id = self.states.len();
+        self.states.push(s);
+        id
+    }
+
+    fn patch_end(&mut self, exits: &[usize], target: usize) {
+        for &id in exits {
+            match &mut self.states[id] {
+                NfaState::Literal(_, next)
+                | NfaState::Any(next)
+                | NfaState::Class { next, .. }
+                | NfaState::Jump(next)
+                | NfaState::AnchorStart(next)
+                | NfaState::AnchorEnd(next) => {
+                    if *next == usize::MAX {
+                        *next = target;
+                    }
+                }
+                NfaState::Split(a, b) => {
+                    if *a == usize::MAX {
+                        *a = target;
+                    }
+                    if *b == usize::MAX {
+                        *b = target;
+                    }
+                }
+                NfaState::Match => {}
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn parse_alternation(&mut self) -> Result<(usize, Vec<usize>), String> {
+        let (first_start, mut exits) = self.parse_concat()?;
+        let mut cur_start = first_start;
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            let (rhs_start, rhs_exits) = self.parse_concat()?;
+            cur_start = self.push_state(NfaState::Split(cur_start, rhs_start));
+            exits.extend(rhs_exits);
+        }
+        Ok((cur_start, exits))
+    }
+
+    fn parse_concat(&mut self) -> Result<(usize, Vec<usize>), String> {
+        let mut start_opt: Option<usize> = None;
+        let mut exits: Vec<usize> = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == '|' || ch == ')' {
+                break;
+            }
+            let (atom_start, atom_exits) = self.parse_quantified()?;
+            if start_opt.is_none() {
+                start_opt = Some(atom_start);
+            } else {
+                self.patch_end(&exits, atom_start);
+            }
+            exits = atom_exits;
+        }
+        if let Some(start) = start_opt {
+            Ok((start, exits))
+        } else {
+            let j = self.push_state(NfaState::Jump(usize::MAX));
+            Ok((j, vec![j]))
+        }
+    }
+
+    fn parse_quantified(&mut self) -> Result<(usize, Vec<usize>), String> {
+        let (atom_start, atom_exits) = self.parse_atom()?;
+        match self.peek() {
+            Some('*') => {
+                self.pos += 1;
+                let split = self.push_state(NfaState::Split(atom_start, usize::MAX));
+                self.patch_end(&atom_exits, split);
+                Ok((split, vec![split]))
+            }
+            Some('+') => {
+                self.pos += 1;
+                let split = self.push_state(NfaState::Split(atom_start, usize::MAX));
+                self.patch_end(&atom_exits, split);
+                Ok((atom_start, vec![split]))
+            }
+            Some('?') => {
+                self.pos += 1;
+                let split = self.push_state(NfaState::Split(atom_start, usize::MAX));
+                let mut exits = atom_exits;
+                exits.push(split);
+                Ok((split, exits))
+            }
+            _ => Ok((atom_start, atom_exits)),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<(usize, Vec<usize>), String> {
+        let Some(ch) = self.next() else {
+            return Err("syntax error: unexpected end of regex pattern".into());
+        };
+        match ch {
+            '(' => {
+                let (s, e) = self.parse_alternation()?;
+                if self.next() != Some(')') {
+                    return Err("syntax error: unclosed '(' in regex pattern".into());
+                }
+                Ok((s, e))
+            }
+            ')' => Err("syntax error: unmatched ')' in regex pattern".into()),
+            '[' => self.parse_class(),
+            '.' => {
+                let id = self.push_state(NfaState::Any(usize::MAX));
+                Ok((id, vec![id]))
+            }
+            '^' => {
+                let id = self.push_state(NfaState::AnchorStart(usize::MAX));
+                Ok((id, vec![id]))
+            }
+            '$' => {
+                let id = self.push_state(NfaState::AnchorEnd(usize::MAX));
+                Ok((id, vec![id]))
+            }
+            '\\' => {
+                let Some(esc) = self.next() else {
+                    return Err("syntax error: trailing '\\' in regex pattern".into());
+                };
+                let state = match esc {
+                    'd' => NfaState::Class {
+                        negated: false,
+                        items: vec![RegexClassItem::Digit],
+                        next: usize::MAX,
+                    },
+                    'D' => NfaState::Class {
+                        negated: true,
+                        items: vec![RegexClassItem::Digit],
+                        next: usize::MAX,
+                    },
+                    'w' => NfaState::Class {
+                        negated: false,
+                        items: vec![RegexClassItem::Word],
+                        next: usize::MAX,
+                    },
+                    'W' => NfaState::Class {
+                        negated: true,
+                        items: vec![RegexClassItem::Word],
+                        next: usize::MAX,
+                    },
+                    's' => NfaState::Class {
+                        negated: false,
+                        items: vec![RegexClassItem::Space],
+                        next: usize::MAX,
+                    },
+                    'S' => NfaState::Class {
+                        negated: true,
+                        items: vec![RegexClassItem::Space],
+                        next: usize::MAX,
+                    },
+                    other => NfaState::Literal(other, usize::MAX),
+                };
+                let id = self.push_state(state);
+                Ok((id, vec![id]))
+            }
+            '*' | '+' | '?' => Err(format!(
+                "syntax error: invalid quantifier '{ch}' in regex pattern"
+            )),
+            other => {
+                let id = self.push_state(NfaState::Literal(other, usize::MAX));
+                Ok((id, vec![id]))
+            }
+        }
+    }
+
+    fn parse_class(&mut self) -> Result<(usize, Vec<usize>), String> {
+        let mut negated = false;
+        if self.peek() == Some('^') {
+            negated = true;
+            self.pos += 1;
+        }
+        let mut items = Vec::new();
+        let mut closed = false;
+        let mut first = true;
+        while let Some(ch) = self.next() {
+            if ch == ']' && !first {
+                closed = true;
+                break;
+            }
+            first = false;
+            if ch == '\\' {
+                let Some(esc) = self.next() else {
+                    return Err("syntax error: trailing '\\' in character class".into());
+                };
+                match esc {
+                    'd' => items.push(RegexClassItem::Digit),
+                    'w' => items.push(RegexClassItem::Word),
+                    's' => items.push(RegexClassItem::Space),
+                    other => items.push(RegexClassItem::Char(other)),
+                }
+                continue;
+            }
+            if self.peek() == Some('-') {
+                let next_after = self.chars.get(self.pos + 1).copied();
+                if let Some(end_ch) = next_after.filter(|&c| c != ']') {
+                    self.pos += 2;
+                    let end_val = if end_ch == '\\' {
+                        self.next()
+                            .ok_or_else(|| "syntax error: trailing '\\' in character range".to_string())?
+                    } else {
+                        end_ch
+                    };
+                    items.push(RegexClassItem::Range(ch, end_val));
+                    continue;
+                }
+            }
+            items.push(RegexClassItem::Char(ch));
+        }
+        if !closed {
+            return Err("syntax error: unclosed '[' in regex pattern".into());
+        }
+        let id = self.push_state(NfaState::Class {
+            negated,
+            items,
+            next: usize::MAX,
+        });
+        Ok((id, vec![id]))
+    }
+}
+
+fn compile_regex(pattern: &str) -> Result<CompiledRegex, String> {
+    let mut parser = RegexParser::new(pattern);
+    let (start, exits) = parser.parse_alternation()?;
+    if parser.peek().is_some() {
+        return Err("syntax error: unmatched ')' in regex pattern".into());
+    }
+    let match_id = parser.push_state(NfaState::Match);
+    parser.patch_end(&exits, match_id);
+    Ok(CompiledRegex {
+        states: parser.states,
+        start,
+    })
+}
+
+fn char_matches_item(ch: char, item: &RegexClassItem) -> bool {
+    match *item {
+        RegexClassItem::Char(c) => ch == c,
+        RegexClassItem::Range(a, b) => a <= ch && ch <= b,
+        RegexClassItem::Digit => ch.is_ascii_digit(),
+        RegexClassItem::Word => ch.is_ascii_alphanumeric() || ch == '_',
+        RegexClassItem::Space => ch.is_whitespace(),
+    }
+}
+
+fn regex_is_match(re: &CompiledRegex, line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let len = chars.len();
+    let n = re.states.len();
+
+    let add_closure = |out: &mut Vec<usize>, seen: &mut [bool], seed: usize, pos: usize| {
+        let mut stack = vec![seed];
+        while let Some(st) = stack.pop() {
+            if st >= n || seen[st] {
+                continue;
+            }
+            seen[st] = true;
+            match &re.states[st] {
+                NfaState::Split(a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                NfaState::Jump(next) => stack.push(*next),
+                NfaState::AnchorStart(next) => {
+                    if pos == 0 {
+                        stack.push(*next);
+                    }
+                }
+                NfaState::AnchorEnd(next) => {
+                    if pos == len {
+                        stack.push(*next);
+                    }
+                }
+                _ => out.push(st),
+            }
+        }
+    };
+
+    let mut cur = Vec::new();
+    let mut next = Vec::new();
+    let mut seen = vec![false; n];
+    for pos in 0..=len {
+        seen.fill(false);
+        add_closure(&mut cur, &mut seen, re.start, pos);
+        if cur.iter().any(|&id| matches!(re.states[id], NfaState::Match)) {
+            return true;
+        }
+        let Some(&ch) = chars.get(pos) else {
+            break;
+        };
+        next.clear();
+        seen.fill(false);
+        for &id in &cur {
+            let target = match &re.states[id] {
+                NfaState::Literal(c, nxt) if *c == ch => Some(*nxt),
+                NfaState::Any(nxt) if ch != '\n' => Some(*nxt),
+                NfaState::Class {
+                    negated,
+                    items,
+                    next: nxt,
+                } => {
+                    let hit = items.iter().any(|it| char_matches_item(ch, it));
+                    if hit != *negated {
+                        Some(*nxt)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(t) = target {
+                add_closure(&mut next, &mut seen, t, pos + 1);
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    false
+}
+
 pub(super) fn apply_pipe_stages(text: &str, stages: &[PipeStage]) -> String {
     let mut out = text.to_string();
     for stage in stages {
@@ -3231,25 +4213,34 @@ pub(super) fn apply_pipe_stages(text: &str, stages: &[PipeStage]) -> String {
             | PipeStage::Compare(_)
             | PipeStage::NoMore => {}
             PipeStage::Match(pat) => {
+                let re = compile_regex(pat).ok();
                 out = out
                     .lines()
-                    .filter(|l| l.contains(pat.as_str()))
+                    .filter(|l| {
+                        re.as_ref()
+                            .is_some_and(|r| regex_is_match(r, l))
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
             }
             PipeStage::Except(pat) => {
+                let re = compile_regex(pat).ok();
                 out = out
                     .lines()
-                    .filter(|l| !l.contains(pat.as_str()))
+                    .filter(|l| {
+                        re.as_ref()
+                            .is_none_or(|r| !regex_is_match(r, l))
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
             }
             PipeStage::Find(pat) => {
+                let re = compile_regex(pat).ok();
                 let mut found = false;
                 out = out
                     .lines()
                     .filter(|l| {
-                        if l.contains(pat.as_str()) {
+                        if re.as_ref().is_some_and(|r| regex_is_match(r, l)) {
                             found = true;
                         }
                         found
@@ -3300,37 +4291,104 @@ pub fn complete_cli(
     (res.completed, res.matches)
 }
 
+fn input_ends_with_unquoted_whitespace(input: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut last = None;
+    for ch in input.chars() {
+        if escaped {
+            escaped = false;
+            last = Some(ch);
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            last = Some(ch);
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        }
+        last = Some(ch);
+    }
+    !in_quotes && last.is_some_and(char::is_whitespace)
+}
+
+fn replace_last_token_preserving_prefix(raw_input: &str, replacement: &str) -> String {
+    let trimmed = raw_input.trim_end_matches(char::is_whitespace);
+    if trimmed.is_empty() {
+        return replacement.to_string();
+    }
+    // Find byte offset where the last token begins (respecting quotes/escapes)
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut tok_start = 0usize;
+    let mut in_token = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            if !in_token {
+                tok_start = idx;
+                in_token = true;
+            }
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if (ch == '[' || ch == ']') && !in_quotes {
+            tok_start = idx;
+            in_token = true;
+            continue;
+        }
+        if ch.is_whitespace() && !in_quotes {
+            in_token = false;
+        } else if !in_token {
+            tok_start = idx;
+            in_token = true;
+        }
+    }
+    format!("{}{}", &trimmed[..tok_start], replacement)
+}
+
 pub fn complete_cli_with_trigger(
     dev: &Device,
     session: &CliSession,
     input: &str,
     trigger: CompletionTrigger,
 ) -> CompletionResult {
-    // Handle pipe filter completion (after '|' outside quotes)
-    if let Some((before_pipe, pipe_part)) = input.rsplit_once('|') {
-        if !before_pipe.contains('"') || before_pipe.matches('"').count() % 2 == 0 {
-            let pipe_trimmed_start = pipe_part.trim_start();
-            let ends_with_space = pipe_part.ends_with(' ');
-            let pipe_tokens = split_shell_tokens(pipe_trimmed_start);
-            let pipe_candidates = pipe_candidates(&pipe_tokens, ends_with_space);
-            let prefix = if ends_with_space {
-                ""
-            } else {
-                pipe_tokens.last().map(|s| s.as_str()).unwrap_or("")
-            };
-            return resolve_completion(
-                input,
-                &format!("{before_pipe}| "),
-                &pipe_tokens,
-                ends_with_space,
-                pipe_candidates,
-                prefix,
-                trigger,
-            );
-        }
+    // Handle pipe filter completion (after '|' outside quotes, escape-aware)
+    if let Some(pipe_idx) = find_last_outside_quotes(input, '|') {
+        let before_pipe = &input[..pipe_idx];
+        let pipe_part = &input[pipe_idx + 1..];
+        let pipe_trimmed_start = pipe_part.trim_start();
+        let ends_with_space = input_ends_with_unquoted_whitespace(pipe_part);
+        let pipe_tokens = split_shell_tokens(pipe_trimmed_start);
+        let allow_cfg_pipes = allows_config_pipe_completion(session, before_pipe);
+        let pipe_candidates =
+            pipe_candidates_for_mode(&pipe_tokens, ends_with_space, allow_cfg_pipes);
+        let prefix = if ends_with_space {
+            ""
+        } else {
+            pipe_tokens.last().map(|s| s.as_str()).unwrap_or("")
+        };
+        return resolve_completion(
+            input,
+            &format!("{before_pipe}| "),
+            pipe_trimmed_start,
+            ends_with_space,
+            pipe_candidates,
+            prefix,
+            trigger,
+        );
     }
 
-    let ends_with_space = input.ends_with(' ');
+    let ends_with_space = input_ends_with_unquoted_whitespace(input);
     let tokens = split_shell_tokens(input);
     let candidates = context_candidates(dev, session, &tokens, ends_with_space);
     let prefix = if ends_with_space {
@@ -3342,7 +4400,7 @@ pub fn complete_cli_with_trigger(
     resolve_completion(
         input,
         "",
-        &tokens,
+        input,
         ends_with_space,
         candidates,
         prefix,
@@ -3353,27 +4411,36 @@ pub fn complete_cli_with_trigger(
 fn resolve_completion(
     raw_input: &str,
     fixed_prefix: &str,
-    tokens: &[String],
+    segment_input: &str,
     ends_with_space: bool,
     candidates: Vec<(String, String)>,
     prefix: &str,
     trigger: CompletionTrigger,
 ) -> CompletionResult {
+    let prefix_low = prefix.to_ascii_lowercase();
     let matches: Vec<(String, String)> = candidates
         .into_iter()
-        .filter(|(k, _)| !k.starts_with('<') && !k.starts_with('[') && k.starts_with(prefix))
+        .filter(|(k, _)| {
+            !k.starts_with('<')
+                && !k.starts_with('[')
+                && k.to_ascii_lowercase().starts_with(&prefix_low)
+        })
         .collect();
 
     match trigger {
         CompletionTrigger::Space => {
             if ends_with_space || prefix.is_empty() {
                 return CompletionResult {
-                    completed: format!("{raw_input} "),
+                    completed: if ends_with_space {
+                        raw_input.to_string()
+                    } else {
+                        format!("{raw_input} ")
+                    },
                     matches: Vec::new(),
                     ambiguous: false,
                 };
             }
-            if matches.iter().any(|(k, _)| k == prefix) {
+            if matches.iter().any(|(k, _)| k.eq_ignore_ascii_case(prefix)) {
                 return CompletionResult {
                     completed: format!("{raw_input} "),
                     matches: Vec::new(),
@@ -3388,27 +4455,19 @@ fn resolve_completion(
                 };
             }
             if matches.len() == 1 {
-                let mut new_tokens = tokens.to_vec();
-                if let Some(last) = new_tokens.last_mut() {
-                    *last = matches[0].0.clone();
-                }
+                let spliced = replace_last_token_preserving_prefix(segment_input, &matches[0].0);
                 return CompletionResult {
-                    completed: format!("{fixed_prefix}{} ", new_tokens.join(" ")),
+                    completed: format!("{fixed_prefix}{spliced} "),
                     matches,
                     ambiguous: false,
                 };
             }
             let lcp = longest_common_prefix(&matches);
-            let mut new_tokens = tokens.to_vec();
-            if lcp.len() > prefix.len() {
-                if let Some(last) = new_tokens.last_mut() {
-                    *last = lcp;
-                }
-            }
-            let completed = if fixed_prefix.is_empty() {
-                new_tokens.join(" ")
+            let completed = if lcp.chars().count() > prefix.chars().count() {
+                let spliced = replace_last_token_preserving_prefix(segment_input, &lcp);
+                format!("{fixed_prefix}{spliced}")
             } else {
-                format!("{fixed_prefix}{}", new_tokens.join(" "))
+                raw_input.to_string()
             };
             CompletionResult {
                 completed,
@@ -3425,26 +4484,23 @@ fn resolve_completion(
                 };
             }
             if matches.len() == 1 {
-                let mut new_tokens = tokens.to_vec();
-                if ends_with_space {
-                    new_tokens.push(matches[0].0.clone());
-                } else if let Some(last) = new_tokens.last_mut() {
-                    *last = matches[0].0.clone();
-                }
+                let completed = if ends_with_space {
+                    format!("{raw_input}{} ", matches[0].0)
+                } else {
+                    let spliced = replace_last_token_preserving_prefix(segment_input, &matches[0].0);
+                    format!("{fixed_prefix}{spliced} ")
+                };
                 return CompletionResult {
-                    completed: format!("{fixed_prefix}{} ", new_tokens.join(" ")),
+                    completed,
                     matches,
                     ambiguous: false,
                 };
             }
             let lcp = longest_common_prefix(&matches);
             let mut completed = raw_input.to_string();
-            if !ends_with_space && lcp.len() > prefix.len() {
-                let mut new_tokens = tokens.to_vec();
-                if let Some(last) = new_tokens.last_mut() {
-                    *last = lcp;
-                }
-                completed = format!("{fixed_prefix}{}", new_tokens.join(" "));
+            if !ends_with_space && lcp.chars().count() > prefix.chars().count() {
+                let spliced = replace_last_token_preserving_prefix(segment_input, &lcp);
+                completed = format!("{fixed_prefix}{spliced}");
             }
             CompletionResult {
                 completed,
@@ -3461,7 +4517,10 @@ fn longest_common_prefix(matches: &[(String, String)]) -> String {
     };
     let mut prefix = first.clone();
     for (cand, _) in &matches[1..] {
-        while !cand.starts_with(&prefix) {
+        while !cand
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+        {
             if prefix.pop().is_none() {
                 break;
             }
@@ -3471,31 +4530,35 @@ fn longest_common_prefix(matches: &[(String, String)]) -> String {
 }
 
 pub fn help_cli(dev: &Device, session: &CliSession, input: &str) -> Vec<(String, String)> {
-    if let Some((before, pipe_part)) = input.rsplit_once('|') {
-        if before.matches('"').count() % 2 == 0 {
-            let ends_with_space = pipe_part.ends_with(' ') || pipe_part.trim().is_empty();
-            let pipe_tokens = split_shell_tokens(pipe_part);
-            let prefix = if ends_with_space {
-                ""
-            } else {
-                pipe_tokens.last().map(|s| s.as_str()).unwrap_or("")
-            };
-            return pipe_candidates(&pipe_tokens, ends_with_space)
-                .into_iter()
-                .filter(|(k, _)| k.starts_with(prefix))
-                .collect();
-        }
+    if let Some(pipe_idx) = find_last_outside_quotes(input, '|') {
+        let before_pipe = &input[..pipe_idx];
+        let pipe_part = &input[pipe_idx + 1..];
+        let ends_with_space =
+            input_ends_with_unquoted_whitespace(pipe_part) || pipe_part.trim().is_empty();
+        let pipe_tokens = split_shell_tokens(pipe_part);
+        let prefix = if ends_with_space {
+            ""
+        } else {
+            pipe_tokens.last().map(|s| s.as_str()).unwrap_or("")
+        };
+        let prefix_low = prefix.to_ascii_lowercase();
+        let allow_cfg_pipes = allows_config_pipe_completion(session, before_pipe);
+        return pipe_candidates_for_mode(&pipe_tokens, ends_with_space, allow_cfg_pipes)
+            .into_iter()
+            .filter(|(k, _)| k.to_ascii_lowercase().starts_with(&prefix_low))
+            .collect();
     }
-    let ends_with_space = input.ends_with(' ') || input.trim().is_empty();
+    let ends_with_space = input_ends_with_unquoted_whitespace(input) || input.trim().is_empty();
     let tokens = split_shell_tokens(input);
     let prefix = if ends_with_space {
         ""
     } else {
         tokens.last().map(|s| s.as_str()).unwrap_or("")
     };
+    let prefix_low = prefix.to_ascii_lowercase();
     context_candidates(dev, session, &tokens, ends_with_space)
         .into_iter()
-        .filter(|(k, _)| k.starts_with(prefix))
+        .filter(|(k, _)| k.to_ascii_lowercase().starts_with(&prefix_low))
         .collect()
 }
 
@@ -3534,18 +4597,19 @@ pub(super) fn syntax_caret(tokens: &[String], bad_idx: usize, msg: &str) -> Stri
         if i == bad_idx {
             break;
         }
-        offset += t.len() + 1;
+        offset += t.chars().count() + 1;
     }
     let line = tokens.join(" ");
     let spaces = " ".repeat(offset);
     format!("{line}\n{spaces}^\nsyntax error: {msg}")
 }
 
-pub(super) fn split_shell_tokens(input: &str) -> Vec<String> {
+fn split_shell_tokens_inner(input: &str, check_unclosed: bool) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut escaped = false;
+    let mut had_quotes = false;
     for ch in input.chars() {
         if escaped {
             cur.push(ch);
@@ -3557,16 +4621,21 @@ pub(super) fn split_shell_tokens(input: &str) -> Vec<String> {
             continue;
         }
         match ch {
-            '"' => in_quotes = !in_quotes,
+            '"' => {
+                in_quotes = !in_quotes;
+                had_quotes = true;
+            }
             '[' | ']' if !in_quotes => {
-                if !cur.is_empty() {
+                if !cur.is_empty() || had_quotes {
                     tokens.push(std::mem::take(&mut cur));
+                    had_quotes = false;
                 }
                 tokens.push(ch.to_string());
             }
             c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
+                if !cur.is_empty() || had_quotes {
                     tokens.push(std::mem::take(&mut cur));
+                    had_quotes = false;
                 }
             }
             c => cur.push(c),
@@ -3575,8 +4644,19 @@ pub(super) fn split_shell_tokens(input: &str) -> Vec<String> {
     if escaped {
         cur.push('\\');
     }
-    if !cur.is_empty() {
+    if check_unclosed && in_quotes {
+        return Err("syntax error: unclosed quote".into());
+    }
+    if !cur.is_empty() || had_quotes {
         tokens.push(cur);
     }
-    tokens
+    Ok(tokens)
+}
+
+fn split_shell_tokens_checked(input: &str) -> Result<Vec<String>, String> {
+    split_shell_tokens_inner(input, true)
+}
+
+pub(super) fn split_shell_tokens(input: &str) -> Vec<String> {
+    split_shell_tokens_inner(input, false).unwrap_or_default()
 }

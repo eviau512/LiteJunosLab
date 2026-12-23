@@ -1,10 +1,18 @@
-use egui::{Color32, FontId, Key, RichText, Stroke};
+use egui::{Color32, FontId, Key, Modifiers, RichText, Stroke};
 use junos_core::{
     complete_cli_with_trigger, execute_cli_line, help_cli, CliSession, CompletionTrigger,
     DeviceId, SimEngine, Topology,
 };
 
-use crate::windows::cli_shortcuts::{handle_terminal_shortcuts, set_cursor_pos};
+use crate::windows::cli_shortcuts::{
+    clear_text_edit_undoer, consume_key_exact, extract_help_query,
+    handle_terminal_shortcuts_with_draft, set_cursor_pos, should_trigger_space_completion,
+    should_trigger_tab_completion,
+};
+
+const MAX_SCROLLBACK_LINES: usize = 2000;
+const MAX_HISTORY_ENTRIES: usize = 500;
+const MAX_MULTI_LINE_HISTORY: usize = 10;
 
 pub struct CliWindowState {
     pub title: String,
@@ -13,6 +21,8 @@ pub struct CliWindowState {
     pub scrollback: Vec<(String, bool)>,
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
+    pub history_draft: Option<String>,
+    pub scroll_to_bottom: bool,
     pub open: bool,
     pub needs_focus: bool,
 }
@@ -31,9 +41,59 @@ impl CliWindowState {
             )],
             history: Vec::new(),
             history_idx: None,
+            history_draft: None,
+            scroll_to_bottom: true,
             open: true,
             needs_focus: true,
         }
+    }
+}
+
+fn push_scrollback(win: &mut CliWindowState, text: impl AsRef<str>, is_error: bool) {
+    for line in text.as_ref().split('\n') {
+        win.scrollback.push((line.to_string(), is_error));
+    }
+    if win.scrollback.len() > MAX_SCROLLBACK_LINES {
+        let excess = win.scrollback.len() - MAX_SCROLLBACK_LINES;
+        win.scrollback.drain(0..excess);
+    }
+}
+
+fn push_history(win: &mut CliWindowState, entry: String) {
+    if win.history.last().map(String::as_str) != Some(entry.as_str()) {
+        win.history.push(entry);
+        if win.history.len() > MAX_HISTORY_ENTRIES {
+            let excess = win.history.len() - MAX_HISTORY_ENTRIES;
+            win.history.drain(0..excess);
+        }
+    }
+}
+
+fn reset_loading_state(session: &mut CliSession) {
+    session.loading_set = false;
+    session.loading_relative = false;
+    session.loading_override = false;
+    session.loading_hierarchical = false;
+    session.loading_buffer.clear();
+}
+
+fn device_snapshot(topo: &Topology, dev_id: DeviceId) -> Option<Vec<u8>> {
+    topo.devices
+        .get(&dev_id)
+        .and_then(|d| serde_json::to_vec(d).ok())
+}
+
+fn loading_banner_text(session: &CliSession) -> String {
+    let mode = match (session.loading_override, session.loading_hierarchical) {
+        (true, true) => "[loading override (hierarchical) — Ctrl+D to finish, Ctrl+C to abort]",
+        (true, false) => "[loading override (set) — Ctrl+D to finish, Ctrl+C to abort]",
+        (false, true) => "[loading merge (hierarchical) — Ctrl+D to finish, Ctrl+C to abort]",
+        (false, false) => "[loading set/merge — Ctrl+D to finish, Ctrl+C to abort]",
+    };
+    if let Some(edit) = session.edit_banner() {
+        format!("{edit} {mode}")
+    } else {
+        mode.to_string()
     }
 }
 
@@ -71,7 +131,13 @@ pub fn show_cli_window(
         .resizable(true)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if let Some(banner) = session.edit_banner() {
+                if session.loading_set {
+                    ui.label(
+                        RichText::new(loading_banner_text(session))
+                            .monospace()
+                            .color(Color32::from_rgb(251, 191, 36)),
+                    );
+                } else if let Some(banner) = session.edit_banner() {
                     ui.label(
                         RichText::new(banner)
                             .monospace()
@@ -87,6 +153,7 @@ pub fn show_cli_window(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Clear").clicked() {
                         win.scrollback.clear();
+                        win.scroll_to_bottom = true;
                         win.needs_focus = true;
                     }
                     if ui.small_button("Copy All").clicked() {
@@ -97,19 +164,27 @@ pub fn show_cli_window(
                             .collect::<Vec<_>>()
                             .join("\n");
                         ctx.copy_text(full_text);
+                        win.needs_focus = true;
                     }
-                    if ui.small_button("Show Config").clicked() {
-                        let cmd = if matches!(session.mode, junos_core::junos::cli::CliMode::Configuration { .. }) {
+                    let show_cfg_btn = ui
+                        .add_enabled(!session.loading_set, egui::Button::new("Show Config").small())
+                        .on_disabled_hover_text("Disabled during active load terminal session");
+                    if show_cfg_btn.clicked() && !session.loading_set {
+                        let before_prompt = session.prompt(&dev_name);
+                        let cmd = if matches!(
+                            session.mode,
+                            junos_core::junos::cli::CliMode::Configuration { .. }
+                        ) {
                             "run show configuration | display set"
                         } else {
                             "show configuration | display set"
                         };
                         let out = execute_cli_line(topo, engine, dev_id, session, cmd);
-                        win.scrollback.push((
-                            format!("{}{cmd}", session.prompt(&dev_name)),
-                            false,
-                        ));
-                        win.scrollback.push((out.text, out.is_error));
+                        push_scrollback(win, format!("{before_prompt}{cmd}"), false);
+                        if !out.text.is_empty() {
+                            push_scrollback(win, out.text, out.is_error);
+                        }
+                        win.scroll_to_bottom = true;
                         win.needs_focus = true;
                     }
                 });
@@ -117,7 +192,7 @@ pub fn show_cli_window(
             ui.add_space(4.0);
 
             // Single unified black terminal box (Packet Tracer style)
-            let term_frame = egui::Frame::new()
+            egui::Frame::new()
                 .fill(Color32::from_rgb(5, 15, 19))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(27, 63, 74)))
                 .corner_radius(6)
@@ -153,6 +228,7 @@ pub fn show_cli_window(
                             }
 
                             // Active prompt + inline frameless TextEdit inside the same black box
+                            let mut prompt_resp = None;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 ui.label(
@@ -161,7 +237,8 @@ pub fn show_cli_window(
                                         .color(Color32::from_rgb(52, 211, 153)),
                                 );
 
-                                let sc = handle_terminal_shortcuts(
+                                let prev_before_sc = win.input.clone();
+                                let sc = handle_terminal_shortcuts_with_draft(
                                     ctx,
                                     ui,
                                     input_id,
@@ -169,55 +246,90 @@ pub fn show_cli_window(
                                     &mut win.kill_buffer,
                                     &win.history,
                                     &mut win.history_idx,
+                                    &mut win.history_draft,
                                     session.loading_set,
                                 );
+                                let shortcut_modified_input = win.input != prev_before_sc;
                                 if sc.clear_screen {
                                     win.scrollback.clear();
+                                    win.scroll_to_bottom = true;
                                 }
                                 if let Some(old) = sc.cancel_line {
-                                    win.scrollback.push((format!("{prompt}{old}^C"), false));
-                                    session.loading_set = false;
+                                    push_scrollback(win, format!("{prompt}{old}^C"), false);
+                                    reset_loading_state(session);
+                                    win.scroll_to_bottom = true;
                                 }
                                 if sc.redraw_line {
-                                    win.scrollback
-                                        .push((format!("{prompt}{}", win.input), false));
+                                    push_scrollback(
+                                        win,
+                                        format!("{prompt}{}", win.input),
+                                        false,
+                                    );
+                                    win.scroll_to_bottom = true;
                                 }
                                 if sc.submit_eof {
+                                    let before_snap = device_snapshot(topo, dev_id);
+                                    push_scrollback(win, format!("{prompt}^D"), false);
                                     let out = execute_cli_line(topo, engine, dev_id, session, "^D");
                                     if !out.text.is_empty() {
-                                        win.scrollback.push((out.text, out.is_error));
+                                        push_scrollback(win, out.text, out.is_error);
                                     }
+                                    if device_snapshot(topo, dev_id) != before_snap {
+                                        mutated = true;
+                                    }
+                                    clear_text_edit_undoer(ctx, input_id);
+                                    win.scroll_to_bottom = true;
                                 }
 
                                 let prev_input = win.input.clone();
-                                let tab_pressed = ui.input_mut(|i| {
-                                    i.consume_key(egui::Modifiers::NONE, Key::Tab)
-                                });
+                                let had_focus = ctx.memory(|m| m.has_focus(input_id));
+                                let tab_pressed = had_focus
+                                    && !session.loading_set
+                                    && consume_key_exact(ui, Modifiers::NONE, Key::Tab);
 
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut win.input)
-                                        .id(input_id)
-                                        .frame(false)
-                                        .font(FontId::monospace(13.0))
-                                        .text_color(Color32::from_rgb(241, 245, 249))
-                                        .desired_width(ui.available_width())
-                                        .lock_focus(true),
-                                );
+                                let output = egui::TextEdit::singleline(&mut win.input)
+                                    .id(input_id)
+                                    .frame(false)
+                                    .font(FontId::monospace(13.0))
+                                    .text_color(Color32::from_rgb(241, 245, 249))
+                                    .desired_width(ui.available_width())
+                                    .lock_focus(true)
+                                    .show(ui);
+                                let resp = output.response;
+                                let cursor_at_end = {
+                                    let end = win.input.chars().count();
+                                    output
+                                        .cursor_range
+                                        .map(|r| {
+                                            r.primary.ccursor.index == end
+                                                && r.secondary.ccursor.index == end
+                                        })
+                                        .unwrap_or(true)
+                                };
 
                                 if win.needs_focus {
                                     resp.request_focus();
                                     win.needs_focus = false;
                                 }
 
-                                // Space-bar Junos auto-completion (respect `set cli complete-on-space`)
-                                if session.complete_on_space
-                                    && resp.changed()
-                                    && win.input.len() == prev_input.len() + 1
-                                    && win.input.ends_with(' ')
-                                    && win.input.starts_with(&prev_input)
-                                    && !prev_input.trim().is_empty()
-                                    && !prev_input.ends_with(' ')
+                                // Editing a recalled history entry detaches from history_idx
+                                if resp.changed()
+                                    && !shortcut_modified_input
+                                    && win.history_idx.is_some()
                                 {
+                                    win.history_idx = None;
+                                    win.history_draft = None;
+                                }
+
+                                // Space-bar Junos auto-completion (respect `set cli complete-on-space`)
+                                if should_trigger_space_completion(
+                                    session.complete_on_space,
+                                    session.loading_set,
+                                    resp.changed(),
+                                    &prev_input,
+                                    &win.input,
+                                    cursor_at_end,
+                                ) {
                                     if let Some(dev) = topo.devices.get(&dev_id) {
                                         let res = complete_cli_with_trigger(
                                             dev,
@@ -227,18 +339,32 @@ pub fn show_cli_window(
                                         );
                                         win.input = res.completed;
                                         if res.ambiguous && !res.matches.is_empty() {
-                                            win.scrollback
-                                                .push((format!("{prompt}{prev_input}"), false));
-                                            win.scrollback.push(("ambiguous command".into(), true));
-                                            win.scrollback
-                                                .push((format_completions(&res.matches), false));
+                                            push_scrollback(
+                                                win,
+                                                format!("{prompt}{prev_input}"),
+                                                false,
+                                            );
+                                            push_scrollback(win, "ambiguous command", true);
+                                            push_scrollback(
+                                                win,
+                                                format_completions(&res.matches),
+                                                false,
+                                            );
+                                            win.scroll_to_bottom = true;
                                         }
                                         set_cursor_pos(ctx, input_id, win.input.chars().count());
+                                        ctx.request_repaint();
                                     }
                                 }
 
                                 // Tab completion
-                                if resp.has_focus() && tab_pressed {
+                                if should_trigger_tab_completion(
+                                    had_focus || resp.has_focus(),
+                                    session.loading_set,
+                                    tab_pressed,
+                                    &win.input,
+                                    cursor_at_end,
+                                ) {
                                     if let Some(dev) = topo.devices.get(&dev_id) {
                                         let res = complete_cli_with_trigger(
                                             dev,
@@ -253,85 +379,135 @@ pub fn show_cli_window(
                                                 input_id,
                                                 win.input.chars().count(),
                                             );
+                                            ctx.request_repaint();
                                         } else if !res.matches.is_empty() {
-                                            win.scrollback
-                                                .push((format!("{prompt}{}", win.input), false));
-                                            win.scrollback
-                                                .push((format_completions(&res.matches), false));
+                                            push_scrollback(
+                                                win,
+                                                format!("{prompt}{}", win.input),
+                                                false,
+                                            );
+                                            push_scrollback(
+                                                win,
+                                                format_completions(&res.matches),
+                                                false,
+                                            );
+                                            win.scroll_to_bottom = true;
                                         }
                                     }
+                                    resp.request_focus();
+                                } else if tab_pressed {
                                     resp.request_focus();
                                 }
 
                                 // '?' live context help
-                                if resp.has_focus() && win.input.ends_with('?') {
-                                    let query = win.input.trim_end_matches('?').to_string();
+                                if let Some(query) = extract_help_query(
+                                    session.loading_set,
+                                    resp.has_focus(),
+                                    resp.changed(),
+                                    &prev_input,
+                                    &win.input,
+                                    cursor_at_end,
+                                ) {
                                     win.input = query.clone();
                                     if let Some(dev) = topo.devices.get(&dev_id) {
                                         let items = help_cli(dev, session, &query);
-                                        win.scrollback.push((format!("{prompt}{query}?"), false));
+                                        push_scrollback(win, format!("{prompt}{query}?"), false);
                                         if items.is_empty() {
-                                            win.scrollback.push((
-                                                "  No context completions available.".into(),
+                                            push_scrollback(
+                                                win,
+                                                "  No context completions available.",
                                                 false,
-                                            ));
+                                            );
                                         } else {
-                                            win.scrollback.push((format_completions(&items), false));
+                                            push_scrollback(
+                                                win,
+                                                format_completions(&items),
+                                                false,
+                                            );
                                         }
+                                        win.scroll_to_bottom = true;
                                     }
                                     set_cursor_pos(ctx, input_id, win.input.chars().count());
+                                    ctx.request_repaint();
                                 }
 
                                 // Enter execution
                                 let enter_pressed =
                                     resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                                 if enter_pressed {
-                                    let line = std::mem::take(&mut win.input);
-                                    let trimmed = line.trim().to_string();
-                                    win.scrollback.push((format!("{prompt}{trimmed}"), false));
-                                    if !trimmed.is_empty() {
-                                        win.history.push(trimmed.clone());
-                                        win.history_idx = None;
-                                        let in_cfg = matches!(
-                                            session.mode,
-                                            junos_core::junos::cli::CliMode::Configuration { .. }
-                                        );
+                                    let raw = std::mem::take(&mut win.input)
+                                        .replace("\r\n", "\n")
+                                        .replace('\r', "\n");
+                                    let is_multiline = raw.contains('\n');
+                                    let cmd = if is_multiline {
+                                        raw.trim_matches('\n').to_string()
+                                    } else {
+                                        raw.trim().to_string()
+                                    };
+
+                                    for (idx, part) in cmd.split('\n').enumerate() {
+                                        if idx == 0 {
+                                            push_scrollback(win, format!("{prompt}{part}"), false);
+                                        } else {
+                                            push_scrollback(win, part, false);
+                                        }
+                                    }
+
+                                    win.history_idx = None;
+                                    win.history_draft = None;
+
+                                    if !cmd.trim().is_empty() {
+                                        if is_multiline {
+                                            let lines: Vec<&str> = cmd
+                                                .lines()
+                                                .map(str::trim)
+                                                .filter(|l| !l.is_empty())
+                                                .collect();
+                                            if lines.len() <= MAX_MULTI_LINE_HISTORY {
+                                                for l in lines {
+                                                    push_history(win, l.to_string());
+                                                }
+                                            }
+                                        } else {
+                                            push_history(win, cmd.clone());
+                                        }
+
+                                        let before_snap = device_snapshot(topo, dev_id);
                                         let out = execute_cli_line(
-                                            topo,
-                                            engine,
-                                            dev_id,
-                                            session,
-                                            &trimmed,
+                                            topo, engine, dev_id, session, &cmd,
                                         );
                                         if !out.text.is_empty() {
-                                            win.scrollback.push((out.text, out.is_error));
+                                            push_scrollback(win, out.text, out.is_error);
                                         }
-                                        let low = trimmed.to_ascii_lowercase();
-                                        if !out.is_error
-                                            && ((in_cfg && !low.starts_with("show") && !low.starts_with("run"))
-                                                || low.starts_with("request ")
-                                                || low.starts_with("clear "))
-                                        {
+                                        if device_snapshot(topo, dev_id) != before_snap {
                                             mutated = true;
                                         }
                                     }
+                                    clear_text_edit_undoer(ctx, input_id);
+                                    win.scroll_to_bottom = true;
                                     resp.request_focus();
                                 }
+
+                                if win.scroll_to_bottom {
+                                    resp.scroll_to_me(Some(egui::Align::BOTTOM));
+                                    win.scroll_to_bottom = false;
+                                }
+                                prompt_resp = Some(resp);
                             });
+
+                            // Click empty area below the prompt (without overlapping labels/scrollbar)
+                            let empty_size =
+                                egui::vec2(ui.available_width(), ui.available_height().max(24.0));
+                            let empty_resp = ui.allocate_response(empty_size, egui::Sense::click());
+                            if empty_resp.clicked() {
+                                if let Some(r) = prompt_resp {
+                                    r.request_focus();
+                                } else {
+                                    ctx.memory_mut(|m| m.request_focus(input_id));
+                                }
+                            }
                         });
-
-                    input_id
                 });
-
-            // Click anywhere inside the black terminal box focuses the prompt
-            let click_resp = ui.interact(
-                term_frame.response.rect,
-                ui.id().with(("cli_box_click", dev_id.0)),
-                egui::Sense::click(),
-            );
-            if click_resp.clicked() {
-                ctx.memory_mut(|m| m.request_focus(term_frame.inner));
-            }
         });
     win.open = open;
     mutated
