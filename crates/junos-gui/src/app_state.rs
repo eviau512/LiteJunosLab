@@ -197,6 +197,9 @@ impl LabApp {
     pub fn undo(&mut self) {
         if self.history.undo(&mut self.topology) {
             self.dirty = true;
+            self.dragging_device = None;
+            self.pending_link = None;
+            self.port_picker = None;
             self.cleanup_orphaned_ui_state();
             self.status_banner = "Undo applied".into();
         }
@@ -205,14 +208,31 @@ impl LabApp {
     pub fn redo(&mut self) {
         if self.history.redo(&mut self.topology) {
             self.dirty = true;
+            self.dragging_device = None;
+            self.pending_link = None;
+            self.port_picker = None;
             self.cleanup_orphaned_ui_state();
             self.status_banner = "Redo applied".into();
         }
     }
 
+    pub fn delete_device(&mut self, did: DeviceId) {
+        self.push_undo_snapshot();
+        self.topology.remove_device(did);
+        self.cli_windows.remove(&did);
+        self.pc_windows.remove(&did);
+        if self.selected_device == Some(did) {
+            self.selected_device = None;
+        }
+        self.sim_auto_play = false;
+        self.cleanup_orphaned_ui_state();
+    }
+
     fn cleanup_orphaned_ui_state(&mut self) {
+        let valid_ids: std::collections::BTreeSet<DeviceId> =
+            self.topology.devices.keys().copied().collect();
         if let Some(d) = self.selected_device {
-            if !self.topology.devices.contains_key(&d) {
+            if !valid_ids.contains(&d) {
                 self.selected_device = None;
             }
         }
@@ -221,10 +241,54 @@ impl LabApp {
                 self.selected_link = None;
             }
         }
-        let valid_ids: std::collections::BTreeSet<DeviceId> =
-            self.topology.devices.keys().copied().collect();
+        if self
+            .dragging_device
+            .is_some_and(|d| !valid_ids.contains(&d))
+        {
+            self.dragging_device = None;
+        }
+        if self.pdu_source.is_some_and(|d| !valid_ids.contains(&d)) {
+            self.pdu_source = None;
+        }
+        if self
+            .pending_link
+            .as_ref()
+            .is_some_and(|p| !valid_ids.contains(&p.dev_id))
+        {
+            self.pending_link = None;
+        }
+        if self
+            .port_picker
+            .as_ref()
+            .is_some_and(|p| !valid_ids.contains(&p.dev_id))
+        {
+            self.port_picker = None;
+        }
+        self.inspector_dev_id = None;
+        self.inspector_msg = None;
         self.cli_windows.retain(|id, _| valid_ids.contains(id));
         self.pc_windows.retain(|id, _| valid_ids.contains(id));
+    }
+
+    fn clear_workspace_ui_state(&mut self) {
+        self.engine.clear_traces();
+        self.cli_windows.clear();
+        self.cli_sessions.clear();
+        self.pc_windows.clear();
+        self.selected_device = None;
+        self.selected_link = None;
+        self.dragging_device = None;
+        self.pending_link = None;
+        self.port_picker = None;
+        self.pdu_source = None;
+        self.sim_auto_play = false;
+        self.sim_step_accum = 0.0;
+        self.selected_trace_id = None;
+        self.inspector_dev_id = None;
+        self.inspector_msg = None;
+        self.lab_report = None;
+        self.history.clear();
+        self.dirty = false;
     }
 
     pub fn zoom_to_fit(&mut self) {
@@ -258,15 +322,7 @@ impl LabApp {
         self.project_name = name;
         self.topology = topo;
         self.current_file = None;
-        self.engine.clear_traces();
-        self.cli_windows.clear();
-        self.cli_sessions.clear();
-        self.pc_windows.clear();
-        self.selected_device = None;
-        self.selected_link = None;
-        self.history.clear();
-        self.dirty = false;
-        self.lab_report = None;
+        self.clear_workspace_ui_state();
         self.status_banner = msg;
         self.zoom_to_fit();
     }
@@ -342,14 +398,7 @@ impl LabApp {
                     self.project_name = proj.name;
                     self.topology = proj.topology;
                     self.current_file = Some(path.clone());
-                    self.engine.clear_traces();
-                    self.cli_windows.clear();
-                    self.cli_sessions.clear();
-                    self.pc_windows.clear();
-                    self.selected_device = None;
-                    self.selected_link = None;
-                    self.history.clear();
-                    self.dirty = false;
+                    self.clear_workspace_ui_state();
                     self.status_banner = format!("Opened {}", path.display());
                     self.zoom_to_fit();
                 }
@@ -430,5 +479,96 @@ mod tests {
         assert!(hist.redo(&mut topo));
         assert_eq!(topo.devices.len(), 2);
         assert!(!hist.redo(&mut topo));
+    }
+
+    #[test]
+    fn test_undo_clears_inspector_sync_and_resyncs_ac_buffer() {
+        let ctx = egui::Context::default();
+        let mut app = super::LabApp::new(None, &ctx);
+        app.reset_topology("Test".into(), Topology::new(), "Test".into());
+        let ac_id = app.topology.add_device(DeviceKind::WlcClassic, [200.0, 200.0]);
+        let orig_ip: junos_core::Ipv4Cidr = "192.168.100.10/24".parse().unwrap();
+        let edited_ip: junos_core::Ipv4Cidr = "10.99.0.10/24".parse().unwrap();
+        app.topology
+            .devices
+            .get_mut(&ac_id)
+            .unwrap()
+            .ac
+            .as_mut()
+            .unwrap()
+            .mgmt_ip = Some(orig_ip);
+        app.selected_device = Some(ac_id);
+
+        // Render Inspector once so buffers sync to orig_ip
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::windows::properties::draw_properties_panel(ui, &mut app);
+            });
+        });
+        assert_eq!(app.inspector_dev_id, Some(ac_id));
+        assert_eq!(app.inspector_ac_ip, "192.168.100.10/24");
+
+        // Snapshot, apply edit, and sync buffer
+        app.push_undo_snapshot();
+        app.topology
+            .devices
+            .get_mut(&ac_id)
+            .unwrap()
+            .ac
+            .as_mut()
+            .unwrap()
+            .mgmt_ip = Some(edited_ip);
+        app.inspector_ac_ip = edited_ip.to_string();
+
+        // Undo must clear inspector_dev_id so next draw refreshes inspector_ac_ip to orig_ip
+        app.undo();
+        assert_eq!(app.inspector_dev_id, None);
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::windows::properties::draw_properties_panel(ui, &mut app);
+            });
+        });
+        assert_eq!(app.inspector_dev_id, Some(ac_id));
+        assert_eq!(app.inspector_ac_ip, "192.168.100.10/24");
+    }
+
+    #[test]
+    fn test_delete_and_reset_clear_dangling_interaction_state() {
+        let ctx = egui::Context::default();
+        let mut app = super::LabApp::new(None, &ctx);
+        app.reset_topology("Test".into(), Topology::new(), "Test".into());
+        let d1 = app.topology.add_device(DeviceKind::Router, [100.0, 100.0]);
+        app.selected_device = Some(d1);
+        app.dragging_device = Some(d1);
+        app.pdu_source = Some(d1);
+        app.pending_link = Some(super::PendingLinkStart {
+            dev_id: d1,
+            if_name: "ge-0/0/0".into(),
+        });
+        app.port_picker = Some(super::PortPickerState {
+            dev_id: d1,
+            screen_pos: egui::Pos2::ZERO,
+            is_source: true,
+        });
+        app.inspector_dev_id = Some(d1);
+        app.sim_auto_play = true;
+
+        app.delete_device(d1);
+        assert!(app.selected_device.is_none());
+        assert!(app.dragging_device.is_none());
+        assert!(app.pdu_source.is_none());
+        assert!(app.pending_link.is_none());
+        assert!(app.port_picker.is_none());
+        assert!(app.inspector_dev_id.is_none());
+        assert!(!app.sim_auto_play);
+
+        // Also check reset_topology clears selected_trace_id & lab_report
+        app.selected_trace_id = Some(42);
+        app.sim_auto_play = true;
+        app.reset_topology("Fresh".into(), Topology::new(), "Fresh".into());
+        assert!(app.selected_trace_id.is_none());
+        assert!(!app.sim_auto_play);
+        assert!(app.lab_report.is_none());
     }
 }

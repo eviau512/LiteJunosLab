@@ -75,7 +75,7 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
         // Left: Next Hop Queue + Event list
         egui::ScrollArea::vertical()
             .id_salt("trace_list_scroll")
-            .max_height(180.0)
+            .auto_shrink([false, false])
             .show(&mut cols[0], |ui| {
                 let pending_items = app.engine.pending_preview(&app.topology);
                 if !pending_items.is_empty() {
@@ -130,7 +130,7 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
         // Right: Inbound vs Outbound frame & L2 decisions
         egui::ScrollArea::vertical()
             .id_salt("trace_detail_scroll")
-            .max_height(180.0)
+            .auto_shrink([false, false])
             .show(&mut cols[1], |ui| {
                 let Some(tid) = app.selected_trace_id else {
                     ui.label(RichText::new("Select a trace event to inspect L2/L3 headers.").color(Color32::GRAY));

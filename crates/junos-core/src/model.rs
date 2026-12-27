@@ -537,7 +537,9 @@ pub struct Device {
     #[serde(skip)]
     pub nat_rules: Vec<NatRule>,
     #[serde(skip)]
-    pub nat_sessions: BTreeMap<(Ipv4Addr, Ipv4Addr), Ipv4Addr>,
+    pub nat_sessions: BTreeMap<(Ipv4Addr, Ipv4Addr, u8, u16, u16), Ipv4Addr>,
+    #[serde(skip)]
+    pub nat_port_map: BTreeMap<(Ipv4Addr, Ipv4Addr, u8, u16, u16), u16>,
     #[serde(skip)]
     pub routing_instances: BTreeMap<String, RoutingInstance>,
     #[serde(skip)]
@@ -709,6 +711,7 @@ impl Device {
             vrrp_groups: Vec::new(),
             nat_rules: Vec::new(),
             nat_sessions: BTreeMap::new(),
+            nat_port_map: BTreeMap::new(),
             routing_instances: BTreeMap::new(),
             mpls_lfib: BTreeMap::new(),
             ospf_neighbors: Vec::new(),
@@ -947,19 +950,21 @@ impl Topology {
         if a_if == "wlan0" || b_if == "wlan0" {
             return Err("Wireless interface wlan0 cannot be cabled".into());
         }
-        if !self
+        let a_iface = self
             .devices
             .get(&a_dev)
-            .is_some_and(|d| d.interfaces.contains_key(a_if))
-        {
-            return Err(format!("Interface {a_if} not found on source device"));
+            .and_then(|d| d.interfaces.get(a_if))
+            .ok_or_else(|| format!("Interface {a_if} not found on source device"))?;
+        if a_iface.is_logical {
+            return Err(format!("Logical interface {a_if} cannot be cabled"));
         }
-        if !self
+        let b_iface = self
             .devices
             .get(&b_dev)
-            .is_some_and(|d| d.interfaces.contains_key(b_if))
-        {
-            return Err(format!("Interface {b_if} not found on target device"));
+            .and_then(|d| d.interfaces.get(b_if))
+            .ok_or_else(|| format!("Interface {b_if} not found on target device"))?;
+        if b_iface.is_logical {
+            return Err(format!("Logical interface {b_if} cannot be cabled"));
         }
         if self.is_interface_connected(a_dev, a_if) {
             return Err(format!("Interface {a_if} is already connected"));
@@ -1052,26 +1057,37 @@ impl Topology {
                 iface.link_up = up;
             }
         }
-        // Propagate parent physical link state down to logical sub-interfaces (e.g. ge-0/0/0.10)
+        // Recompute LAG bundle (`aeX`) link states and propagate parent link states down to logical sub-interfaces (e.g. ge-0/0/0.10, ae0.10)
         for dev in self.devices.values_mut() {
+            let mut ae_member_up: BTreeMap<String, bool> = BTreeMap::new();
+            for (phys_if, ae_name) in &dev.lag_members {
+                let member_up = dev.interfaces.get(phys_if).is_some_and(|i| i.is_up());
+                let entry = ae_member_up.entry(ae_name.clone()).or_insert(false);
+                if member_up {
+                    *entry = true;
+                }
+            }
+            for (name, iface) in dev.interfaces.iter_mut() {
+                if name.starts_with("ae") && !name.contains('.') {
+                    iface.link_up = ae_member_up.get(name).copied().unwrap_or(false) && iface.admin_up;
+                }
+            }
             let parent_up: BTreeMap<String, bool> = dev
                 .interfaces
                 .values()
-                .filter(|i| !i.is_logical)
+                .filter(|i| !i.is_logical || (i.name.starts_with("ae") && !i.name.contains('.')))
                 .map(|i| (i.name.clone(), i.is_up()))
                 .collect();
             for iface in dev.interfaces.values_mut() {
                 if iface.is_logical
+                    && iface.name.contains('.')
                     && !iface.name.starts_with("irb.")
                     && !iface.name.starts_with("vlan.")
                     && !iface.name.starts_with("lo0")
-                    && !iface.name.starts_with("ae")
                     && !iface.name.starts_with("st0.")
                 {
                     if let Some(base) = iface.name.split('.').next() {
-                        if let Some(&up) = parent_up.get(base) {
-                            iface.link_up = up;
-                        }
+                        iface.link_up = parent_up.get(base).copied().unwrap_or(false);
                     }
                 }
             }
@@ -1100,9 +1116,7 @@ impl Topology {
                 h.eth0_ip = "10.0.10.10/24".parse().ok();
                 h.gateway = "10.0.10.1".parse().ok();
             }
-            if let Some(eth) = d.interfaces.get_mut("eth0") {
-                eth.ipv4 = vec!["10.0.10.10/24".parse().unwrap()];
-            }
+            HostState::apply_to_device_interfaces(d);
         }
 
         // Configure SW1 (EX-L2, Modern ELS, VLAN 10)
@@ -1174,9 +1188,7 @@ impl Topology {
                 h.eth0_ip = "10.0.20.20/24".parse().ok();
                 h.gateway = "10.0.20.1".parse().ok();
             }
-            if let Some(eth) = d.interfaces.get_mut("eth0") {
-                eth.ipv4 = vec!["10.0.20.20/24".parse().unwrap()];
-            }
+            HostState::apply_to_device_interfaces(d);
         }
 
         topo.recompute_link_states();
@@ -1204,9 +1216,7 @@ impl Topology {
                 h.eth0_ip = "192.168.100.50/24".parse().ok();
                 h.gateway = "192.168.100.1".parse().ok();
             }
-            if let Some(eth) = d.interfaces.get_mut("eth0") {
-                eth.ipv4 = vec!["192.168.100.50/24".parse().unwrap()];
-            }
+            HostState::apply_to_device_interfaces(d);
         }
 
         if let Some(d) = topo.devices.get_mut(&l3sw) {
@@ -1299,9 +1309,7 @@ impl Topology {
                 h.wlan_ip = "192.168.200.55/24".parse().ok();
                 h.gateway = "192.168.200.1".parse().ok();
             }
-            if let Some(wlan) = d.interfaces.get_mut("wlan0") {
-                wlan.ipv4 = vec!["192.168.200.55/24".parse().unwrap()];
-            }
+            HostState::apply_to_device_interfaces(d);
         }
 
         topo.recompute_link_states();

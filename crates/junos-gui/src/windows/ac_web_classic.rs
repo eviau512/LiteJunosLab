@@ -15,6 +15,7 @@ pub struct ClassicWlcUiState {
     pub new_ssid: String,
     pub new_vlan: String,
     pub new_psk: String,
+    pub wlan_error: String,
 }
 
 impl Default for ClassicWlcUiState {
@@ -24,7 +25,18 @@ impl Default for ClassicWlcUiState {
             new_ssid: String::new(),
             new_vlan: "200".into(),
             new_psk: "junos123".into(),
+            wlan_error: String::new(),
         }
+    }
+}
+
+pub(crate) fn parse_wlan_vlan_id(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<u16>() {
+        Ok(vid) if (1..=4094).contains(&vid) => Ok(vid),
+        _ => Err(format!(
+            "Invalid VLAN ID '{trimmed}': must be an integer between 1 and 4094."
+        )),
     }
 }
 
@@ -33,11 +45,12 @@ pub fn render_classic_wlc_web(
     ac_id: DeviceId,
     topo: &mut Topology,
     state: &mut ClassicWlcUiState,
-) {
+) -> bool {
     let Some(ac_name) = topo.devices.get(&ac_id).map(|d| d.name.clone()) else {
         ui.label("Controller offline.");
-        return;
+        return false;
     };
+    let mut mutated = false;
 
     // Classic enterprise WLC top header bar
     egui::Frame::new()
@@ -122,7 +135,9 @@ pub fn render_classic_wlc_web(
                             ui.label(&w.ssid);
                             ui.label(w.vlan_id.to_string());
                             ui.label(w.security.label());
-                            ui.checkbox(&mut w.enabled, "Enabled");
+                            if ui.checkbox(&mut w.enabled, "Enabled").changed() {
+                                mutated = true;
+                            }
                             if ui.small_button("Delete").clicked() {
                                 remove_id = Some(w.id);
                             }
@@ -131,6 +146,7 @@ pub fn render_classic_wlc_web(
                     });
                 if let Some(rid) = remove_id {
                     ac.remove_wlan(rid);
+                    mutated = true;
                 }
 
                 ui.add_space(10.0);
@@ -143,19 +159,35 @@ pub fn render_classic_wlc_web(
                     ui.add(egui::TextEdit::singleline(&mut state.new_vlan).desired_width(50.0));
                     ui.label("WPA2 PSK:");
                     ui.add(egui::TextEdit::singleline(&mut state.new_psk).desired_width(100.0));
-                    if ui.button("Create").clicked() && !state.new_ssid.trim().is_empty() {
-                        let vid = state.new_vlan.parse::<u16>().unwrap_or(1);
-                        let sec = if state.new_psk.trim().is_empty() {
-                            WirelessSecurity::Open
+                    if ui.button("Create").clicked() {
+                        let ssid = state.new_ssid.trim();
+                        if ssid.is_empty() {
+                            state.wlan_error = "SSID cannot be empty.".into();
                         } else {
-                            WirelessSecurity::Wpa2Psk {
-                                passphrase: state.new_psk.trim().to_string(),
+                            match parse_wlan_vlan_id(&state.new_vlan) {
+                                Ok(vid) => {
+                                    let sec = if state.new_psk.trim().is_empty() {
+                                        WirelessSecurity::Open
+                                    } else {
+                                        WirelessSecurity::Wpa2Psk {
+                                            passphrase: state.new_psk.trim().to_string(),
+                                        }
+                                    };
+                                    ac.add_wlan(ssid.to_string(), vid, sec);
+                                    state.new_ssid.clear();
+                                    state.wlan_error.clear();
+                                    mutated = true;
+                                }
+                                Err(e) => {
+                                    state.wlan_error = e;
+                                }
                             }
-                        };
-                        ac.add_wlan(state.new_ssid.trim().to_string(), vid, sec);
-                        state.new_ssid.clear();
+                        }
                     }
                 });
+                if !state.wlan_error.is_empty() {
+                    ui.colored_label(Color32::from_rgb(248, 113, 113), &state.wlan_error);
+                }
             }
         }
         ClassicWlcTab::Aps => {
@@ -245,6 +277,7 @@ pub fn render_classic_wlc_web(
             }
         }
     }
+    mutated
 }
 
 fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, accent: Color32) {
@@ -257,4 +290,20 @@ fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, accent: Color32) {
             ui.label(RichText::new(value).size(24.0).strong().color(accent));
             ui.label(RichText::new(label).small().color(Color32::GRAY));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_wlan_vlan_id;
+
+    #[test]
+    fn test_parse_wlan_vlan_id_trims_and_bounds_checks() {
+        assert_eq!(parse_wlan_vlan_id(" 200 "), Ok(200));
+        assert_eq!(parse_wlan_vlan_id("1"), Ok(1));
+        assert_eq!(parse_wlan_vlan_id("4094"), Ok(4094));
+        assert!(parse_wlan_vlan_id("0").is_err());
+        assert!(parse_wlan_vlan_id("4095").is_err());
+        assert!(parse_wlan_vlan_id("abc").is_err());
+        assert!(parse_wlan_vlan_id("").is_err());
+    }
 }

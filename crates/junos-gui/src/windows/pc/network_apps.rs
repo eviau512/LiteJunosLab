@@ -196,21 +196,42 @@ pub fn draw_ip_config(
                     ui.end_row();
                 });
             if ui.button("Apply IPv4 Static").clicked() {
-                match parse_ip_and_mask(&win.eth0_ip_buf, &win.eth0_mask_buf) {
-                    Ok(cidr) => {
+                let cidr_res = parse_ip_and_mask(&win.eth0_ip_buf, &win.eth0_mask_buf);
+                let gw_raw = win.gw_buf.trim();
+                let gw_res: Result<Option<Ipv4Addr>, String> = if gw_raw.is_empty() {
+                    Ok(None)
+                } else {
+                    gw_raw
+                        .parse::<Ipv4Addr>()
+                        .map(Some)
+                        .map_err(|_| format!("Invalid Default Gateway IPv4 address '{gw_raw}'."))
+                };
+                let dns_raw = win.dns_buf.trim();
+                let dns_res: Result<Option<Ipv4Addr>, String> = if dns_raw.is_empty() {
+                    Ok(None)
+                } else {
+                    dns_raw
+                        .parse::<Ipv4Addr>()
+                        .map(Some)
+                        .map_err(|_| format!("Invalid DNS Server IPv4 address '{dns_raw}'."))
+                };
+                match (cidr_res, gw_res, dns_res) {
+                    (Ok(cidr), Ok(gw), Ok(dns)) => {
                         if let Some(d) = topo.devices.get_mut(&dev_id) {
                             if let Some(h) = &mut d.host {
                                 h.ipv4_mode = Ipv4ConfigMode::Static;
                                 h.eth0_ip = cidr;
-                                h.gateway = win.gw_buf.trim().parse::<Ipv4Addr>().ok();
-                                h.dns = win.dns_buf.trim().parse::<Ipv4Addr>().ok();
+                                h.gateway = gw;
+                                h.dns = dns;
                                 h.dhcp_server_ip = None;
                             }
                             HostState::apply_to_device_interfaces(d);
                         }
                         win.ip_status_msg = "Applied static IPv4 settings.".into();
                     }
-                    Err(e) => win.ip_status_msg = e,
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        win.ip_status_msg = e;
+                    }
                 }
             }
         });
@@ -263,15 +284,50 @@ pub fn draw_ip_config(
             });
         ui.horizontal(|ui| {
             if ui.button("Apply IPv6").clicked() {
-                if let Some(d) = topo.devices.get_mut(&dev_id) {
-                    if let Some(h) = &mut d.host {
-                        h.eth0_ipv6 = win.ipv6_buf.trim().parse::<Ipv6Cidr>().ok();
-                        h.ipv6_gateway = win.ipv6_gw_buf.trim().parse::<Ipv6Addr>().ok();
-                        h.ipv6_dns = win.ipv6_dns_buf.trim().parse::<Ipv6Addr>().ok();
+                let v6_raw = win.ipv6_buf.trim();
+                let v6_res: Result<Option<Ipv6Cidr>, String> = if v6_raw.is_empty() {
+                    Ok(None)
+                } else {
+                    v6_raw.parse::<Ipv6Cidr>().map(Some).map_err(|_| {
+                        format!(
+                            "Invalid IPv6 CIDR '{v6_raw}' (expected e.g. 2001:db8::10/64)."
+                        )
+                    })
+                };
+                let gw_raw = win.ipv6_gw_buf.trim();
+                let gw_res: Result<Option<Ipv6Addr>, String> = if gw_raw.is_empty() {
+                    Ok(None)
+                } else {
+                    gw_raw
+                        .parse::<Ipv6Addr>()
+                        .map(Some)
+                        .map_err(|_| format!("Invalid IPv6 Gateway '{gw_raw}'."))
+                };
+                let dns_raw = win.ipv6_dns_buf.trim();
+                let dns_res: Result<Option<Ipv6Addr>, String> = if dns_raw.is_empty() {
+                    Ok(None)
+                } else {
+                    dns_raw
+                        .parse::<Ipv6Addr>()
+                        .map(Some)
+                        .map_err(|_| format!("Invalid IPv6 DNS Server '{dns_raw}'."))
+                };
+                match (v6_res, gw_res, dns_res) {
+                    (Ok(v6), Ok(gw), Ok(dns)) => {
+                        if let Some(d) = topo.devices.get_mut(&dev_id) {
+                            if let Some(h) = &mut d.host {
+                                h.eth0_ipv6 = v6;
+                                h.ipv6_gateway = gw;
+                                h.ipv6_dns = dns;
+                            }
+                            HostState::apply_to_device_interfaces(d);
+                        }
+                        win.ip_status_msg = "Applied IPv6 settings.".into();
                     }
-                    HostState::apply_to_device_interfaces(d);
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        win.ip_status_msg = e;
+                    }
                 }
-                win.ip_status_msg = "Applied IPv6 settings.".into();
             }
             if ui.button("Renew IPv6 (RS/RA)").clicked() {
                 match engine.run_ipv6_slaac_or_dhcpv6(topo, dev_id) {
@@ -324,12 +380,20 @@ pub fn draw_ip_config(
 
         if !win.ip_status_msg.is_empty() {
             ui.add_space(6.0);
-            ui.colored_label(Color32::from_rgb(56, 189, 248), &win.ip_status_msg);
+            let is_err = win.ip_status_msg.starts_with("Invalid")
+                || win.ip_status_msg.contains("failed")
+                || win.ip_status_msg.contains("error");
+            let col = if is_err {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                Color32::from_rgb(56, 189, 248)
+            };
+            ui.colored_label(col, &win.ip_status_msg);
         }
     });
 }
 
-fn parse_ip_and_mask(ip_s: &str, mask_s: &str) -> Result<Option<Ipv4Cidr>, String> {
+pub(crate) fn parse_ip_and_mask(ip_s: &str, mask_s: &str) -> Result<Option<Ipv4Cidr>, String> {
     let t = ip_s.trim();
     if t.is_empty() {
         return Ok(None);
@@ -340,11 +404,15 @@ fn parse_ip_and_mask(ip_s: &str, mask_s: &str) -> Result<Option<Ipv4Cidr>, Strin
     let ip: Ipv4Addr = t
         .parse()
         .map_err(|_| format!("Invalid IPv4 address '{t}'"))?;
-    let mask: Ipv4Addr = mask_s
-        .trim()
+    let mask_trimmed = mask_s.trim();
+    let mask: Ipv4Addr = mask_trimmed
         .parse()
-        .map_err(|_| format!("Invalid subnet mask '{mask_s}'"))?;
-    let plen = u32::from(mask).leading_ones() as u8;
+        .map_err(|_| format!("Invalid subnet mask '{mask_trimmed}'"))?;
+    let bits = u32::from(mask);
+    if bits.leading_ones() + bits.trailing_zeros() != 32 {
+        return Err(format!("Invalid non-contiguous subnet mask '{mask_trimmed}'"));
+    }
+    let plen = bits.leading_ones() as u8;
     Ipv4Cidr::new(ip, plen).map(Some)
 }
 
@@ -692,5 +760,36 @@ pub fn draw_traffic_generator(
     if !win.tg_log.is_empty() {
         ui.add_space(6.0);
         ui.colored_label(Color32::from_rgb(168, 85, 247), &win.tg_log);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ip_and_mask;
+
+    #[test]
+    fn test_parse_ip_and_mask_validates_contiguous_subnet_masks() {
+        let ok24 = parse_ip_and_mask("10.0.10.10", "255.255.255.0")
+            .expect("valid /24 mask")
+            .unwrap();
+        assert_eq!(ok24.to_string(), "10.0.10.10/24");
+
+        let ok30 = parse_ip_and_mask("10.0.10.1", "255.255.255.252")
+            .expect("valid /30 mask")
+            .unwrap();
+        assert_eq!(ok30.to_string(), "10.0.10.1/30");
+
+        let ok32 = parse_ip_and_mask("10.0.10.1", "255.255.255.255")
+            .expect("valid /32 mask")
+            .unwrap();
+        assert_eq!(ok32.to_string(), "10.0.10.1/32");
+
+        // Non-contiguous masks must be rejected instead of silently truncating via leading_ones()
+        assert!(parse_ip_and_mask("10.0.10.10", "255.0.255.0").is_err());
+        assert!(parse_ip_and_mask("10.0.10.10", "0.255.255.0").is_err());
+        assert!(parse_ip_and_mask("10.0.10.10", "255.255.254.1").is_err());
+        assert!(parse_ip_and_mask("10.0.10.10", "not-a-mask").is_err());
+        assert!(parse_ip_and_mask("10.0.10.999", "255.255.255.0").is_err());
+        assert_eq!(parse_ip_and_mask("   ", "255.255.255.0").unwrap(), None);
     }
 }

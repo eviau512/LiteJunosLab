@@ -6,7 +6,7 @@ use crate::engine::{
 };
 use crate::junos::cli::{
     has_config_only_pipe_stage, resolve_command_name, syntax_caret, CliOutput, CliSession,
-    PipeStage,
+    ConfigEditMode, PipeStage,
 };
 use crate::junos::cli_help::matches_prefix;
 use crate::junos::config_tree::{diff_configs, ConfigNode};
@@ -81,18 +81,20 @@ pub(super) fn execute_show(
     let is_legacy = dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy;
 
     let allowed = match resolved {
-        "arp" | "chassis" | "cli" | "configuration" | "dot1x" | "interfaces" | "ipv6"
-        | "lacp" | "lldp" | "log" | "route" | "system" | "version" => true,
+        "arp" | "chassis" | "cli" | "configuration" | "interfaces" | "ipv6" | "lacp" | "lldp"
+        | "log" | "route" | "system" | "version" => true,
         "bgp" | "dhcp" | "firewall" | "isis" | "ldp" | "mpls" | "ospf" | "policy" | "rip"
         | "security" | "vrrp" => is_l3,
-        "ethernet-switching" | "spanning-tree" | "vlans" => has_switching,
+        "dot1x" | "ethernet-switching" | "spanning-tree" | "vlans" => has_switching,
         "poe" => is_legacy,
         _ => false,
     };
     if !allowed {
         let reason = match resolved {
             "poe" => "only supported on Legacy Non-ELS switches",
-            "ethernet-switching" | "spanning-tree" | "vlans" => "only supported on switches",
+            "dot1x" | "ethernet-switching" | "spanning-tree" | "vlans" => {
+                "only supported on switching-capable devices (switches and SRX)"
+            }
             _ => "not supported on this device platform",
         };
         return CliOutput::err(format!("error: 'show {resolved}' is {reason}"));
@@ -137,7 +139,7 @@ pub(super) fn execute_show(
                 if session.timestamp { "on" } else { "off" },
             ))
         }
-        "configuration" => show_configuration(dev, &args[1..], stages),
+        "configuration" => show_configuration(dev, session, &args[1..], stages),
         "interfaces" => show_interfaces(dev, tokens, arg_start + 1),
         "vlans" => show_vlans(dev, tokens, arg_start + 1),
         "ethernet-switching" => show_ethernet_switching(dev, tokens, arg_start + 1),
@@ -232,7 +234,12 @@ fn effective_hw_model(dev: &Device) -> &'static str {
     dev.kind.sku_name()
 }
 
-fn show_configuration(dev: &Device, path: &[String], stages: Option<&[PipeStage]>) -> CliOutput {
+fn show_configuration(
+    dev: &Device,
+    session: &CliSession,
+    path: &[String],
+    stages: Option<&[PipeStage]>,
+) -> CliOutput {
     let Some(j) = &dev.junos else {
         return CliOutput::err("error: no Junos configuration on this device");
     };
@@ -263,10 +270,15 @@ fn show_configuration(dev: &Device, path: &[String], stages: Option<&[PipeStage]
                         } else {
                             j.active.get_path(path).unwrap_or(&empty)
                         };
-                        let c = if path.is_empty() {
-                            &j.candidate
+                        let cand_root = if session.config_mode == ConfigEditMode::Private {
+                            session.private_candidate.as_ref().unwrap_or(&j.active)
                         } else {
-                            j.candidate.get_path(path).unwrap_or(&empty)
+                            &j.candidate
+                        };
+                        let c = if path.is_empty() {
+                            cand_root
+                        } else {
+                            cand_root.get_path(path).unwrap_or(&empty)
                         };
                         diff_configs(a, c)
                     }
@@ -390,11 +402,7 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
         if !f.starts_with("irb.") && !f.starts_with("vlan.") && !f.starts_with("st0.") {
             let base = f.split('.').next().unwrap_or(f);
             if iface.name == base && f.ends_with(".0") && !dev.interfaces.contains_key(f) {
-                let has_explicit_subifs = dev
-                    .interfaces
-                    .keys()
-                    .any(|k| k.starts_with(&format!("{base}.")));
-                return !has_explicit_subifs;
+                return !iface.is_logical || iface.name == "lo0";
             }
         }
         false
@@ -420,8 +428,16 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
                         .interfaces
                         .keys()
                         .any(|k| k.starts_with(&format!("{}.", iface.name)));
+                let has_unit0_config = !iface.ipv4.is_empty()
+                    || !iface.ipv6.is_empty()
+                    || matches!(
+                        iface.port_mode,
+                        SwitchPortMode::Access { .. } | SwitchPortMode::Trunk { .. }
+                    )
+                    || !iface.unit_description.is_empty()
+                    || filter_if.is_some_and(|f| f == format!("{}.0", iface.name));
                 let emit_unit_zero = !iface.is_logical
-                    && !has_explicit_subifs
+                    && (!has_explicit_subifs || has_unit0_config)
                     && !iface.name.starts_with("irb")
                     && !iface.name.starts_with("vlan");
                 let (proto, local) = iface_proto_local(iface);
@@ -449,6 +465,11 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
                         link,
                         proto,
                         local
+                    ));
+                } else if !iface.is_logical && has_explicit_subifs {
+                    out.push_str(&format!(
+                        "{:<23} {:<5} {:<4}\n",
+                        iface.name, admin, link
                     ));
                 } else {
                     out.push_str(&format!(
@@ -513,12 +534,22 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
                 let mode_str = format_port_mode(&iface.port_mode);
 
                 if mode == "default" {
+                    let hdr_kind = if iface.is_logical {
+                        "Logical interface"
+                    } else {
+                        "Physical interface"
+                    };
                     out.push_str(&format!(
-                        "Physical interface: {}, {admin}, Physical link is {link}\n  Current address: {}, Mode: {mode_str}\n  Traffic: rx {} frames, tx {} frames\n",
+                        "{hdr_kind}: {}, {admin}, Physical link is {link}\n  Current address: {}, Mode: {mode_str}\n  Traffic: rx {} frames, tx {} frames\n",
                         iface.name, iface.mac, iface.rx_frames, iface.tx_frames
                     ));
                     if !iface.description.is_empty() {
                         out.push_str(&format!("  Description: {}\n", iface.description));
+                    }
+                    if !iface.unit_description.is_empty()
+                        && iface.unit_description != iface.description
+                    {
+                        out.push_str(&format!("  Unit 0 Description: {}\n", iface.unit_description));
                     }
                     for cidr in &iface.ipv4 {
                         out.push_str(&format!("  Protocol inet, Local: {cidr}\n"));
@@ -534,41 +565,57 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
                         Some(m) if m.eq_ignore_ascii_case("half-duplex") => "Half-Duplex",
                         _ => "Full-Duplex",
                     };
-                    out.push_str(&format!(
-                        "Physical interface: {}, {admin}, Physical link is {link}\n",
-                        iface.name
-                    ));
-                    if !iface.description.is_empty() {
-                        out.push_str(&format!("  Description: {}\n", iface.description));
-                    }
-                    out.push_str(&format!(
-                        "  Interface index: {if_index}, SNMP ifIndex: {snmp_index}\n\
-                         \x20 Link-level type: Ethernet, MTU: {}, Speed: {speed}, Duplex: {duplex},\n\
-                         \x20 BPDU Error: None, Loopback: Disabled, Flow control: Enabled, Auto-negotiation: Enabled,\n\
-                         \x20 Media type: Copper\n\
-                         \x20 Current address: {}, Hardware address: {}\n",
-                        iface.mtu.unwrap_or(1514), iface.mac, iface.mac
-                    ));
-                    if mode == "media" || mode == "extensive" || mode == "detail" {
+                    if !iface.is_logical {
                         out.push_str(&format!(
-                            "  Traffic statistics:\n\
+                            "Physical interface: {}, {admin}, Physical link is {link}\n",
+                            iface.name
+                        ));
+                        if !iface.description.is_empty() {
+                            out.push_str(&format!("  Description: {}\n", iface.description));
+                        }
+                        out.push_str(&format!(
+                            "  Interface index: {if_index}, SNMP ifIndex: {snmp_index}\n\
+                             \x20 Link-level type: Ethernet, MTU: {}, Speed: {speed}, Duplex: {duplex},\n\
+                             \x20 BPDU Error: None, Loopback: Disabled, Flow control: Enabled, Auto-negotiation: Enabled,\n\
+                             \x20 Media type: Copper\n\
+                             \x20 Current address: {}, Hardware address: {}\n",
+                            iface.mtu.unwrap_or(1514), iface.mac, iface.mac
+                        ));
+                        if mode == "media" || mode == "extensive" || mode == "detail" {
+                            out.push_str(&format!(
+                                "  Traffic statistics:\n\
+                                 \x20  Input  bytes  : {:>18}\n\
+                                 \x20  Output bytes  : {:>18}\n\
+                                 \x20  Input  packets: {:>18}\n\
+                                 \x20  Output packets: {:>18}\n",
+                                iface.rx_frames * 64,
+                                iface.tx_frames * 64,
+                                iface.rx_frames,
+                                iface.tx_frames
+                            ));
+                        }
+                        if mode == "media" && iface.link_up {
+                            out.push_str(
+                                "  Autonegotiation information:\n\
+                                 \x20   Negotiation status: Complete\n\
+                                 \x20   Link partner:\n\
+                                 \x20       Link mode: Full-duplex, Link partner Speed: 1000 Mbps\n",
+                            );
+                        }
+                    } else if mode == "media" {
+                        out.push_str(&format!(
+                            "Logical interface: {}, {admin}, Link is {link}\n\
+                             \x20 Traffic statistics:\n\
                              \x20  Input  bytes  : {:>18}\n\
                              \x20  Output bytes  : {:>18}\n\
                              \x20  Input  packets: {:>18}\n\
                              \x20  Output packets: {:>18}\n",
+                            iface.name,
                             iface.rx_frames * 64,
                             iface.tx_frames * 64,
                             iface.rx_frames,
                             iface.tx_frames
                         ));
-                    }
-                    if mode == "media" && iface.link_up {
-                        out.push_str(
-                            "  Autonegotiation information:\n\
-                             \x20   Negotiation status: Complete\n\
-                             \x20   Link partner:\n\
-                             \x20       Link mode: Full-duplex, Link partner Speed: 1000 Mbps\n",
-                        );
                     }
                     if mode != "media" {
                         let unit_name = if iface.is_logical {
@@ -588,24 +635,40 @@ fn show_interfaces(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutp
                         } else {
                             "none"
                         };
+                        let indent = if iface.is_logical { "" } else { "  " };
                         out.push_str(&format!(
-                            "  Logical interface {unit_name} (Index {}) (SNMP ifIndex {})\n\
-                             \x20   Flags: SNMP-Traps 0x4000 Encapsulation: ENET2\n",
+                            "{indent}Logical interface {unit_name} (Index {}) (SNMP ifIndex {})\n\
+                             {indent}  Flags: SNMP-Traps 0x4000 Encapsulation: ENET2\n",
                             68 + idx,
                             snmp_index + 1
                         ));
-                        if !iface.unit_description.is_empty() {
+                        let desc_to_show = if iface.is_logical && !iface.description.is_empty() {
+                            iface.description.as_str()
+                        } else {
+                            iface.unit_description.as_str()
+                        };
+                        if !desc_to_show.is_empty() {
+                            out.push_str(&format!("{indent}  Description: {desc_to_show}\n"));
+                        }
+                        if iface.is_logical && (mode == "extensive" || mode == "detail") {
                             out.push_str(&format!(
-                                "    Description: {}\n",
-                                iface.unit_description
+                                "{indent}  Traffic statistics:\n\
+                                 {indent}   Input  bytes  : {:>18}\n\
+                                 {indent}   Output bytes  : {:>18}\n\
+                                 {indent}   Input  packets: {:>18}\n\
+                                 {indent}   Output packets: {:>18}\n",
+                                iface.rx_frames * 64,
+                                iface.tx_frames * 64,
+                                iface.rx_frames,
+                                iface.tx_frames
                             ));
                         }
-                        out.push_str(&format!("    Protocol {proto}, Mode: {mode_str}\n"));
+                        out.push_str(&format!("{indent}  Protocol {proto}, Mode: {mode_str}\n"));
                         for cidr in &iface.ipv4 {
-                            out.push_str(&format!("      Addresses, Local: {cidr}\n"));
+                            out.push_str(&format!("{indent}    Addresses, Local: {cidr}\n"));
                         }
                         for cidr in &iface.ipv6 {
-                            out.push_str(&format!("      Addresses, Local: {cidr}\n"));
+                            out.push_str(&format!("{indent}    Addresses, Local: {cidr}\n"));
                         }
                     }
                 }
@@ -916,7 +979,7 @@ fn show_ethernet_switching(dev: &Device, tokens: &[String], arg_start: usize) ->
         ));
     }
     if resolved_es == "mac-learning-log" {
-        if dev.os_mode != SwitchOsMode::Legacy {
+        if !(dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy) {
             return CliOutput::err(
                 "error: 'show ethernet-switching mac-learning-log' is only supported in Legacy Non-ELS mode",
             );
@@ -941,7 +1004,7 @@ fn show_ethernet_switching(dev: &Device, tokens: &[String], arg_start: usize) ->
         return CliOutput::ok(out);
     }
     if resolved_es == "statistics" {
-        if dev.os_mode != SwitchOsMode::Legacy {
+        if !(dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy) {
             return CliOutput::err(
                 "error: 'show ethernet-switching statistics' is only supported in Legacy Non-ELS mode",
             );
@@ -1403,9 +1466,6 @@ fn show_eth_sw_table(dev: &Device, tokens: &[String], arg_start: usize) -> CliOu
 
 fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
-    if args.len() > 1 {
-        return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
-    }
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "bridge".into());
     let resolved = match resolve_command_name(&sub, &["bridge", "interface", "mstp", "statistics"]) {
         Ok(v) => v,
@@ -1418,6 +1478,21 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
             ));
         }
     };
+    let max_args = if resolved == "interface" { 2 } else { 1 };
+    if args.len() > max_args {
+        return CliOutput::err(syntax_caret(tokens, arg_start + max_args, "unexpected argument"));
+    }
+    let filter_if = if resolved == "interface" {
+        args.get(1).map(|s| s.as_str())
+    } else {
+        None
+    };
+    if let Some(f) = filter_if {
+        let base = f.strip_suffix(".0").unwrap_or(f);
+        if !dev.interfaces.contains_key(f) && !dev.interfaces.contains_key(base) {
+            return CliOutput::err(format!("error: interface '{f}' not found"));
+        }
+    }
     let base_mac = dev
         .interfaces
         .values()
@@ -1470,6 +1545,12 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
                 || !iface.is_up()
             {
                 continue;
+            }
+            let es_name = format_es_unit(&iface.name);
+            if let Some(f) = filter_if {
+                if iface.name != f && es_name != f {
+                    continue;
+                }
             }
             count += 1;
             let pid = format!("128:{}", 513 + idx);
@@ -1937,7 +2018,7 @@ fn show_system(
         return CliOutput::ok(format!("System services: {}", configured.join(", ")));
     }
     if resolved_sys == "configuration" {
-        return show_configuration(dev, &args[1..], stages);
+        return show_configuration(dev, session, &args[1..], stages);
     }
     if resolved_sys == "rollback" {
         let Some(j) = &dev.junos else {
@@ -1953,6 +2034,11 @@ fn show_system(
                     arg_start + 4,
                     "unexpected argument",
                 ));
+            }
+            if has_config_only_pipe_stage(stages) {
+                return CliOutput::err(
+                    "error: '| display ...' and '| compare' cannot be combined with 'show system rollback compare'",
+                );
             }
             let a = match args.get(2) {
                 None => 1,
@@ -2024,6 +2110,20 @@ fn show_system(
         return match node_opt {
             Some(cfg) => {
                 if let Some(st) = stages {
+                    let has_cmp = st.iter().any(|s| matches!(s, PipeStage::Compare(_)));
+                    let has_set = st.iter().any(|s| matches!(s, PipeStage::DisplaySet));
+                    let has_xml = st.iter().any(|s| matches!(s, PipeStage::DisplayXml));
+                    let has_inh = st.iter().any(|s| matches!(s, PipeStage::DisplayInheritance));
+                    if usize::from(has_cmp)
+                        + usize::from(has_set)
+                        + usize::from(has_xml)
+                        + usize::from(has_inh)
+                        > 1
+                    {
+                        return CliOutput::err(
+                            "error: conflicting configuration pipe stages (combine only one of '| compare', '| display set', '| display xml', or '| display inheritance')",
+                        );
+                    }
                     for stage in st {
                         if let PipeStage::Compare(rb_idx) = stage {
                             let target_opt = match rb_idx {
@@ -2183,9 +2283,6 @@ fn show_chassis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput 
 
 fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
-    if args.len() > 1 {
-        return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
-    }
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "controller".into());
     let resolved = match resolve_command_name(&sub, &["controller", "interface"]) {
         Ok(v) => v,
@@ -2194,6 +2291,10 @@ fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show poe' argument"));
         }
     };
+    let max_args = if resolved == "interface" { 2 } else { 1 };
+    if args.len() > max_args {
+        return CliOutput::err(syntax_caret(tokens, arg_start + max_args, "unexpected argument"));
+    }
     if resolved == "controller" {
         return CliOutput::ok(
             "Controller  Maximum   Power         Guard    Management   Status\n\
@@ -2201,11 +2302,31 @@ fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
              0           100.00W   0.00W         0W       Class        AT_MODE",
         );
     }
+    let filter_if = args
+        .get(1)
+        .map(|s| s.as_str())
+        .filter(|s| !s.eq_ignore_ascii_case("all"));
+    if let Some(f) = filter_if {
+        let base = f.strip_suffix(".0").unwrap_or(f);
+        if !dev
+            .interfaces
+            .get(base)
+            .is_some_and(|i| !i.is_logical && i.name != "lo0")
+        {
+            return CliOutput::err(format!("error: PoE interface '{f}' not found"));
+        }
+    }
     let mut out = String::from(
         "Interface    Admin       Oper    Max        Priority       Power          Class\n\
          \x20            status      status  power                     consumption\n",
     );
     for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.name != "lo0") {
+        if let Some(f) = filter_if {
+            let base = f.strip_suffix(".0").unwrap_or(f);
+            if iface.name != base {
+                continue;
+            }
+        }
         let adm = if iface.poe_disabled {
             "Disabled"
         } else {
@@ -2368,6 +2489,11 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         }
         match resolve_command_name(&low, ROUTE_FLAGS) {
             Ok("table") => {
+                if !dev.kind.is_l3_capable() {
+                    return CliOutput::err(
+                        "error: 'show route table' is not supported on this device platform",
+                    );
+                }
                 if table.is_some() {
                     return CliOutput::err(syntax_caret(
                         tokens,
@@ -2413,6 +2539,13 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                         ));
                     }
                 };
+                if !dev.kind.is_l3_capable()
+                    && !matches!(resolved_p, "direct" | "local" | "static")
+                {
+                    return CliOutput::err(format!(
+                        "error: 'show route protocol {resolved_p}' is not supported on this device platform"
+                    ));
+                }
                 proto_filter = Some(match resolved_p {
                     "isis" => "IS-IS".to_string(),
                     "bgp" => "BGP".to_string(),
@@ -2443,6 +2576,11 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                 i += 1;
             }
             Ok("instance") => {
+                if !dev.kind.is_l3_capable() {
+                    return CliOutput::err(
+                        "error: 'show route instance' is not supported on this device platform",
+                    );
+                }
                 if table.is_some() {
                     return CliOutput::err(syntax_caret(
                         tokens,

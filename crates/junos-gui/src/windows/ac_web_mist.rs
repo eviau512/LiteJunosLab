@@ -1,6 +1,8 @@
 use egui::{Color32, RichText};
 use junos_core::{DeviceId, Topology, WirelessSecurity};
 
+use crate::windows::ac_web_classic::parse_wlan_vlan_id;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MistSection {
     Overview,
@@ -15,6 +17,7 @@ pub struct MistAcUiState {
     pub new_ssid: String,
     pub new_vlan: String,
     pub new_psk: String,
+    pub wlan_error: String,
 }
 
 impl Default for MistAcUiState {
@@ -24,6 +27,7 @@ impl Default for MistAcUiState {
             new_ssid: String::new(),
             new_vlan: "200".into(),
             new_psk: "mist1234".into(),
+            wlan_error: String::new(),
         }
     }
 }
@@ -33,11 +37,12 @@ pub fn render_mist_ac_web(
     ac_id: DeviceId,
     topo: &mut Topology,
     state: &mut MistAcUiState,
-) {
+) -> bool {
     let Some(ac_name) = topo.devices.get(&ac_id).map(|d| d.name.clone()) else {
         ui.label("Mist Controller unreachable.");
-        return;
+        return false;
     };
+    let mut mutated = false;
 
     ui.horizontal_top(|ui| {
         // Modern Mist-style left sidebar
@@ -124,7 +129,9 @@ pub fn render_mist_ac_web(
                                         ui.label(RichText::new(&w.ssid).strong());
                                         ui.label(format!("VLAN {}", w.vlan_id));
                                         ui.label(w.security.label());
-                                        ui.checkbox(&mut w.enabled, "Active");
+                                        if ui.checkbox(&mut w.enabled, "Active").changed() {
+                                            mutated = true;
+                                        }
                                         if ui.small_button("Remove").clicked() {
                                             del_id = Some(w.id);
                                         }
@@ -133,6 +140,7 @@ pub fn render_mist_ac_web(
                         }
                         if let Some(id) = del_id {
                             ac.remove_wlan(id);
+                            mutated = true;
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -142,19 +150,35 @@ pub fn render_mist_ac_web(
                             ui.add(egui::TextEdit::singleline(&mut state.new_vlan).desired_width(45.0));
                             ui.label("PSK:");
                             ui.add(egui::TextEdit::singleline(&mut state.new_psk).desired_width(90.0));
-                            if ui.button("Deploy WLAN").clicked() && !state.new_ssid.trim().is_empty() {
-                                let vid = state.new_vlan.parse::<u16>().unwrap_or(1);
-                                let sec = if state.new_psk.trim().is_empty() {
-                                    WirelessSecurity::Open
+                            if ui.button("Deploy WLAN").clicked() {
+                                let ssid = state.new_ssid.trim();
+                                if ssid.is_empty() {
+                                    state.wlan_error = "SSID cannot be empty.".into();
                                 } else {
-                                    WirelessSecurity::Wpa2Psk {
-                                        passphrase: state.new_psk.trim().to_string(),
+                                    match parse_wlan_vlan_id(&state.new_vlan) {
+                                        Ok(vid) => {
+                                            let sec = if state.new_psk.trim().is_empty() {
+                                                WirelessSecurity::Open
+                                            } else {
+                                                WirelessSecurity::Wpa2Psk {
+                                                    passphrase: state.new_psk.trim().to_string(),
+                                                }
+                                            };
+                                            ac.add_wlan(ssid.to_string(), vid, sec);
+                                            state.new_ssid.clear();
+                                            state.wlan_error.clear();
+                                            mutated = true;
+                                        }
+                                        Err(e) => {
+                                            state.wlan_error = e;
+                                        }
                                     }
-                                };
-                                ac.add_wlan(state.new_ssid.trim().to_string(), vid, sec);
-                                state.new_ssid.clear();
+                                }
                             }
                         });
+                        if !state.wlan_error.is_empty() {
+                            ui.colored_label(Color32::from_rgb(248, 113, 113), &state.wlan_error);
+                        }
                     }
                 }
                 MistSection::Clients => {
@@ -190,6 +214,7 @@ pub fn render_mist_ac_web(
             }
         });
     });
+    mutated
 }
 
 fn sle_badge(ui: &mut egui::Ui, title: &str, pct: &str, color: Color32) {

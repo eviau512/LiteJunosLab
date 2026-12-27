@@ -161,8 +161,24 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
     term
 }
 
+fn active_keys_ordered(node: &ConfigNode) -> Vec<String> {
+    node.ordered_children()
+        .into_iter()
+        .filter(|(_, c)| c.active)
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyEvalDecision {
+    Accept,
+    Reject,
+    NextPolicy,
+}
+
 pub struct PolicyEvalOutcome {
     pub accepted: bool,
+    pub decision: PolicyEvalDecision,
     pub local_pref: Option<u32>,
     pub metric: Option<u32>,
     pub next_hop_self: bool,
@@ -188,6 +204,7 @@ pub fn evaluate_export_policy_with_if(
     let Some(stmt) = opts.statements.get(policy_name) else {
         return PolicyEvalOutcome {
             accepted: false,
+            decision: PolicyEvalDecision::NextPolicy,
             local_pref: None,
             metric: None,
             next_hop_self: false,
@@ -243,6 +260,19 @@ pub fn evaluate_export_policy_with_if(
             continue;
         }
 
+        // An explicit rejecting term drops the route immediately without leaking its
+        // non-terminating `then` attributes to subsequent policies.
+        if term.accept == Some(false) {
+            return PolicyEvalOutcome {
+                accepted: false,
+                decision: PolicyEvalDecision::Reject,
+                local_pref: None,
+                metric: None,
+                next_hop_self: false,
+                load_balance_per_packet: false,
+            };
+        }
+
         matched_any = true;
         if term.local_pref.is_some() {
             local_pref = term.local_pref;
@@ -256,9 +286,10 @@ pub fn evaluate_export_policy_with_if(
         if term.load_balance_per_packet {
             load_balance_per_packet = true;
         }
-        if let Some(acc) = term.accept {
+        if term.accept == Some(true) {
             return PolicyEvalOutcome {
-                accepted: acc,
+                accepted: true,
+                decision: PolicyEvalDecision::Accept,
                 local_pref,
                 metric,
                 next_hop_self,
@@ -269,6 +300,7 @@ pub fn evaluate_export_policy_with_if(
 
     PolicyEvalOutcome {
         accepted: matched_any,
+        decision: PolicyEvalDecision::NextPolicy,
         local_pref,
         metric,
         next_hop_self,
@@ -330,70 +362,117 @@ pub fn parse_firewall_filters(active: &ConfigNode) -> BTreeMap<String, FirewallF
     v4
 }
 
+fn parse_fw_proto_token(tok: &str) -> Option<FirewallMatchProto> {
+    match tok.to_ascii_lowercase().as_str() {
+        "icmp" | "icmpv6" | "icmp6" | "1" | "58" => Some(FirewallMatchProto::Icmp),
+        "tcp" | "6" => Some(FirewallMatchProto::Tcp),
+        "udp" | "17" => Some(FirewallMatchProto::Udp),
+        _ => None,
+    }
+}
+
 fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallTerm {
     let mut source_address = None;
     let mut destination_address = None;
     let mut source_address_v6 = None;
     let mut destination_address_v6 = None;
+    let mut extra_source_addresses = Vec::new();
+    let mut extra_destination_addresses = Vec::new();
+    let mut extra_source_addresses_v6 = Vec::new();
+    let mut extra_destination_addresses_v6 = Vec::new();
     let mut protocol = FirewallMatchProto::Any;
+    let mut extra_protocols = Vec::new();
     let mut destination_port = None;
     let mut source_port = None;
+    let mut extra_destination_ports = Vec::new();
+    let mut extra_source_ports = Vec::new();
+    let mut ports = Vec::new();
     let mut action = FirewallActionKind::Accept;
     let mut count_name = None;
+    let mut next_term = false;
 
     if let Some(from) = tnode.children.get("from").filter(|n| n.active) {
-        if let Some(sa) = from
-            .children
-            .get("source-address")
-            .filter(|n| n.active)
-            .and_then(first_active_key)
-        {
-            if is_v6 {
-                source_address_v6 = sa.parse::<Ipv6Cidr>().ok();
-            } else {
-                source_address = sa.parse::<Ipv4Cidr>().ok();
+        if let Some(sa_node) = from.children.get("source-address").filter(|n| n.active) {
+            for sa in active_keys_ordered(sa_node) {
+                if is_v6 {
+                    if let Ok(cidr) = sa.parse::<Ipv6Cidr>() {
+                        if source_address_v6.is_none() {
+                            source_address_v6 = Some(cidr);
+                        } else {
+                            extra_source_addresses_v6.push(cidr);
+                        }
+                    }
+                } else if let Ok(cidr) = sa.parse::<Ipv4Cidr>() {
+                    if source_address.is_none() {
+                        source_address = Some(cidr);
+                    } else {
+                        extra_source_addresses.push(cidr);
+                    }
+                }
             }
         }
-        if let Some(da) = from
-            .children
-            .get("destination-address")
-            .filter(|n| n.active)
-            .and_then(first_active_key)
-        {
-            if is_v6 {
-                destination_address_v6 = da.parse::<Ipv6Cidr>().ok();
-            } else {
-                destination_address = da.parse::<Ipv4Cidr>().ok();
+        if let Some(da_node) = from.children.get("destination-address").filter(|n| n.active) {
+            for da in active_keys_ordered(da_node) {
+                if is_v6 {
+                    if let Ok(cidr) = da.parse::<Ipv6Cidr>() {
+                        if destination_address_v6.is_none() {
+                            destination_address_v6 = Some(cidr);
+                        } else {
+                            extra_destination_addresses_v6.push(cidr);
+                        }
+                    }
+                } else if let Ok(cidr) = da.parse::<Ipv4Cidr>() {
+                    if destination_address.is_none() {
+                        destination_address = Some(cidr);
+                    } else {
+                        extra_destination_addresses.push(cidr);
+                    }
+                }
             }
         }
-        if let Some(p) = from
-            .children
-            .get("protocol")
-            .filter(|n| n.active)
-            .and_then(first_active_key)
-        {
-            protocol = match p.as_str() {
-                "icmp" | "icmpv6" => FirewallMatchProto::Icmp,
-                "tcp" => FirewallMatchProto::Tcp,
-                "udp" => FirewallMatchProto::Udp,
-                _ => FirewallMatchProto::Any,
-            };
+        for proto_key in ["protocol", "next-header"] {
+            if let Some(pnode) = from.children.get(proto_key).filter(|n| n.active) {
+                for p in active_keys_ordered(pnode) {
+                    if let Some(mp) = parse_fw_proto_token(&p) {
+                        if protocol == FirewallMatchProto::Any {
+                            protocol = mp;
+                        } else if protocol != mp && !extra_protocols.contains(&mp) {
+                            extra_protocols.push(mp);
+                        }
+                    }
+                }
+            }
         }
-        if let Some(dp) = from
-            .children
-            .get("destination-port")
-            .filter(|n| n.active)
-            .and_then(first_active_key)
-        {
-            destination_port = parse_port_keyword(dp);
+        if let Some(dp_node) = from.children.get("destination-port").filter(|n| n.active) {
+            for dp in active_keys_ordered(dp_node) {
+                if let Some(p) = parse_port_keyword(&dp) {
+                    if destination_port.is_none() {
+                        destination_port = Some(p);
+                    } else if destination_port != Some(p) && !extra_destination_ports.contains(&p) {
+                        extra_destination_ports.push(p);
+                    }
+                }
+            }
         }
-        if let Some(sp) = from
-            .children
-            .get("source-port")
-            .filter(|n| n.active)
-            .and_then(first_active_key)
-        {
-            source_port = parse_port_keyword(sp);
+        if let Some(sp_node) = from.children.get("source-port").filter(|n| n.active) {
+            for sp in active_keys_ordered(sp_node) {
+                if let Some(p) = parse_port_keyword(&sp) {
+                    if source_port.is_none() {
+                        source_port = Some(p);
+                    } else if source_port != Some(p) && !extra_source_ports.contains(&p) {
+                        extra_source_ports.push(p);
+                    }
+                }
+            }
+        }
+        if let Some(port_node) = from.children.get("port").filter(|n| n.active) {
+            for pt in active_keys_ordered(port_node) {
+                if let Some(p) = parse_port_keyword(&pt) {
+                    if !ports.contains(&p) {
+                        ports.push(p);
+                    }
+                }
+            }
         }
     }
 
@@ -412,6 +491,13 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
             action = FirewallActionKind::Reject;
         } else if then.children.get("accept").is_some_and(|n| n.active) {
             action = FirewallActionKind::Accept;
+        } else if then
+            .children
+            .get("next")
+            .filter(|n| n.active)
+            .is_some_and(|n| n.children.get("term").is_some_and(|t| t.active))
+        {
+            next_term = true;
         }
     }
 
@@ -426,22 +512,71 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
         source_port,
         action,
         count_name,
+        extra_source_addresses,
+        extra_destination_addresses,
+        extra_source_addresses_v6,
+        extra_destination_addresses_v6,
+        extra_protocols,
+        extra_destination_ports,
+        extra_source_ports,
+        ports,
+        next_term,
     }
 }
 
 fn parse_port_keyword(tok: &str) -> Option<u16> {
     match tok.to_ascii_lowercase().as_str() {
+        "ftp" => Some(21),
         "ssh" => Some(22),
         "telnet" => Some(23),
         "smtp" => Some(25),
         "domain" | "dns" => Some(53),
+        "tftp" => Some(69),
         "http" => Some(80),
         "pop3" => Some(110),
+        "ntp" => Some(123),
         "snmp" => Some(161),
         "bgp" => Some(179),
         "https" => Some(443),
+        "syslog" => Some(514),
         other => other.parse::<u16>().ok(),
     }
+}
+
+fn term_matches_common(
+    term: &FirewallTerm,
+    proto: FirewallMatchProto,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+) -> bool {
+    if term.protocol != FirewallMatchProto::Any
+        && term.protocol != proto
+        && !term.extra_protocols.contains(&proto)
+    {
+        return false;
+    }
+    if let Some(sp) = term.source_port {
+        let matched = src_port == Some(sp)
+            || src_port.is_some_and(|p| term.extra_source_ports.contains(&p));
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(dp) = term.destination_port {
+        let matched = dst_port == Some(dp)
+            || dst_port.is_some_and(|p| term.extra_destination_ports.contains(&p));
+        if !matched {
+            return false;
+        }
+    }
+    if !term.ports.is_empty() {
+        let matched = src_port.is_some_and(|p| term.ports.contains(&p))
+            || dst_port.is_some_and(|p| term.ports.contains(&p));
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn evaluate_junos_firewall_v4(
@@ -455,30 +590,30 @@ pub fn evaluate_junos_firewall_v4(
 ) -> FirewallActionKind {
     for term in &filter.terms {
         if let Some(sa) = term.source_address {
-            if !sa.contains(src_ip) {
+            let matched = sa.contains(src_ip)
+                || term.extra_source_addresses.iter().any(|c| c.contains(src_ip));
+            if !matched {
                 continue;
             }
         }
         if let Some(da) = term.destination_address {
-            if !da.contains(dst_ip) {
+            let matched = da.contains(dst_ip)
+                || term
+                    .extra_destination_addresses
+                    .iter()
+                    .any(|c| c.contains(dst_ip));
+            if !matched {
                 continue;
             }
         }
-        if term.protocol != FirewallMatchProto::Any && term.protocol != proto {
+        if !term_matches_common(term, proto, src_port, dst_port) {
             continue;
-        }
-        if let Some(sp) = term.source_port {
-            if src_port != Some(sp) {
-                continue;
-            }
-        }
-        if let Some(dp) = term.destination_port {
-            if dst_port != Some(dp) {
-                continue;
-            }
         }
         if let Some(cname) = &term.count_name {
             *counters.entry(cname.clone()).or_insert(0) += 1;
+        }
+        if term.next_term {
+            continue;
         }
         return term.action;
     }
@@ -496,30 +631,33 @@ pub fn evaluate_junos_firewall_v6(
 ) -> FirewallActionKind {
     for term in &filter.terms {
         if let Some(sa) = term.source_address_v6 {
-            if !sa.contains(src_ip) {
+            let matched = sa.contains(src_ip)
+                || term
+                    .extra_source_addresses_v6
+                    .iter()
+                    .any(|c| c.contains(src_ip));
+            if !matched {
                 continue;
             }
         }
         if let Some(da) = term.destination_address_v6 {
-            if !da.contains(dst_ip) {
+            let matched = da.contains(dst_ip)
+                || term
+                    .extra_destination_addresses_v6
+                    .iter()
+                    .any(|c| c.contains(dst_ip));
+            if !matched {
                 continue;
             }
         }
-        if term.protocol != FirewallMatchProto::Any && term.protocol != proto {
+        if !term_matches_common(term, proto, src_port, dst_port) {
             continue;
-        }
-        if let Some(sp) = term.source_port {
-            if src_port != Some(sp) {
-                continue;
-            }
-        }
-        if let Some(dp) = term.destination_port {
-            if dst_port != Some(dp) {
-                continue;
-            }
         }
         if let Some(cname) = &term.count_name {
             *counters.entry(cname.clone()).or_insert(0) += 1;
+        }
+        if term.next_term {
+            continue;
         }
         return term.action;
     }

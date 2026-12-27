@@ -94,11 +94,8 @@ impl eframe::App for LabApp {
             } else if redo_hit {
                 self.redo();
             } else if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                if let Some(did) = self.selected_device.take() {
-                    self.push_undo_snapshot();
-                    self.topology.remove_device(did);
-                    self.cli_windows.remove(&did);
-                    self.pc_windows.remove(&did);
+                if let Some(did) = self.selected_device {
+                    self.delete_device(did);
                 } else if let Some(lid) = self.selected_link.take() {
                     self.push_undo_snapshot();
                     self.topology.disconnect(lid);
@@ -281,160 +278,7 @@ impl eframe::App for LabApp {
             .resizable(false)
             .exact_width(185.0)
             .show(ctx, |ui| {
-                ui.heading("Devices");
-                ui.label(RichText::new("Drag onto canvas or click").small().color(Color32::GRAY));
-                ui.separator();
-
-                type PaletteGroup = (&'static str, &'static [(&'static str, &'static str, PaletteItem)]);
-                let groups: [PaletteGroup; 5] = [
-                    (
-                        "Routers",
-                        &[(
-                            "Router",
-                            "vMX-Lite",
-                            PaletteItem {
-                                kind: DeviceKind::Router,
-                                os_mode: SwitchOsMode::Els,
-                            },
-                        )],
-                    ),
-                    (
-                        "Security",
-                        &[(
-                            "SRX Firewall",
-                            "SRX300 · Sec + L2/L3",
-                            PaletteItem {
-                                kind: DeviceKind::Srx,
-                                os_mode: SwitchOsMode::Els,
-                            },
-                        )],
-                    ),
-                    (
-                        "Switches",
-                        &[
-                            (
-                                "L2 Switch (ELS)",
-                                "EX-L2 · Modern ELS",
-                                PaletteItem {
-                                    kind: DeviceKind::L2Switch,
-                                    os_mode: SwitchOsMode::Els,
-                                },
-                            ),
-                            (
-                                "L2 Switch (Legacy)",
-                                "EX-L2 · Non-ELS",
-                                PaletteItem {
-                                    kind: DeviceKind::L2Switch,
-                                    os_mode: SwitchOsMode::Legacy,
-                                },
-                            ),
-                            (
-                                "L3 Switch (ELS)",
-                                "EX-L3 · Modern ELS",
-                                PaletteItem {
-                                    kind: DeviceKind::L3Switch,
-                                    os_mode: SwitchOsMode::Els,
-                                },
-                            ),
-                            (
-                                "L3 Switch (Legacy)",
-                                "EX-L3 · Non-ELS",
-                                PaletteItem {
-                                    kind: DeviceKind::L3Switch,
-                                    os_mode: SwitchOsMode::Legacy,
-                                },
-                            ),
-                        ],
-                    ),
-                    (
-                        "Wireless",
-                        &[
-                            (
-                                "WLC-Classic",
-                                "Local Enterprise AC",
-                                PaletteItem {
-                                    kind: DeviceKind::WlcClassic,
-                                    os_mode: SwitchOsMode::Els,
-                                },
-                            ),
-                            (
-                                "Mist-AC",
-                                "Cloud-Style AC",
-                                PaletteItem {
-                                    kind: DeviceKind::MistAc,
-                                    os_mode: SwitchOsMode::Els,
-                                },
-                            ),
-                            (
-                                "Wireless AP",
-                                "AP-Lite",
-                                PaletteItem {
-                                    kind: DeviceKind::WirelessAp,
-                                    os_mode: SwitchOsMode::Els,
-                                },
-                            ),
-                        ],
-                    ),
-                    (
-                        "End Devices",
-                        &[(
-                            "PC / Host",
-                            "Wired + Wi-Fi",
-                            PaletteItem {
-                                kind: DeviceKind::Pc,
-                                os_mode: SwitchOsMode::Els,
-                            },
-                        )],
-                    ),
-                ];
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (group_name, items) in groups {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(group_name).small().strong().color(Color32::GRAY));
-                            for &(title, subtitle, item) in items {
-                                let resp = ui
-                                    .dnd_drag_source(ui.id().with(("palette", title)), item, |ui| {
-                                        egui::Frame::new()
-                                            .fill(ui.visuals().widgets.inactive.bg_fill)
-                                            .corner_radius(6)
-                                            .inner_margin(6.0)
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(155.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.add(egui::Image::from_texture((
-                                                        self.icons
-                                                            .for_device_with_mode(item.kind, item.os_mode)
-                                                            .id(),
-                                                        egui::vec2(26.0, 26.0),
-                                                    )));
-                                                    ui.vertical(|ui| {
-                                                        ui.label(RichText::new(title).strong());
-                                                        ui.label(
-                                                            RichText::new(subtitle)
-                                                                .small()
-                                                                .color(Color32::GRAY),
-                                                        );
-                                                    });
-                                                });
-                                            });
-                                    })
-                                    .response;
-                                if resp.clicked() {
-                                    self.push_undo_snapshot();
-                                    let offset = (self.topology.devices.len() as f32) * 28.0;
-                                    let did = self.topology.add_device_with_mode(
-                                        item.kind,
-                                        item.os_mode,
-                                        [180.0 + offset, 180.0 + (offset % 120.0)],
-                                    );
-                                    self.selected_device = Some(did);
-                                }
-                            }
-                        }
-                    });
+                draw_sku_palette(ui, self);
             });
 
         // Right properties panel
@@ -513,7 +357,7 @@ impl eframe::App for LabApp {
                             egui::vec2(42.0, 42.0),
                         )));
                         ui.vertical(|ui| {
-                            ui.heading("LiteJunosLab v0.1.0");
+                            ui.heading(format!("LiteJunosLab v{}", env!("CARGO_PKG_VERSION")));
                             ui.label("Pure Safe Rust JNCIA/JNCIS Logical Network Simulator");
                         });
                     });
@@ -528,5 +372,400 @@ impl eframe::App for LabApp {
                 self.show_about = false;
             }
         }
+    }
+}
+
+fn draw_sku_palette(ui: &mut egui::Ui, app: &mut LabApp) {
+    ui.heading("Devices");
+    ui.label(
+        RichText::new("Drag onto canvas or click")
+            .small()
+            .color(Color32::GRAY),
+    );
+    ui.separator();
+
+    type PaletteGroup = (&'static str, &'static [(&'static str, &'static str, PaletteItem)]);
+    let groups: [PaletteGroup; 5] = [
+        (
+            "Routers",
+            &[(
+                "Router",
+                "vMX-Lite",
+                PaletteItem {
+                    kind: DeviceKind::Router,
+                    os_mode: SwitchOsMode::Els,
+                },
+            )],
+        ),
+        (
+            "Security",
+            &[(
+                "SRX Firewall",
+                "SRX300 · Sec + L2/L3",
+                PaletteItem {
+                    kind: DeviceKind::Srx,
+                    os_mode: SwitchOsMode::Els,
+                },
+            )],
+        ),
+        (
+            "Switches",
+            &[
+                (
+                    "L2 Switch (ELS)",
+                    "EX-L2 · Modern ELS",
+                    PaletteItem {
+                        kind: DeviceKind::L2Switch,
+                        os_mode: SwitchOsMode::Els,
+                    },
+                ),
+                (
+                    "L2 Switch (Legacy)",
+                    "EX-L2 · Non-ELS",
+                    PaletteItem {
+                        kind: DeviceKind::L2Switch,
+                        os_mode: SwitchOsMode::Legacy,
+                    },
+                ),
+                (
+                    "L3 Switch (ELS)",
+                    "EX-L3 · Modern ELS",
+                    PaletteItem {
+                        kind: DeviceKind::L3Switch,
+                        os_mode: SwitchOsMode::Els,
+                    },
+                ),
+                (
+                    "L3 Switch (Legacy)",
+                    "EX-L3 · Non-ELS",
+                    PaletteItem {
+                        kind: DeviceKind::L3Switch,
+                        os_mode: SwitchOsMode::Legacy,
+                    },
+                ),
+            ],
+        ),
+        (
+            "Wireless",
+            &[
+                (
+                    "WLC-Classic",
+                    "Local Enterprise AC",
+                    PaletteItem {
+                        kind: DeviceKind::WlcClassic,
+                        os_mode: SwitchOsMode::Els,
+                    },
+                ),
+                (
+                    "Mist-AC",
+                    "Cloud-Style AC",
+                    PaletteItem {
+                        kind: DeviceKind::MistAc,
+                        os_mode: SwitchOsMode::Els,
+                    },
+                ),
+                (
+                    "Wireless AP",
+                    "AP-Lite",
+                    PaletteItem {
+                        kind: DeviceKind::WirelessAp,
+                        os_mode: SwitchOsMode::Els,
+                    },
+                ),
+            ],
+        ),
+        (
+            "End Devices",
+            &[(
+                "PC / Host",
+                "Wired + Wi-Fi",
+                PaletteItem {
+                    kind: DeviceKind::Pc,
+                    os_mode: SwitchOsMode::Els,
+                },
+            )],
+        ),
+    ];
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (group_name, items) in groups {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(group_name)
+                        .small()
+                        .strong()
+                        .color(Color32::GRAY),
+                );
+                for &(title, subtitle, item) in items {
+                    let resp = draw_palette_card(ui, app, title, subtitle, item);
+                    if resp.clicked() {
+                        app.push_undo_snapshot();
+                        let offset = (app.topology.devices.len() as f32) * 28.0;
+                        let did = app.topology.add_device_with_mode(
+                            item.kind,
+                            item.os_mode,
+                            [180.0 + offset, 180.0 + (offset % 120.0)],
+                        );
+                        app.selected_device = Some(did);
+                        app.status_banner = format!("Added {}", item.kind.display_name());
+                    }
+                }
+            }
+        });
+}
+
+fn draw_palette_card_body(
+    ui: &mut egui::Ui,
+    icons: &icons::IconSet,
+    title: &str,
+    subtitle: &str,
+    item: PaletteItem,
+    fill: Color32,
+    stroke: egui::Stroke,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.style_mut().interaction.selectable_labels = false;
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(6)
+            .inner_margin(6.0)
+            .show(ui, |ui| {
+                ui.set_min_width(155.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::from_texture((
+                        icons.for_device_with_mode(item.kind, item.os_mode).id(),
+                        egui::vec2(26.0, 26.0),
+                    )));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(title).strong());
+                        ui.label(RichText::new(subtitle).small().color(Color32::GRAY));
+                    });
+                });
+            })
+            .response
+    })
+    .response
+}
+
+fn draw_palette_card(
+    ui: &mut egui::Ui,
+    app: &LabApp,
+    title: &str,
+    subtitle: &str,
+    item: PaletteItem,
+) -> egui::Response {
+    let card_id = egui::Id::new(("palette_card", title));
+    let is_being_dragged = ui.ctx().is_being_dragged(card_id);
+    if is_being_dragged {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        egui::DragAndDrop::set_payload(ui.ctx(), item);
+
+        // Paint dragged card into a tooltip layer and translate only its painted shapes so
+        // no hit-test WidgetRect sits under the pointer to occlude canvas drop targets.
+        let layer_id = egui::LayerId::new(egui::Order::Tooltip, card_id);
+        let resp = ui
+            .scope_builder(egui::UiBuilder::new().layer_id(layer_id), |ui| {
+                draw_palette_card_body(
+                    ui,
+                    &app.icons,
+                    title,
+                    subtitle,
+                    item,
+                    ui.visuals().widgets.hovered.bg_fill,
+                    ui.visuals().widgets.hovered.bg_stroke,
+                )
+            })
+            .inner;
+        if let Some(pointer_pos) = ui.ctx().pointer_interact_pos() {
+            let delta = pointer_pos - resp.rect.center();
+            ui.ctx().transform_layer_shapes(
+                layer_id,
+                egui::emath::TSTransform::from_translation(delta),
+            );
+        }
+        resp
+    } else {
+        let fill = ui.visuals().widgets.inactive.bg_fill;
+        let stroke = ui.visuals().widgets.inactive.bg_stroke;
+        let body_resp =
+            draw_palette_card_body(ui, &app.icons, title, subtitle, item, fill, stroke);
+        let resp = ui.interact(body_resp.rect, card_id, egui::Sense::click_and_drag());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            ui.painter().rect_stroke(
+                body_resp.rect,
+                6.0,
+                ui.visuals().widgets.hovered.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+
+    fn make_test_ctx_and_app() -> (egui::Context, LabApp) {
+        let ctx = egui::Context::default();
+        let mut app = LabApp::new(None, &ctx);
+        apply_theme(&ctx, app.theme);
+        app.reset_topology("Test".into(), junos_core::Topology::new(), "Test".into());
+        (ctx, app)
+    }
+
+    fn run_palette_and_canvas_frame(
+        ctx: &egui::Context,
+        app: &mut LabApp,
+        events: Vec<Event>,
+    ) -> (Option<Rect>, Rect) {
+        let mut srx_rect = None;
+        let mut canvas_rect = Rect::NOTHING;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::SidePanel::left("sku_palette")
+                .resizable(false)
+                .exact_width(185.0)
+                .show(ctx, |ui| {
+                    draw_sku_palette(ui, app);
+                    let srx_id = egui::Id::new(("palette_card", "SRX Firewall"));
+                    if let Some(wrect) = ctx.read_response(srx_id) {
+                        srx_rect = Some(wrect.rect);
+                    }
+                });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                canvas_rect = ui.available_rect_before_wrap();
+                canvas::draw_canvas(ui, app);
+            });
+        });
+        (srx_rect, canvas_rect)
+    }
+
+    #[test]
+    fn test_palette_click_adds_srx_from_card_center() {
+        let (ctx, mut app) = make_test_ctx_and_app();
+        // Frame 1: initial layout
+        let (srx_rect, _) = run_palette_and_canvas_frame(&ctx, &mut app, vec![]);
+        let card = srx_rect.expect("SRX Firewall palette card should be laid out");
+        let center = card.center();
+        assert_eq!(app.topology.devices.len(), 0);
+
+        // Frame 2: press at exact vertical center (inter-label gap)
+        run_palette_and_canvas_frame(
+            &ctx,
+            &mut app,
+            vec![
+                Event::PointerMoved(center),
+                Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+
+        // Frame 3: release at exact vertical center -> click adds SRX
+        run_palette_and_canvas_frame(
+            &ctx,
+            &mut app,
+            vec![Event::PointerButton {
+                pos: center,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+
+        assert_eq!(app.topology.devices.len(), 1);
+        let added = app.topology.devices.values().next().unwrap();
+        assert_eq!(added.kind, DeviceKind::Srx);
+        assert_eq!(app.selected_device, Some(added.id));
+    }
+
+    #[test]
+    fn test_palette_center_drag_sets_payload_and_drops_over_existing_canvas_node() {
+        let (ctx, mut app) = make_test_ctx_and_app();
+        // Place an existing Router node at world (300, 250)
+        let existing_id = app.topology.add_device(DeviceKind::Router, [300.0, 250.0]);
+        app.pan = Vec2::new(40.0, 40.0);
+        app.zoom = 1.0;
+
+        // Frame 1: initial layout
+        let (srx_rect, canvas_rect) = run_palette_and_canvas_frame(&ctx, &mut app, vec![]);
+        let card = srx_rect.expect("SRX Firewall palette card should be laid out");
+        let center = card.center();
+        let existing_node_screen = Pos2::new(
+            canvas_rect.left() + app.pan.x + 300.0 * app.zoom,
+            canvas_rect.top() + app.pan.y + 250.0 * app.zoom,
+        );
+
+        // Frame 2: press at card center (inter-label gap)
+        run_palette_and_canvas_frame(
+            &ctx,
+            &mut app,
+            vec![
+                Event::PointerMoved(center),
+                Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+
+        // Frame 3: drag past threshold onto canvas (over the existing node!)
+        run_palette_and_canvas_frame(
+            &ctx,
+            &mut app,
+            vec![Event::PointerMoved(existing_node_screen)],
+        );
+
+        // Verify PaletteItem DnD payload is active (not hijacked by label text selection)
+        let payload = egui::DragAndDrop::payload::<PaletteItem>(&ctx);
+        assert_eq!(
+            payload.as_deref().copied(),
+            Some(PaletteItem {
+                kind: DeviceKind::Srx,
+                os_mode: SwitchOsMode::Els,
+            })
+        );
+
+        // Frame 4: release directly on top of the existing canvas node
+        run_palette_and_canvas_frame(
+            &ctx,
+            &mut app,
+            vec![Event::PointerButton {
+                pos: existing_node_screen,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+
+        assert_eq!(
+            app.topology.devices.len(),
+            2,
+            "Dropping dragged SRX over existing canvas node must add the device"
+        );
+        let new_dev = app
+            .topology
+            .devices
+            .values()
+            .find(|d| d.id != existing_id)
+            .expect("new SRX device should exist");
+        assert_eq!(new_dev.kind, DeviceKind::Srx);
+        assert_eq!(app.selected_device, Some(new_dev.id));
+        assert!(egui::DragAndDrop::payload::<PaletteItem>(&ctx).is_none());
     }
 }

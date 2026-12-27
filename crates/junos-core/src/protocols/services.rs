@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
+use std::sync::{Mutex, OnceLock};
 
 use crate::junos::config_tree::apply_junos_config;
-use crate::model::Topology;
+use crate::model::{DeviceId, Topology};
 use crate::protocols::security::zone_if_matches;
 use crate::protocols::types::{NatKind, NatRule};
 
@@ -25,17 +27,20 @@ fn nat_zone_matches(
         if zone_if_matches(rz, ifn) {
             return true;
         }
-        if resolved_zone.is_some() && (rz.starts_with("ge-") || rz.starts_with("xe-") || rz.starts_with("et-")) {
-            return false;
-        }
-        if resolved_zone.is_some() {
-            return false;
-        }
-        if rz.starts_with("ge-") && ifn.starts_with("ge-") && !zone_if_matches(rz, ifn) {
-            return false;
-        }
     }
-    resolved_zone.is_none()
+    false
+}
+
+fn nat_src_matches(rule: &NatRule, src_ip: Ipv4Addr) -> bool {
+    rule.src_match.contains(src_ip)
+        || rule.extra_src_matches.iter().any(|c| c.contains(src_ip))
+}
+
+fn nat_dst_matches(rule: &NatRule, dst_ip: Ipv4Addr) -> bool {
+    let Some(dm) = rule.dst_match else {
+        return true;
+    };
+    dm.contains(dst_ip) || rule.extra_dst_matches.iter().any(|c| c.contains(dst_ip))
 }
 
 pub fn apply_source_nat(
@@ -50,11 +55,11 @@ pub fn apply_source_nat(
 }
 
 fn nat_addr_matches(rule: &NatRule, src_ip: Ipv4Addr, dst_ip: Option<Ipv4Addr>) -> bool {
-    if !rule.src_match.contains(src_ip) {
+    if !nat_src_matches(rule, src_ip) {
         return false;
     }
-    if let (Some(dm), Some(dip)) = (rule.dst_match, dst_ip) {
-        if !dm.contains(dip) {
+    if let Some(dip) = dst_ip {
+        if !nat_dst_matches(rule, dip) {
             return false;
         }
     }
@@ -136,14 +141,12 @@ pub fn apply_destination_nat(
             continue;
         }
         if let Some(sip) = src_ip {
-            if !r.src_match.contains(sip) {
+            if !nat_src_matches(r, sip) {
                 continue;
             }
         }
-        if let Some(dm) = r.dst_match {
-            if !dm.contains(dst_ip) {
-                continue;
-            }
+        if !nat_dst_matches(r, dst_ip) {
+            continue;
         }
         if let Some(dp) = r.dst_port {
             if dst_port != Some(dp) {
@@ -175,30 +178,52 @@ pub fn apply_destination_static_nat(
     None
 }
 
+fn commit_confirmed_frac_accum() -> &'static Mutex<BTreeMap<(usize, DeviceId), f32>> {
+    static ACC: OnceLock<Mutex<BTreeMap<(usize, DeviceId), f32>>> = OnceLock::new();
+    ACC.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 /// Ticks `commit confirmed` countdown timers across all Junos devices in the topology.
+/// Accumulates sub-second frame ticks per device so GUI render loops count down accurately.
 /// Returns human-readable notifications when an unconfirmed commit automatically rolls back.
 pub fn advance_commit_confirmed_timers(topo: &mut Topology, elapsed_secs: f32) -> Vec<String> {
-    if elapsed_secs <= 0.0 {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
         return Vec::new();
     }
-    let whole_secs = elapsed_secs.floor() as u32;
-    if whole_secs == 0 {
-        return Vec::new();
-    }
+    let topo_key = topo as *const Topology as usize;
     let mut rolled_back = Vec::new();
     let mut any_changed = false;
 
-    for dev in topo.devices.values_mut() {
+    let mut acc = commit_confirmed_frac_accum()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if acc.len() > 4096 {
+        acc.retain(|(tk, _), _| *tk == topo_key);
+    }
+
+    for (&did, dev) in topo.devices.iter_mut() {
         let Some(junos) = &mut dev.junos else {
+            acc.remove(&(topo_key, did));
             continue;
         };
         let Some(rem) = junos.commit_confirmed_remaining else {
+            acc.remove(&(topo_key, did));
             continue;
         };
+
+        let entry = acc.entry((topo_key, did)).or_insert(0.0);
+        *entry += elapsed_secs;
+        let whole_secs = entry.floor() as u32;
+        if whole_secs == 0 {
+            continue;
+        }
+        *entry -= whole_secs as f32;
+
         if rem > whole_secs {
             junos.commit_confirmed_remaining = Some(rem - whole_secs);
         } else {
             junos.commit_confirmed_remaining = None;
+            acc.remove(&(topo_key, did));
             if !junos.rollbacks.is_empty() {
                 let prev = junos.rollbacks.remove(0);
                 junos.active = prev.config.clone();
@@ -213,6 +238,7 @@ pub fn advance_commit_confirmed_timers(topo: &mut Topology, elapsed_secs: f32) -
             }
         }
     }
+    drop(acc);
 
     if any_changed {
         topo.recompute_link_states();

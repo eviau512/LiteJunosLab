@@ -444,7 +444,6 @@ pub fn operational_candidates(
                 }
                 if depth == 3 && matches_prefix(&s2, "ipsec") {
                     return vec![
-                        opt("[Enter]", "Clear all IPSec security associations"),
                         opt("security-associations", "Clear IPSec dynamic security associations"),
                         opt("statistics", "Clear IPSec statistics"),
                         opt("tunnel-events-statistics", "Clear IPSec tunnel event statistics"),
@@ -785,27 +784,12 @@ pub fn operational_candidates(
                 ];
             }
             let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            if depth == 2 && matches_prefix(&sub, "exclusive") {
-                return vec![
-                    opt("[Enter]", "Execute this command"),
-                    opt("batch", "Work in batch mode (commit happens in batch)"),
-                    opt("dynamic", "Work in dynamic database"),
-                    opt(
-                        "private",
-                        "Work in private database (other's changes do not show)",
-                    ),
-                ];
-            }
-            if depth == 2 && matches_prefix(&sub, "private") {
-                return vec![
-                    opt("[Enter]", "Execute this command"),
-                    opt(
-                        "exclusive",
-                        "Obtain exclusive lock (other users cannot make changes)",
-                    ),
-                ];
-            }
-            if depth == 2 && (matches_prefix(&sub, "batch") || matches_prefix(&sub, "dynamic")) {
+            if depth == 2
+                && (matches_prefix(&sub, "exclusive")
+                    || matches_prefix(&sub, "private")
+                    || matches_prefix(&sub, "batch")
+                    || matches_prefix(&sub, "dynamic"))
+            {
                 return vec![opt("[Enter]", "Execute this command")];
             }
             Vec::new()
@@ -859,7 +843,6 @@ fn show_candidates(
             v.extend([
                 opt("bgp", "Show Border Gateway Protocol information"),
                 opt("dhcp", "Show Dynamic Host Configuration Protocol information"),
-                opt("dot1x", "Show 802.1X information"),
                 opt("firewall", "Show firewall information"),
                 opt("ipv6", "Show IP version 6 information"),
                 opt("isis", "Show Intermediate System-to-Intermediate System information"),
@@ -993,17 +976,23 @@ fn show_candidates(
         );
         if let Some(flag) = scan.expecting_value_for {
             if flag == "protocol" {
-                return vec![
-                    opt("bgp", "Border Gateway Protocol"),
+                let mut v = vec![
                     opt("direct", "Directly connected networks"),
-                    opt("isis", "Intermediate System-to-Intermediate System"),
-                    opt("ldp", "Label Distribution Protocol"),
                     opt("local", "Local interface addresses"),
-                    opt("mpls", "Multiprotocol Label Switching"),
-                    opt("ospf", "Open Shortest Path First"),
-                    opt("rip", "Routing Information Protocol"),
                     opt("static", "Static routes"),
                 ];
+                if is_l3 {
+                    v.extend([
+                        opt("bgp", "Border Gateway Protocol"),
+                        opt("isis", "Intermediate System-to-Intermediate System"),
+                        opt("ldp", "Label Distribution Protocol"),
+                        opt("mpls", "Multiprotocol Label Switching"),
+                        opt("ospf", "Open Shortest Path First"),
+                        opt("rip", "Routing Information Protocol"),
+                    ]);
+                    v.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                return v;
             }
             if flag == "table" && is_l3 {
                 let mut v = vec![
@@ -1092,7 +1081,7 @@ fn show_candidates(
     if matches_prefix(&sub, "ipv6") && depth == 2 {
         return vec![opt("neighbors", "Show IPv6 neighbor cache information")];
     }
-    if matches_prefix(&sub, "dot1x") {
+    if matches_prefix(&sub, "dot1x") && is_switch {
         if depth == 2 {
             return vec![opt("interface", "Show 802.1X interface information")];
         }
@@ -1221,17 +1210,35 @@ fn show_candidates(
             return vec![opt("[Enter]", "Execute this command")];
         }
     }
-    if matches_prefix(&sub, "vrrp") && is_l3 && depth == 2 {
-        return vec![
-            opt("[Enter]", "Execute this command"),
-            opt("brief", "Display brief output"),
-            opt("detail", "Display detailed output"),
-            opt("extensive", "Display extensive output"),
-            opt("interface", "Display VRRP information for interface"),
-            opt("nsr", "Display VRRP NSR status"),
-            opt("summary", "Display summary output"),
-            opt("track", "Display VRRP tracking information"),
-        ];
+    if matches_prefix(&sub, "vrrp") && is_l3 {
+        if depth == 2 {
+            return vec![
+                opt("[Enter]", "Execute this command"),
+                opt("brief", "Display brief output"),
+                opt("detail", "Display detailed output"),
+                opt("extensive", "Display extensive output"),
+                opt("interface", "Display VRRP information for interface"),
+                opt("nsr", "Display VRRP NSR status"),
+                opt("summary", "Display summary output"),
+                opt("track", "Display VRRP tracking information"),
+            ];
+        }
+        let sub2 = tokens.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        if depth == 3 && matches_prefix(&sub2, "interface") {
+            return all_logical_and_phys_ifs(dev);
+        }
+        if depth == 4 && matches_prefix(&sub2, "interface") {
+            return vec![
+                opt("[Enter]", "Show VRRP information for interface"),
+                opt("brief", "Display brief output"),
+                opt("detail", "Display detailed output"),
+                opt("extensive", "Display extensive output"),
+                opt("summary", "Display summary output"),
+            ];
+        }
+        if depth == 3 {
+            return vec![opt("[Enter]", "Execute this command")];
+        }
     }
     if matches_prefix(&sub, "firewall") && is_l3 {
         if depth == 2 {
@@ -2689,14 +2696,14 @@ fn config_hierarchy_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Str
 
     match rel[0].to_ascii_lowercase().as_str() {
         "system" => system_candidates(rel),
-        "vlans" if is_switch => vlans_candidates(dev, rel, is_legacy),
+        "vlans" if is_switch => vlans_candidates(dev, rel, is_legacy, is_l3),
         "interfaces" => interfaces_candidates(dev, rel, is_switch, is_l3, is_legacy, is_els),
         "ethernet-switching-options" if is_legacy => eth_sw_opts_candidates(dev, rel),
         "switch-options" if is_els => switch_options_candidates(dev, rel),
         "protocols" => protocols_candidates(dev, rel, is_switch, is_l3),
         "chassis" => chassis_candidates(rel),
         "poe" if is_legacy => poe_candidates(dev, rel),
-        "routing-options" => routing_options_candidates(dev, rel),
+        "routing-options" => routing_options_candidates(dev, rel, is_l3),
         "firewall" if is_l3 => firewall_candidates(rel),
         "policy-options" if is_l3 => policy_options_candidates(dev, rel),
         "routing-instances" if is_l3 => routing_instances_candidates(dev, rel, is_switch, is_l3),
@@ -3042,7 +3049,12 @@ fn system_candidates(rel: &[String]) -> Vec<(String, String)> {
     }
 }
 
-fn vlans_candidates(dev: &Device, rel: &[String], is_legacy: bool) -> Vec<(String, String)> {
+fn vlans_candidates(
+    dev: &Device,
+    rel: &[String],
+    is_legacy: bool,
+    is_l3: bool,
+) -> Vec<(String, String)> {
     if rel.len() == 1 {
         let mut v: Vec<(String, String)> = dev
             .vlans
@@ -3060,12 +3072,14 @@ fn vlans_candidates(dev: &Device, rel: &[String], is_legacy: bool) -> Vec<(Strin
         if !is_legacy {
             opts.push(opt("vlan-id-list", "VLAN range '<low>-<high>'"));
         }
-        let desc = if is_legacy {
-            "Layer 3 interface for this VLAN (vlan.<unit>)"
-        } else {
-            "Layer 3 interface for this VLAN (irb.<unit>)"
-        };
-        opts.push(opt("l3-interface", desc));
+        if is_l3 {
+            let desc = if is_legacy {
+                "Layer 3 interface for this VLAN (vlan.<unit>)"
+            } else {
+                "Layer 3 interface for this VLAN (irb.<unit>)"
+            };
+            opts.push(opt("l3-interface", desc));
+        }
         if is_legacy {
             opts.push(opt("interface", "Name of interface that uses this VLAN"));
             opts.push(opt("no-mac-learning", "Disable MAC learning on this VLAN"));
@@ -3089,7 +3103,7 @@ fn vlans_candidates(dev: &Device, rel: &[String], is_legacy: bool) -> Vec<(Strin
                     .map(|i| opt(&format!("{}.0", i.name), "Logical interface unit"))
                     .collect();
             }
-            "l3-interface" => {
+            "l3-interface" if is_l3 => {
                 let prefix = if is_legacy { "vlan" } else { "irb" };
                 let mut v = Vec::new();
                 if let Some(vid) = dev
@@ -3125,7 +3139,7 @@ fn interfaces_candidates(
             .filter(|k| !k.contains('.'))
             .map(|k| opt(k, "Physical or logical interface"))
             .collect();
-        if is_switch {
+        if is_switch && is_l3 {
             if is_els {
                 ifs.push(opt("irb", "Integrated Routing and Bridging (ELS)"));
             } else {
@@ -3140,10 +3154,15 @@ fn interfaces_candidates(
     }
 
     let if_name = rel[1].as_str();
-    if (is_els && if_name == "vlan") || (is_legacy && if_name == "irb") {
+    if (!is_l3 && matches!(if_name, "irb" | "vlan" | "st0"))
+        || (!is_switch && matches!(if_name, "irb" | "vlan"))
+        || (if_name == "st0" && !matches!(dev.kind, DeviceKind::Router | DeviceKind::Srx))
+        || (is_els && if_name == "vlan")
+        || (is_legacy && if_name == "irb")
+    {
         return Vec::new();
     }
-    let is_svi = (is_els && if_name == "irb") || (is_legacy && if_name == "vlan");
+    let is_svi = is_switch && is_l3 && ((is_els && if_name == "irb") || (is_legacy && if_name == "vlan"));
 
     if rel.len() == 2 {
         let mut opts = vec![
@@ -3152,15 +3171,13 @@ fn interfaces_candidates(
             opt("mtu", "Maximum transmit packet size (256..9216)"),
             opt("unit", "Logical interface"),
         ];
-        if !is_svi && if_name != "lo0" && if_name != "me0" {
+        if !is_svi && if_name != "lo0" && if_name != "me0" && if_name != "st0" {
             opts.push(opt("ether-options", "Ethernet interface-specific options"));
-            if if_name != "st0" {
-                opts.push(opt("flexible-vlan-tagging", "Support 802.1Q flexible VLAN tagging"));
-                opts.push(opt("gigether-options", "Gigabit Ethernet interface options"));
-                opts.push(opt("mac", "Hardware MAC address"));
-                opts.push(opt("vlan-tagging", "802.1q VLAN tagging support"));
-            }
-            if is_els && if_name != "st0" {
+            opts.push(opt("flexible-vlan-tagging", "Support 802.1Q flexible VLAN tagging"));
+            opts.push(opt("gigether-options", "Gigabit Ethernet interface options"));
+            opts.push(opt("mac", "Hardware MAC address"));
+            opts.push(opt("vlan-tagging", "802.1q VLAN tagging support"));
+            if is_els {
                 opts.push(opt("native-vlan-id", "Native VLAN ID (ELS physical level)"));
             }
         }
@@ -3184,7 +3201,9 @@ fn interfaces_candidates(
                 v.push(opt("<1..4094>", "Native VLAN ID or name"));
                 return v;
             }
-            "ether-options" | "gigether-options" if !is_svi && if_name != "lo0" && if_name != "me0" => {
+            "ether-options" | "gigether-options"
+                if !is_svi && if_name != "lo0" && if_name != "me0" && if_name != "st0" =>
+            {
                 return vec![
                     opt("802.3ad", "IEEE 802.3ad link aggregation"),
                     opt("link-mode", "Link duplex"),
@@ -3210,7 +3229,13 @@ fn interfaces_candidates(
         }
     }
 
-    if rel.len() == 4 && (rel[2] == "ether-options" || rel[2] == "gigether-options") {
+    if rel.len() == 4
+        && (rel[2] == "ether-options" || rel[2] == "gigether-options")
+        && !is_svi
+        && if_name != "lo0"
+        && if_name != "me0"
+        && if_name != "st0"
+    {
         return match rel[3].as_str() {
             "speed" => vec![
                 opt("100m", "100 Mbps"),
@@ -3233,7 +3258,7 @@ fn interfaces_candidates(
             opt("disable", "Disable this logical unit"),
             opt("family", "Protocol family"),
         ];
-        if !is_svi && if_name != "lo0" {
+        if !is_svi && if_name != "lo0" && if_name != "st0" {
             opts.push(opt("arp-resp", "ARP response mode"));
             opts.push(opt("proxy-arp", "Enable proxy ARP on logical interface"));
         }
@@ -3252,7 +3277,7 @@ fn interfaces_candidates(
     if rel.len() == 5 {
         return match rel[4].as_str() {
             "description" => vec![opt("<description>", "Text description of logical unit")],
-            "arp-resp" if !is_svi && if_name != "lo0" => vec![
+            "arp-resp" if !is_svi && if_name != "lo0" && if_name != "st0" => vec![
                 opt("restricted", "Respond only if target IP is on same subnet"),
                 opt("unrestricted", "Respond to all ARP requests"),
             ],
@@ -3594,10 +3619,10 @@ fn protocols_candidates(
                 opt("rip", "RIP configuration"),
             ]);
         }
+        v.push(opt("lacp", "Link Aggregation Control Protocol configuration"));
         if is_switch {
             v.extend([
                 opt("dot1x", "802.1X options"),
-                opt("lacp", "Link Aggregation Control Protocol configuration"),
                 opt("mstp", "Multiple Spanning Tree Protocol options"),
                 opt("rstp", "Rapid Spanning Tree Protocol options"),
                 opt("stp", "Spanning Tree Protocol options"),
@@ -3721,7 +3746,7 @@ fn protocols_candidates(
                 };
             }
         }
-        "lacp" if is_switch => {
+        "lacp" => {
             if rel.len() == 2 {
                 return vec![opt("interface", "Interface LACP configuration")];
             }
@@ -4236,7 +4261,7 @@ fn routing_instances_candidates(
             vec![opt("<target:AS:VAL>", "Route target community")]
         }
         "protocols" => protocols_candidates(dev, &rel[2..], is_switch, is_l3),
-        "routing-options" => routing_options_candidates(dev, &rel[2..]),
+        "routing-options" => routing_options_candidates(dev, &rel[2..], is_l3),
         _ => Vec::new(),
     }
 }
@@ -5828,35 +5853,46 @@ fn poe_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
     Vec::new()
 }
 
-fn routing_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
+fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<(String, String)> {
     if rel.len() == 1 {
-        return vec![
-            opt("autonomous-system", "Local BGP autonomous system number"),
-            opt("forwarding-table", "Forwarding table options (ECMP export)"),
+        let mut opts = vec![
             opt("rib", "Routing table options (e.g. inet6.0)"),
-            opt("router-id", "Global router ID"),
             opt("static", "Static routes"),
         ];
+        if is_l3 {
+            opts.push(opt("autonomous-system", "Local BGP autonomous system number"));
+            opts.push(opt("forwarding-table", "Forwarding table options (ECMP export)"));
+            opts.push(opt("router-id", "Global router ID"));
+            opts.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        return opts;
     }
-    if rel.len() == 2 && rel[1] == "autonomous-system" {
+    if rel.len() == 2 && rel[1] == "autonomous-system" && is_l3 {
         return vec![opt("<1..4294967295>", "Autonomous system number")];
     }
-    if rel.len() == 2 && rel[1] == "router-id" {
+    if rel.len() == 2 && rel[1] == "router-id" && is_l3 {
         return vec![opt("<ip-address>", "Global router ID (IPv4 address)")];
     }
-    if rel.len() == 2 && rel[1] == "forwarding-table" {
+    if rel.len() == 2 && rel[1] == "forwarding-table" && is_l3 {
         return vec![opt("export", "Forwarding table export policy")];
     }
-    if rel.len() == 3 && rel[1] == "forwarding-table" && rel[2] == "export" {
+    if rel.len() == 3 && rel[1] == "forwarding-table" && rel[2] == "export" && is_l3 {
         return policy_name_options(dev);
     }
     if rel.len() == 2 && rel[1] == "rib" {
-        return vec![
+        let mut v = vec![
             opt("inet.0", "IPv4 unicast routing table"),
-            opt("inet.3", "MPLS ingress routing table"),
             opt("inet6.0", "IPv6 unicast routing table"),
-            opt("mpls.0", "MPLS switching table"),
         ];
+        if is_l3 {
+            v.push(opt("inet.3", "MPLS ingress routing table"));
+            v.push(opt("mpls.0", "MPLS switching table"));
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        return v;
+    }
+    if rel.len() >= 3 && rel[1] == "rib" && !is_l3 && !matches!(rel[2].as_str(), "inet.0" | "inet6.0") {
+        return Vec::new();
     }
     if rel.len() == 3 && rel[1] == "rib" {
         return vec![opt("static", "Static routes in this RIB")];
@@ -5925,7 +5961,9 @@ fn routing_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Stri
                 v.push(opt(k, "Next-hop tunnel interface"));
             }
         }
-        if !dev.interfaces.contains_key("st0.0") && dev.kind.is_l3_capable() {
+        if !dev.interfaces.contains_key("st0.0")
+            && matches!(dev.kind, DeviceKind::Router | DeviceKind::Srx)
+        {
             v.push(opt("st0.0", "Secure tunnel interface next-hop"));
         }
         return v;

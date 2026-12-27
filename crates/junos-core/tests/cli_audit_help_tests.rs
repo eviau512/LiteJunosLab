@@ -448,10 +448,10 @@ fn test_audit_p0_p1_p2_targeted_regressions() {
     let l2e_cfg = enter_cfg(&mut l2e_topo, &mut engine, l2e_id);
     let l2e_dev = &l2e_topo.devices[&l2e_id];
     assert!(keys(l2e_dev, &l2e_cfg, "set interfaces ge-0/0/0 ").contains(&"vlan-tagging".into()));
-    assert!(keys(l2e_dev, &l2e_cfg, "set vlans default ").contains(&"l3-interface".into()));
+    assert!(!keys(l2e_dev, &l2e_cfg, "set vlans default ").contains(&"l3-interface".into()));
     assert!(keys(l2e_dev, &l2e_cfg, "set vlans default ").contains(&"vlan-id-list".into()));
     assert!(keys(l2e_dev, &l2e_cfg, "set interfaces vlan ").is_empty());
-    assert!(keys(l2e_dev, &l2e_cfg, "set interfaces irb unit 10 family ").contains(&"inet".into()));
+    assert!(keys(l2e_dev, &l2e_cfg, "set interfaces irb unit 10 family ").is_empty());
     assert!(keys(l2e_dev, &l2e_cfg, "set interfaces lo0 unit 0 family ").contains(&"inet".into()));
     let me0_fam = keys(l2e_dev, &l2e_cfg, "set interfaces me0 unit 0 family ");
     assert!(me0_fam.contains(&"inet".into()) && !me0_fam.contains(&"ethernet-switching".into()), "{me0_fam:?}");
@@ -479,7 +479,7 @@ fn test_audit_p0_p1_p2_targeted_regressions() {
     assert!(!keys(l2l_dev, &l2l_cfg, "set vlans default ").contains(&"vlan-id-list".into()));
     assert!(keys(l2l_dev, &l2l_cfg, "set vlans default ").contains(&"vlan-range".into()));
     assert!(keys(l2l_dev, &l2l_cfg, "set interfaces irb ").is_empty());
-    assert!(keys(l2l_dev, &l2l_cfg, "set interfaces vlan unit 10 family ").contains(&"inet".into()));
+    assert!(keys(l2l_dev, &l2l_cfg, "set interfaces vlan unit 10 family ").is_empty());
 
     // --- L3Switch ELS ---
     let (_, mut l3e_topo, l3e_id) = profiles[3].clone();
@@ -487,4 +487,13 @@ fn test_audit_p0_p1_p2_targeted_regressions() {
     let l3e_dev = &l3e_topo.devices[&l3e_id];
     assert!(keys(l3e_dev, &l3e_cfg, "set interfaces ge-0/0/0 ").contains(&"vlan-tagging".into()));
     assert!(keys(l3e_dev, &l3e_cfg, "set interfaces vlan ").is_empty());
+    assert!(keys(l3e_dev, &l3e_cfg, "set vlans default ").contains(&"l3-interface".into()));
+    assert!(keys(l3e_dev, &l3e_cfg, "set interfaces irb unit 10 family ").contains(&"inet".into()));
+
+    // --- L3Switch Legacy ---
+    let (_, mut l3l_topo, l3l_id) = profiles[4].clone();
+    let l3l_cfg = enter_cfg(&mut l3l_topo, &mut engine, l3l_id);
+    let l3l_dev = &l3l_topo.devices[&l3l_id];
+    assert!(keys(l3l_dev, &l3l_cfg, "set vlans default ").contains(&"l3-interface".into()));
+    assert!(keys(l3l_dev, &l3l_cfg, "set interfaces vlan unit 10 family ").contains(&"inet".into()));
 }

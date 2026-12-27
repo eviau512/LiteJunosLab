@@ -98,120 +98,173 @@ impl ConfigNode {
     }
 
     pub fn is_path_or_descendant_protected(&self, path: &[String]) -> bool {
+        if path.iter().any(|t| t == "[") {
+            let expanded = Self::expand_bracket_paths(path);
+            return expanded
+                .iter()
+                .any(|p| self.is_path_or_descendant_protected_plain(p));
+        }
+        self.is_path_or_descendant_protected_plain(path)
+    }
+
+    fn is_path_or_descendant_protected_plain(&self, path: &[String]) -> bool {
         self.is_path_protected(path)
             || self
                 .get_path(path)
                 .is_some_and(Self::has_protected_descendant)
     }
 
-    fn is_single_value_parent(parent: &str) -> bool {
-        matches!(
-            parent,
+    pub(crate) fn expand_bracket_paths(tokens: &[String]) -> Vec<Vec<String>> {
+        let Some(open_idx) = tokens.iter().position(|t| t == "[") else {
+            return vec![tokens.to_vec()];
+        };
+        let end = Self::find_matching_bracket(tokens, open_idx);
+        let after_close = if end < tokens.len() { end + 1 } else { end };
+        let prefix = &tokens[..open_idx];
+        let suffixes = if after_close < tokens.len() {
+            Self::expand_bracket_paths(&tokens[after_close..])
+        } else {
+            vec![Vec::new()]
+        };
+        let mut out = Vec::new();
+        for elem in &tokens[open_idx + 1..end] {
+            if elem == "[" || elem == "]" {
+                continue;
+            }
+            for suf in &suffixes {
+                let mut v = Vec::with_capacity(prefix.len() + 1 + suf.len());
+                v.extend_from_slice(prefix);
+                v.push(elem.clone());
+                v.extend_from_slice(suf);
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn is_single_value_parent_at(path_to_parent: &[String]) -> bool {
+        let Some(parent) = path_to_parent.last().map(String::as_str) else {
+            return false;
+        };
+        let grandparent = path_to_parent
+            .len()
+            .checked_sub(2)
+            .map(|idx| path_to_parent[idx].as_str());
+        match parent {
+            "protocol" | "destination-port" | "source-port" => {
+                // Multi-value under firewall/policy `from` and security `match`
+                !matches!(grandparent, Some("from") | Some("match"))
+            }
+            "class" => {
+                // `system login user <name> class <role>` is single-value;
+                // `system login class <name>` is a multi-entry container of class definitions.
+                grandparent != Some("login")
+                    && path_to_parent.iter().any(|s| s == "user")
+            }
+            "router" => grandparent == Some("dhcp-attributes"),
+            "type" | "port" | "mode" => {
+                !matches!(grandparent, Some("from") | Some("match"))
+            }
             "host-name"
-                | "description"
-                | "vlan-id"
-                | "l3-interface"
-                | "interface-mode"
-                | "port-mode"
-                | "native-vlan-id"
-                | "preference"
-                | "bridge-priority"
-                | "hello-time"
-                | "max-age"
-                | "forward-delay"
-                | "advertisement-interval"
-                | "hold-multiplier"
-                | "domain-name"
-                | "time-zone"
-                | "device-count"
-                | "metric"
-                | "local-preference"
-                | "peer-as"
-                | "autonomous-system"
-                | "router-id"
-                | "virtual-address"
-                | "priority"
-                | "route-distinguisher"
-                | "802.3ad"
-                | "input"
-                | "output"
-                | "instance-type"
-                | "type"
-                | "mtu"
-                | "speed"
-                | "link-mode"
-                | "cluster"
-                | "cost"
-                | "configuration-name"
-                | "revision-level"
-                | "max-hops"
-                | "class"
-                | "uid"
-                | "full-name"
-                | "count"
-                | "low"
-                | "high"
-                | "router"
-                | "network"
-                | "local-address"
-                | "action"
-                | "packet-action"
-                | "default-policy"
-                | "screen"
-                | "ike-policy"
-                | "ipsec-policy"
-                | "bind-interface"
-                | "external-interface"
-                | "mode"
-                | "dh-group"
-                | "encryption-algorithm"
-                | "authentication-algorithm"
-                | "authentication-method"
-                | "lifetime-seconds"
-                | "protocol"
-                | "destination-port"
-                | "source-port"
-                | "inactivity-timeout"
-                | "icmp-type"
-                | "version"
-                | "port"
-                | "ttl"
-                | "loops"
-                | "load-balance"
-                | "local-as"
-        )
+            | "description"
+            | "vlan-id"
+            | "l3-interface"
+            | "interface-mode"
+            | "port-mode"
+            | "native-vlan-id"
+            | "preference"
+            | "bridge-priority"
+            | "hello-time"
+            | "max-age"
+            | "forward-delay"
+            | "advertisement-interval"
+            | "hold-multiplier"
+            | "domain-name"
+            | "time-zone"
+            | "device-count"
+            | "metric"
+            | "local-preference"
+            | "peer-as"
+            | "autonomous-system"
+            | "router-id"
+            | "virtual-address"
+            | "priority"
+            | "route-distinguisher"
+            | "802.3ad"
+            | "input"
+            | "output"
+            | "instance-type"
+            | "mtu"
+            | "speed"
+            | "link-mode"
+            | "cluster"
+            | "cost"
+            | "configuration-name"
+            | "revision-level"
+            | "max-hops"
+            | "uid"
+            | "full-name"
+            | "count"
+            | "low"
+            | "high"
+            | "network"
+            | "local-address"
+            | "action"
+            | "packet-action"
+            | "default-policy"
+            | "screen"
+            | "ike-policy"
+            | "ipsec-policy"
+            | "bind-interface"
+            | "external-interface"
+            | "dh-group"
+            | "encryption-algorithm"
+            | "authentication-algorithm"
+            | "authentication-method"
+            | "lifetime-seconds"
+            | "inactivity-timeout"
+            | "icmp-type"
+            | "version"
+            | "ttl"
+            | "loops"
+            | "load-balance"
+            | "local-as" => true,
+            _ => false,
+        }
     }
 
     fn split_attr_tail(
         prefix: &[String],
         tail: &[String],
-        attr_keys: &[&str],
+        attr_specs: &[(&str, usize)],
     ) -> Option<Vec<Vec<String>>> {
-        let mut slices: Vec<&[String]> = Vec::new();
-        let mut start: Option<usize> = None;
-        let mut bracket_depth = 0usize;
-        for (idx, tok) in tail.iter().enumerate() {
-            if tok == "[" {
-                bracket_depth += 1;
-                continue;
-            }
-            if tok == "]" {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                continue;
-            }
-            if bracket_depth == 0 && attr_keys.contains(&tok.as_str()) {
-                if let Some(prev) = start {
-                    if idx > prev {
-                        slices.push(&tail[prev..idx]);
-                    }
-                }
-                start = Some(idx);
-            }
+        if tail.is_empty() {
+            return None;
         }
-        if let Some(prev) = start {
-            if prev < tail.len() {
-                slices.push(&tail[prev..]);
+        let mut slices: Vec<&[String]> = Vec::new();
+        let mut idx = 0usize;
+        while idx < tail.len() {
+            let tok = tail[idx].as_str();
+            let &(_, arity) = attr_specs.iter().find(|(k, _)| *k == tok)?;
+            let start = idx;
+            idx += 1;
+            let mut vals_needed = arity;
+            // Special-case multi-token forms: `next term <name>` / `next policy`
+            if tok == "next" && idx < tail.len() {
+                vals_needed = if tail[idx] == "term" { 2 } else { 1 };
             }
+            for _ in 0..vals_needed {
+                if idx >= tail.len() {
+                    break;
+                }
+                if tail[idx] == "[" {
+                    let end = Self::find_matching_bracket(tail, idx);
+                    idx = if end < tail.len() { end + 1 } else { end };
+                } else {
+                    idx += 1;
+                }
+            }
+            slices.push(&tail[start..idx]);
         }
         if slices.len() >= 2 {
             Some(
@@ -287,14 +340,16 @@ impl ConfigNode {
                 &tokens[..=m_idx],
                 &tokens[m_idx + 1..],
                 &[
-                    "source-address",
-                    "destination-address",
-                    "application",
-                    "source-port",
-                    "destination-port",
-                    "protocol",
-                    "from-zone",
-                    "to-zone",
+                    ("source-address", 1),
+                    ("destination-address", 1),
+                    ("source-address-name", 1),
+                    ("destination-address-name", 1),
+                    ("application", 1),
+                    ("source-port", 1),
+                    ("destination-port", 1),
+                    ("protocol", 1),
+                    ("from-zone", 1),
+                    ("to-zone", 1),
                 ],
             ) {
                 return Some(parts);
@@ -315,15 +370,149 @@ impl ConfigNode {
                 &tokens[..prefix_end],
                 &tokens[prefix_end..],
                 &[
-                    "protocol",
-                    "destination-port",
-                    "source-port",
-                    "icmp-type",
-                    "icmp-code",
-                    "inactivity-timeout",
-                    "description",
+                    ("protocol", 1),
+                    ("destination-port", 1),
+                    ("source-port", 1),
+                    ("icmp-type", 1),
+                    ("icmp-code", 1),
+                    ("inactivity-timeout", 1),
+                    ("description", 1),
                 ],
             );
+        }
+        // vlans <name> vlan-id <id> l3-interface <svi> description <text> ...
+        if tokens.first().map(String::as_str) == Some("vlans") && tokens.len() > 3 {
+            if let Some(parts) = Self::split_attr_tail(
+                &tokens[..2],
+                &tokens[2..],
+                &[
+                    ("vlan-id", 1),
+                    ("l3-interface", 1),
+                    ("description", 1),
+                    ("vlan-id-list", 1),
+                    ("vlan-range", 1),
+                    ("interface", 1),
+                    ("no-mac-learning", 0),
+                ],
+            ) {
+                return Some(parts);
+            }
+        }
+        // firewall family <fam> filter <f> term <t> (from|then) ...
+        if tokens.len() > 8
+            && tokens[0] == "firewall"
+            && tokens[1] == "family"
+            && tokens[3] == "filter"
+            && tokens[5] == "term"
+        {
+            if tokens[7] == "from" {
+                if let Some(parts) = Self::split_attr_tail(
+                    &tokens[..8],
+                    &tokens[8..],
+                    &[
+                        ("source-address", 1),
+                        ("destination-address", 1),
+                        ("address", 1),
+                        ("protocol", 1),
+                        ("next-header", 1),
+                        ("source-port", 1),
+                        ("destination-port", 1),
+                        ("port", 1),
+                        ("icmp-type", 1),
+                        ("icmp-code", 1),
+                        ("dscp", 1),
+                        ("source-prefix-list", 1),
+                        ("destination-prefix-list", 1),
+                        ("prefix-list", 1),
+                        ("tcp-established", 0),
+                        ("tcp-initial", 0),
+                    ],
+                ) {
+                    return Some(parts);
+                }
+            } else if tokens[7] == "then" {
+                if let Some(parts) = Self::split_attr_tail(
+                    &tokens[..8],
+                    &tokens[8..],
+                    &[
+                        ("accept", 0),
+                        ("discard", 0),
+                        ("reject", 0),
+                        ("log", 0),
+                        ("syslog", 0),
+                        ("sample", 0),
+                        ("count", 1),
+                        ("policer", 1),
+                        ("routing-instance", 1),
+                        ("loss-priority", 1),
+                        ("forwarding-class", 1),
+                        ("dscp", 1),
+                        ("next", 1),
+                    ],
+                ) {
+                    return Some(parts);
+                }
+            }
+        }
+        // policy-options policy-statement <p> [term <t>] (from|then) ...
+        if tokens.first().map(String::as_str) == Some("policy-options")
+            && tokens.get(1).map(String::as_str) == Some("policy-statement")
+        {
+            let clause_idx = if tokens.get(3).map(String::as_str) == Some("term")
+                && tokens.len() > 6
+            {
+                Some(5)
+            } else if tokens.len() > 4 {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(cidx) = clause_idx {
+                if tokens[cidx] == "from" {
+                    if let Some(parts) = Self::split_attr_tail(
+                        &tokens[..=cidx],
+                        &tokens[cidx + 1..],
+                        &[
+                            ("protocol", 1),
+                            ("prefix-list", 1),
+                            ("neighbor", 1),
+                            ("community", 1),
+                            ("as-path", 1),
+                            ("interface", 1),
+                            ("instance", 1),
+                            ("rib", 1),
+                            ("family", 1),
+                            ("local-preference", 1),
+                            ("metric", 1),
+                            ("tag", 1),
+                            ("next-hop", 1),
+                        ],
+                    ) {
+                        return Some(parts);
+                    }
+                } else if tokens[cidx] == "then" {
+                    if let Some(parts) = Self::split_attr_tail(
+                        &tokens[..=cidx],
+                        &tokens[cidx + 1..],
+                        &[
+                            ("accept", 0),
+                            ("reject", 0),
+                            ("next-hop", 1),
+                            ("local-preference", 1),
+                            ("metric", 1),
+                            ("preference", 1),
+                            ("origin", 1),
+                            ("as-path-prepend", 1),
+                            ("tag", 1),
+                            ("load-balance", 1),
+                            ("community", 2),
+                            ("next", 1),
+                        ],
+                    ) {
+                        return Some(parts);
+                    }
+                }
+            }
         }
         None
     }
@@ -332,15 +521,20 @@ impl ConfigNode {
         if let Some(parts) = Self::split_compound_set_tokens(tokens) {
             return parts.iter().any(|p| self.would_clobber_protected(p));
         }
+        self.would_clobber_protected_with_prefix(&[], tokens)
+    }
+
+    fn would_clobber_protected_with_prefix(&self, prefix: &[String], tokens: &[String]) -> bool {
         if self.is_path_protected(tokens) {
             return true;
         }
         let mut cur = self;
+        let mut full_prefix = prefix.to_vec();
         for (i, tok) in tokens.iter().enumerate() {
             if tok == "[" {
                 let end = Self::find_matching_bracket(tokens, i);
                 let after_close = if end < tokens.len() { end + 1 } else { end };
-                let parent = if i > 0 { tokens[i - 1].as_str() } else { "" };
+                let parent = full_prefix.last().map(String::as_str).unwrap_or("");
                 for elem in &tokens[i + 1..end] {
                     if elem == "[" || elem == "]" {
                         continue;
@@ -362,7 +556,7 @@ impl ConfigNode {
                             }) {
                                 return true;
                             }
-                        } else if Self::is_single_value_parent(parent)
+                        } else if Self::is_single_value_parent_at(&full_prefix)
                             && cur.children.values().any(Self::has_protected_descendant)
                         {
                             return true;
@@ -372,17 +566,21 @@ impl ConfigNode {
                         if child.protected {
                             return true;
                         }
-                        if after_close < tokens.len()
-                            && child.would_clobber_protected(&tokens[after_close..])
-                        {
-                            return true;
+                        if after_close < tokens.len() {
+                            let mut next_pfx = full_prefix.clone();
+                            next_pfx.push(elem.clone());
+                            if child
+                                .would_clobber_protected_with_prefix(&next_pfx, &tokens[after_close..])
+                            {
+                                return true;
+                            }
                         }
                     }
                 }
                 return false;
             }
-            if i + 1 == tokens.len() && i > 0 {
-                let parent = tokens[i - 1].as_str();
+            if i + 1 == tokens.len() && !full_prefix.is_empty() {
+                let parent = full_prefix.last().map(String::as_str).unwrap_or("");
                 if matches!(parent, "mac-limit" | "interface-mac-limit")
                     && tok.parse::<u32>().is_ok()
                 {
@@ -401,7 +599,7 @@ impl ConfigNode {
                     {
                         return true;
                     }
-                } else if Self::is_single_value_parent(parent)
+                } else if Self::is_single_value_parent_at(&full_prefix)
                     && cur.children.values().any(Self::has_protected_descendant)
                 {
                     return true;
@@ -413,6 +611,7 @@ impl ConfigNode {
             if next.protected {
                 return true;
             }
+            full_prefix.push(tok.clone());
             cur = next;
         }
         false
@@ -428,12 +627,17 @@ impl ConfigNode {
             }
             return;
         }
+        self.set_with_prefix(&[], tokens);
+    }
+
+    fn set_with_prefix(&mut self, prefix: &[String], tokens: &[String]) {
         let mut cur = self;
+        let mut full_prefix = prefix.to_vec();
         for (i, tok) in tokens.iter().enumerate() {
             if tok == "[" {
                 let end = Self::find_matching_bracket(tokens, i);
                 let after_close = if end < tokens.len() { end + 1 } else { end };
-                let parent = if i > 0 { tokens[i - 1].as_str() } else { "" };
+                let parent = full_prefix.last().map(String::as_str).unwrap_or("");
                 for elem in &tokens[i + 1..end] {
                     if elem == "[" || elem == "]" {
                         continue;
@@ -450,7 +654,7 @@ impl ConfigNode {
                         } else if parent == "vrf-target" && elem != "import" && elem != "export" {
                             cur.children.retain(|k, _| k == "import" || k == "export");
                             cur.child_order.retain(|k| k == "import" || k == "export");
-                        } else if Self::is_single_value_parent(parent) {
+                        } else if Self::is_single_value_parent_at(&full_prefix) {
                             cur.children.clear();
                             cur.child_order.clear();
                         }
@@ -458,13 +662,15 @@ impl ConfigNode {
                     cur.ensure_child_order(elem);
                     let child = cur.children.entry(elem.clone()).or_default();
                     if after_close < tokens.len() {
-                        child.set(&tokens[after_close..]);
+                        let mut next_pfx = full_prefix.clone();
+                        next_pfx.push(elem.clone());
+                        child.set_with_prefix(&next_pfx, &tokens[after_close..]);
                     }
                 }
                 return;
             }
-            if i + 1 == tokens.len() && i > 0 {
-                let parent = tokens[i - 1].as_str();
+            if i + 1 == tokens.len() && !full_prefix.is_empty() {
+                let parent = full_prefix.last().map(String::as_str).unwrap_or("");
                 if matches!(parent, "mac-limit" | "interface-mac-limit")
                     && tok.parse::<u32>().is_ok()
                 {
@@ -475,12 +681,13 @@ impl ConfigNode {
                     // Only overwrite sibling direct targets so `import`/`export` subtrees survive.
                     cur.children.retain(|k, _| k == "import" || k == "export");
                     cur.child_order.retain(|k| k == "import" || k == "export");
-                } else if Self::is_single_value_parent(parent) {
+                } else if Self::is_single_value_parent_at(&full_prefix) {
                     cur.children.clear();
                     cur.child_order.clear();
                 }
             }
             cur.ensure_child_order(tok);
+            full_prefix.push(tok.clone());
             cur = cur.children.entry(tok.clone()).or_default();
         }
     }
@@ -488,6 +695,16 @@ impl ConfigNode {
     pub fn delete(&mut self, tokens: &[String]) -> bool {
         if tokens.is_empty() || self.is_path_or_descendant_protected(tokens) {
             return false;
+        }
+        if tokens.iter().any(|t| t == "[") {
+            let expanded = Self::expand_bracket_paths(tokens);
+            let mut removed_any = false;
+            for p in expanded {
+                if self.delete_inner(&p) {
+                    removed_any = true;
+                }
+            }
+            return removed_any;
         }
         self.delete_inner(tokens)
     }
@@ -619,7 +836,8 @@ impl ConfigNode {
             return Err(format!("error: statement '{prot_key}' is protected"));
         }
         let mut staged = sub.clone();
-        let count = staged.replace_pattern_recursive(old, new)?;
+        let parent_key = edit_path.last().map(String::as_str);
+        let count = staged.replace_pattern_recursive(old, new, parent_key)?;
         *sub = staged;
         Ok(count)
     }
@@ -650,24 +868,37 @@ impl ConfigNode {
         false
     }
 
-    fn replace_pattern_recursive(&mut self, old: &str, new: &str) -> Result<usize, String> {
+    fn replace_pattern_recursive(
+        &mut self,
+        old: &str,
+        new: &str,
+        parent_key: Option<&str>,
+    ) -> Result<usize, String> {
         let mut count = 0usize;
         let ordered_keys: Vec<String> = self
             .ordered_children()
             .into_iter()
             .map(|(k, _)| k.clone())
             .collect();
-        let mut new_children = BTreeMap::new();
+        let mut new_children: BTreeMap<String, ConfigNode> = BTreeMap::new();
         let mut new_order = Vec::new();
         for key in ordered_keys {
             let mut child = self.children.remove(&key).unwrap();
-            count += child.replace_pattern_recursive(old, new)?;
+            count += child.replace_pattern_recursive(old, new, Some(&key))?;
             let updated_key = if key.contains(old) {
                 count += 1;
                 key.replace(old, new)
             } else {
                 key
             };
+            if updated_key.is_empty() {
+                let allow_empty_desc = child.children.is_empty()
+                    && parent_key == Some("description")
+                    && !new_children.contains_key("");
+                if !allow_empty_desc {
+                    return Err("error: replace pattern would produce an empty key".into());
+                }
+            }
             if !new_order.iter().any(|k| k == &updated_key) {
                 new_order.push(updated_key.clone());
             }
@@ -727,6 +958,17 @@ impl ConfigNode {
     pub fn set_active(&mut self, path: &[String], active: bool) -> bool {
         if self.is_path_or_descendant_protected(path) {
             return false;
+        }
+        if path.iter().any(|t| t == "[") {
+            let expanded = Self::expand_bracket_paths(path);
+            let mut changed_any = false;
+            for p in expanded {
+                if let Some(node) = self.get_path_mut(&p) {
+                    node.active = active;
+                    changed_any = true;
+                }
+            }
+            return changed_any;
         }
         if let Some(node) = self.get_path_mut(path) {
             node.active = active;
@@ -1110,7 +1352,56 @@ impl JunosConfigState {
         } else {
             node
         };
-        Self::validate_effective_node(effective, os_mode, kind.supports_ethernet_switching())?;
+        if kind == DeviceKind::Router {
+            for forbidden in [
+                "vlans",
+                "switch-options",
+                "ethernet-switching-options",
+                "poe",
+            ] {
+                if effective.children.get(forbidden).is_some_and(|n| n.active) {
+                    return Err(format!(
+                        "error: '{forbidden}' is not supported on Router"
+                    ));
+                }
+            }
+            if let Some(ifs) = effective.children.get("interfaces").filter(|n| n.active) {
+                for svi in ["irb", "vlan"] {
+                    if ifs.children.get(svi).is_some_and(|n| n.active) {
+                        return Err(format!(
+                            "error: Layer-2/SVI interface '{svi}' is not supported on Router"
+                        ));
+                    }
+                }
+                for (if_name, if_node) in ifs.ordered_children() {
+                    if !if_node.active {
+                        continue;
+                    }
+                    if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
+                        for (uid, u_node) in units.ordered_children() {
+                            if u_node.active
+                                && u_node
+                                    .get_path(&["family".into(), "ethernet-switching".into()])
+                                    .is_some_and(|n| n.active)
+                            {
+                                return Err(format!(
+                                    "error: 'family ethernet-switching' on {if_name}.{uid} is not supported on Router"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(protos) = effective.children.get("protocols").filter(|n| n.active) {
+                for p in ["rstp", "stp", "mstp", "vstp", "dot1x"] {
+                    if protos.children.get(p).is_some_and(|n| n.active) {
+                        return Err(format!(
+                            "error: 'protocols {p}' is not supported on Router"
+                        ));
+                    }
+                }
+            }
+        }
         if kind == DeviceKind::L2Switch {
             if let Some(ifs) = effective.children.get("interfaces").filter(|n| n.active) {
                 for svi in ["irb", "vlan"] {
@@ -1119,6 +1410,11 @@ impl JunosConfigState {
                             "error: Layer-3 SVI '{svi}' is not supported on L2Switch"
                         ));
                     }
+                }
+                if ifs.children.get("st0").is_some_and(|n| n.active) {
+                    return Err(
+                        "error: tunnel interface 'st0' is not supported on L2Switch".into(),
+                    );
                 }
             }
             if let Some(vlans) = effective.children.get("vlans").filter(|n| n.active) {
@@ -1132,8 +1428,46 @@ impl JunosConfigState {
                     }
                 }
             }
+            for forbidden in [
+                "security",
+                "routing-instances",
+                "firewall",
+                "policy-options",
+                "applications",
+                "access",
+                "forwarding-options",
+            ] {
+                if effective.children.get(forbidden).is_some_and(|n| n.active) {
+                    return Err(format!(
+                        "error: '{forbidden}' is not supported on L2Switch"
+                    ));
+                }
+            }
+            if let Some(protos) = effective.children.get("protocols").filter(|n| n.active) {
+                for p in ["bgp", "ospf", "isis", "rip", "ldp", "mpls"] {
+                    if protos.children.get(p).is_some_and(|n| n.active) {
+                        return Err(format!(
+                            "error: 'protocols {p}' is not supported on L2Switch"
+                        ));
+                    }
+                }
+            }
         }
-        Ok(())
+        if kind == DeviceKind::L3Switch {
+            if let Some(ifs) = effective.children.get("interfaces").filter(|n| n.active) {
+                if ifs.children.get("st0").is_some_and(|n| n.active) {
+                    return Err(
+                        "error: tunnel interface 'st0' is not supported on L3Switch".into(),
+                    );
+                }
+            }
+        }
+        Self::validate_effective_node_for_kind(
+            effective,
+            os_mode,
+            Some(kind),
+            kind.supports_ethernet_switching(),
+        )
     }
 
     pub fn validate_node(
@@ -1150,12 +1484,13 @@ impl JunosConfigState {
         } else {
             node
         };
-        Self::validate_effective_node(effective, os_mode, is_switch)
+        Self::validate_effective_node_for_kind(effective, os_mode, None, is_switch)
     }
 
-    fn validate_effective_node(
+    fn validate_effective_node_for_kind(
         node: &ConfigNode,
         os_mode: SwitchOsMode,
+        kind: Option<DeviceKind>,
         is_switch: bool,
     ) -> Result<(), String> {
         if is_switch {
@@ -1346,7 +1681,7 @@ impl JunosConfigState {
                 }
             }
         }
-        validate_active_semantics(node, is_switch)
+        validate_active_semantics(node, kind, is_switch)
     }
 
     pub fn commit_check(&self, os_mode: SwitchOsMode, is_switch: bool) -> Result<String, String> {
@@ -1573,7 +1908,7 @@ pub fn apply_junos_config(device: &mut Device) {
         iface.link_mode = None;
         iface.poe_disabled = false;
         iface.proxy_arp = false;
-        iface.port_mode = if device.kind.is_switch() {
+        iface.port_mode = if device.kind.is_switch() && iface.name != "lo0" {
             SwitchPortMode::Access { vlan_id: 1 }
         } else {
             SwitchPortMode::Routed
@@ -1735,7 +2070,14 @@ pub fn apply_junos_config(device: &mut Device) {
 
             // SVI: irb unit X (ELS) or vlan unit X (Legacy) or st0 tunnel unit X
             if if_name == "irb" || if_name == "vlan" || if_name == "st0" {
-                if device.kind == DeviceKind::L2Switch && (if_name == "irb" || if_name == "vlan") {
+                if (if_name == "irb" || if_name == "vlan")
+                    && (!device.kind.supports_ethernet_switching()
+                        || device.kind == DeviceKind::L2Switch)
+                {
+                    continue;
+                }
+                if if_name == "st0" && !matches!(device.kind, DeviceKind::Router | DeviceKind::Srx)
+                {
                     continue;
                 }
                 if let Some(unit_node) = if_node.children.get("unit").filter(|n| n.active) {
@@ -1886,9 +2228,6 @@ pub fn apply_junos_config(device: &mut Device) {
                             .and_then(first_active_key)
                         {
                             iface.unit_description = desc.clone();
-                            if iface.description.is_empty() {
-                                iface.description = desc.clone();
-                            }
                         }
                         if has_vlan_tagging {
                             if let Some(v) = explicit_vid {
@@ -2207,12 +2546,14 @@ pub fn apply_junos_config(device: &mut Device) {
     let prev_sessions = std::mem::take(&mut device.security.flow_sessions);
     let prev_next_sid = device.security.next_session_id;
     let prev_dnat_rev = std::mem::take(&mut device.security.dnat_reverse);
+    let prev_dnat_rev_proto = std::mem::take(&mut device.security.dnat_reverse_proto);
     let prev_logs = std::mem::take(&mut device.security.security_logs);
     let mut new_sec = parse_security_state(active);
     new_sec.nat_pools = nat_pools;
     new_sec.flow_sessions = prev_sessions;
     new_sec.next_session_id = prev_next_sid;
     new_sec.dnat_reverse = prev_dnat_rev;
+    new_sec.dnat_reverse_proto = prev_dnat_rev_proto;
     new_sec.security_logs = prev_logs;
     // Ensure st0.<n> interfaces bound to IPsec VPNs exist even if not declared under [edit interfaces]
     for vpn in new_sec.ipsec_vpns.values() {
@@ -3329,14 +3670,31 @@ fn migrate_config_tree(node: &ConfigNode, target: SwitchOsMode, path: &[String])
     out
 }
 
-fn is_valid_interface_name(if_name: &str, is_switch: bool) -> bool {
-    if matches!(if_name, "lo0" | "irb" | "vlan" | "st0") {
+fn is_valid_interface_name_for_kind(
+    if_name: &str,
+    kind: Option<DeviceKind>,
+    is_switch: bool,
+) -> bool {
+    if if_name == "lo0" {
         return true;
     }
+    if matches!(if_name, "irb" | "vlan") {
+        return match kind {
+            Some(k) => k.supports_ethernet_switching() && k != DeviceKind::L2Switch,
+            None => is_switch,
+        };
+    }
+    if if_name == "st0" {
+        return match kind {
+            Some(k) => matches!(k, DeviceKind::Router | DeviceKind::Srx),
+            None => true,
+        };
+    }
+    let has_8_ports = kind.map_or(is_switch, |k| k.supports_ethernet_switching());
     if let Some(p) = if_name.strip_prefix("ge-0/0/") {
         return p
             .parse::<u8>()
-            .is_ok_and(|n| if is_switch { n <= 7 } else { n <= 5 });
+            .is_ok_and(|n| if has_8_ports { n <= 7 } else { n <= 5 });
     }
     if let Some(idx) = if_name.strip_prefix("ae") {
         return !idx.is_empty()
@@ -3474,7 +3832,11 @@ fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> 
     Ok(())
 }
 
-fn validate_active_semantics(root: &ConfigNode, is_switch: bool) -> Result<(), String> {
+fn validate_active_semantics(
+    root: &ConfigNode,
+    kind: Option<DeviceKind>,
+    is_switch: bool,
+) -> Result<(), String> {
     // 0. Validate chassis aggregated-devices ethernet device-count
     let ae_device_count = if let Some(dc_s) = root
         .get_path(&[
@@ -3598,6 +3960,19 @@ fn validate_active_semantics(root: &ConfigNode, is_switch: bool) -> Result<(), S
                     ));
                 }
             }
+            if let Some(v_ifs) = vnode.children.get("interface").filter(|n| n.active) {
+                for (if_spec, cnode) in v_ifs.ordered_children() {
+                    if !cnode.active {
+                        continue;
+                    }
+                    let base = if_spec.split('.').next().unwrap_or(if_spec);
+                    if !is_valid_interface_name_for_kind(base, kind, is_switch) {
+                        return Err(format!(
+                            "error: interface '{if_spec}' referenced under vlans {vname} does not exist on this device"
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -3661,7 +4036,7 @@ fn validate_active_semantics(root: &ConfigNode, is_switch: bool) -> Result<(), S
             if !if_node.active {
                 continue;
             }
-            if !is_valid_interface_name(if_name, is_switch) {
+            if !is_valid_interface_name_for_kind(if_name, kind, is_switch) {
                 return Err(format!(
                     "error: interface '{if_name}' does not exist on this device"
                 ));
@@ -3983,11 +4358,49 @@ fn validate_active_semantics(root: &ConfigNode, is_switch: bool) -> Result<(), S
                     ));
                 }
             }
+            if let Some(ri_ifs) = rnode.children.get("interface").filter(|n| n.active) {
+                for (if_spec, cnode) in ri_ifs.ordered_children() {
+                    if !cnode.active {
+                        continue;
+                    }
+                    let base = if_spec.split('.').next().unwrap_or(if_spec);
+                    if !is_valid_interface_name_for_kind(base, kind, is_switch) {
+                        return Err(format!(
+                            "error: interface '{if_spec}' in routing-instance '{rname}' does not exist on this device"
+                        ));
+                    }
+                }
+            }
             if let Some(st) = rnode
                 .get_path(&["routing-options".into(), "static".into()])
                 .filter(|n| n.active)
             {
                 validate_static_routes_v4(st, root, &format!(" in routing-instance '{rname}'"))?;
+            }
+        }
+    }
+
+    // 3c. Validate security zones interface references
+    if let Some(zones) = root
+        .get_path(&["security".into(), "zones".into(), "security-zone".into()])
+        .filter(|n| n.active)
+    {
+        for (zname, znode) in zones.ordered_children() {
+            if !znode.active {
+                continue;
+            }
+            if let Some(z_ifs) = znode.children.get("interfaces").filter(|n| n.active) {
+                for (if_spec, cnode) in z_ifs.ordered_children() {
+                    if !cnode.active {
+                        continue;
+                    }
+                    let base = if_spec.split('.').next().unwrap_or(if_spec);
+                    if !is_valid_interface_name_for_kind(base, kind, is_switch) {
+                        return Err(format!(
+                            "error: interface '{if_spec}' in security-zone '{zname}' does not exist on this device"
+                        ));
+                    }
+                }
             }
         }
     }

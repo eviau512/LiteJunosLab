@@ -2314,11 +2314,11 @@ fn test_configure_shared_exclusive_private_modes_and_op_help() {
     );
     assert_eq!(
         keys_for("configure exclusive ", &s1),
-        vec!["[Enter]", "batch", "dynamic", "private"]
+        vec!["[Enter]"]
     );
     assert_eq!(
         keys_for("configure private ", &s1),
-        vec!["[Enter]", "exclusive"]
+        vec!["[Enter]"]
     );
     assert_eq!(
         keys_for("edit ", &s1),

@@ -359,6 +359,7 @@ impl PcWindowState {
             self.wlan_ipv6_buf = h.wlan_ipv6.map(|c| c.to_string()).unwrap_or_default();
             self.ipv6_buf = h.eth0_ipv6.map(|c| c.to_string()).unwrap_or_default();
             self.ipv6_gw_buf = h.ipv6_gateway.map(|g| g.to_string()).unwrap_or_default();
+            self.ipv6_dns_buf = h.ipv6_dns.map(|d| d.to_string()).unwrap_or_default();
         }
     }
 }
@@ -446,7 +447,8 @@ pub fn show_pc_window(
                     terminal_apps::draw_telnet_ssh_client(ui, dev_id, win, topo, engine)
                 }
                 PcApp::WebBrowser => {
-                    productivity_apps::draw_web_browser(ui, dev_id, win, topo, engine)
+                    remote_mutated =
+                        productivity_apps::draw_web_browser(ui, dev_id, win, topo, engine);
                 }
                 PcApp::TextEditor => productivity_apps::draw_text_editor(ui, dev_id, win, topo),
                 PcApp::Email => productivity_apps::draw_email_client(ui, dev_id, win, topo, engine),

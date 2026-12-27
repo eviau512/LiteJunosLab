@@ -2,14 +2,47 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
 
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [string]$FailureMessage = "Command failed"
+    )
+    # PowerShell 5.1 treats native stderr output as a terminating NativeCommandError when
+    # $ErrorActionPreference is "Stop" and output is captured/redirected.
+    $PrevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $FilePath @ArgumentList 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                Write-Host $_.ToString()
+            } else {
+                Write-Host $_
+            }
+        }
+        $ExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PrevPref
+    }
+    if ($ExitCode -ne 0) {
+        throw "$FailureMessage (exit code $ExitCode)"
+    }
+}
+
 try {
-    Write-Host "[1/4] Running workspace tests..." -ForegroundColor Cyan
-    cargo test --workspace
-    if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+    $CargoToml = Get-Content -Raw "$Root\Cargo.toml"
+    if ($CargoToml -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+        $AppVersion = $Matches[1]
+    } else {
+        throw "Could not determine workspace version from Cargo.toml"
+    }
+
+    Write-Host "[1/4] Running workspace tests (v$AppVersion)..." -ForegroundColor Cyan
+    Invoke-NativeCommand -FilePath "cargo" -ArgumentList @("test", "--workspace") -FailureMessage "cargo test failed"
 
     Write-Host "[2/4] Building release binary (single-file portable)..." -ForegroundColor Cyan
-    cargo build --release -p junos-gui
-    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+    Invoke-NativeCommand -FilePath "cargo" -ArgumentList @("build", "--release", "-p", "junos-gui") -FailureMessage "cargo build --release failed"
 
     New-Item -ItemType Directory -Force -Path "$Root\dist" | Out-Null
     $ExeSrc = "$Root\target\release\LiteJunosLab.exe"
@@ -34,22 +67,25 @@ try {
         if ($IsccCmd) { $Iscc = $IsccCmd.Source }
     }
 
+    $SetupDst = "$Root\dist\LiteJunosLab-Setup.exe"
     if ($Iscc) {
-        # Inno Setup 7 outputs compiler warnings to stderr; do not let PowerShell 5.1 treat native stderr as terminating.
-        $PrevPref = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            & $Iscc "$Root\installer\LiteJunosLab.iss" 2>&1 | ForEach-Object { Write-Host $_ }
-            $IsccExit = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $PrevPref
+        if (Test-Path $SetupDst) {
+            Remove-Item -Force $SetupDst
         }
-        if ($IsccExit -ne 0) { throw "ISCC failed with exit code $IsccExit" }
-        Write-Host "All-Users Installer ready: $Root\dist\LiteJunosLab-Setup.exe" -ForegroundColor Green
+        Invoke-NativeCommand `
+            -FilePath $Iscc `
+            -ArgumentList @("/DMyAppVersion=$AppVersion", "$Root\installer\LiteJunosLab.iss") `
+            -FailureMessage "ISCC failed"
+        Write-Host "All-Users Installer ready: $SetupDst (v$AppVersion)" -ForegroundColor Green
     } else {
+        if (Test-Path $SetupDst) {
+            Remove-Item -Force $SetupDst
+            Write-Host "Removed stale installer artifact: $SetupDst" -ForegroundColor Yellow
+        }
         Write-Host "Inno Setup 7/6 not found. To build LiteJunosLab-Setup.exe, install it with:" -ForegroundColor Yellow
         Write-Host "  winget install JRSoftware.InnoSetup" -ForegroundColor Yellow
         Write-Host "Then re-run: powershell -ExecutionPolicy Bypass -File installer\build-release.ps1" -ForegroundColor Yellow
+        exit 1
     }
 } finally {
     Pop-Location

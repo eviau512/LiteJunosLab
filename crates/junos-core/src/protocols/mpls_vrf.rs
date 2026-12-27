@@ -29,13 +29,19 @@ pub fn recompute_vrrp(topo: &mut Topology) {
     let mut down_groups: Vec<(DeviceId, String, u8)> = Vec::new();
     for (&did, dev) in &topo.devices {
         for v in &dev.vrrp_groups {
-            let local_ip = dev
-                .interfaces
-                .get(&v.interface)
-                .filter(|i| i.is_up())
-                .and_then(|i| i.ipv4.first())
-                .map(|c| c.addr)
-                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+            let vrrp_allowed = dev
+                .security
+                .allows_host_inbound_protocol(&v.interface, "vrrp");
+            let local_ip = if vrrp_allowed {
+                dev.interfaces
+                    .get(&v.interface)
+                    .filter(|i| i.is_up())
+                    .and_then(|i| i.ipv4.iter().find(|c| c.contains(v.virtual_ip)))
+                    .map(|c| c.addr)
+                    .unwrap_or(Ipv4Addr::UNSPECIFIED)
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            };
             if local_ip != Ipv4Addr::UNSPECIFIED {
                 all_groups.push((
                     did,
@@ -82,13 +88,26 @@ pub fn recompute_vrrp(topo: &mut Topology) {
     for &(did, ref ifn, gid, vip, prio, local_ip) in &all_groups {
         let peers = discover_l2_peers_v4(topo, did, ifn);
         let mut best = (prio, local_ip, did);
-        for (pid, pif, pip) in peers {
-            if let Some(pv) = topo.devices[&pid]
+        for (pid, pif, _) in peers {
+            let pdev = &topo.devices[&pid];
+            if !pdev.security.allows_host_inbound_protocol(&pif, "vrrp") {
+                continue;
+            }
+            let Some(peer_owning_ip) = pdev
+                .interfaces
+                .get(&pif)
+                .filter(|i| i.is_up())
+                .and_then(|i| i.ipv4.iter().find(|c| c.contains(vip)))
+                .map(|c| c.addr)
+            else {
+                continue;
+            };
+            if let Some(pv) = pdev
                 .vrrp_groups
                 .iter()
                 .find(|g| g.interface == pif && g.group_id == gid && g.virtual_ip == vip)
             {
-                let cand = (pv.priority, pip, pid);
+                let cand = (pv.priority, peer_owning_ip, pid);
                 if (cand.0, cand.1) > (best.0, best.1) {
                     best = cand;
                 }
@@ -255,20 +274,39 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
     }
     let ldp_nodes: BTreeSet<DeviceId> = ldp_cfgs.keys().copied().collect();
 
-    // Build MPLS/LDP adjacency graph only across interfaces enabled under both MPLS & LDP
+    // Build MPLS/LDP adjacency graph across up physical, LAG (`ae*`), sub-interface, and SVI interfaces
+    // enabled under both MPLS & LDP (honoring SRX `host-inbound-traffic protocols ldp`).
     let mut adj: BTreeMap<DeviceId, Vec<(String, DeviceId, Ipv4Addr, u32)>> = BTreeMap::new();
     for &uid in &ldp_nodes {
         let dev = &topo.devices[&uid];
         let (u_all, u_ifs) = &ldp_cfgs[&uid];
-        for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.is_up()) {
-            if !*u_all && !u_ifs.contains(&iface.name) {
+        for iface in dev.interfaces.values().filter(|i| i.is_up()) {
+            if iface.name == "lo0"
+                || iface.name.starts_with("st0")
+                || dev.lag_members.contains_key(&iface.name)
+                || iface.ipv4.is_empty()
+            {
+                continue;
+            }
+            let norm = crate::protocols::security::normalize_protocol_if_name(&iface.name);
+            if !*u_all && !u_ifs.contains(&norm) {
+                continue;
+            }
+            if !dev.security.allows_host_inbound_protocol(&iface.name, "ldp") {
                 continue;
             }
             let metric = igp_link_metric(dev, &iface.name);
             for (vid, v_if, pip) in discover_l2_peers_v4(topo, uid, &iface.name) {
                 if let Some((v_all, v_ifs)) = ldp_cfgs.get(&vid) {
-                    if *v_all || v_ifs.contains(&v_if) {
-                        adj.entry(uid).or_default().push((iface.name.clone(), vid, pip, metric));
+                    let v_norm = crate::protocols::security::normalize_protocol_if_name(&v_if);
+                    if (*v_all || v_ifs.contains(&v_norm))
+                        && topo.devices[&vid]
+                            .security
+                            .allows_host_inbound_protocol(&v_if, "ldp")
+                    {
+                        adj.entry(uid)
+                            .or_default()
+                            .push((iface.name.clone(), vid, pip, metric));
                     }
                 }
             }
@@ -413,19 +451,26 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             if eg_ri.instance_type != InstanceType::Vrf || eg_ri.vrf_export_targets.is_empty() {
                 continue;
             }
-            // Collect CE-facing networks & static routes inside this VRF on egress PE
-            let mut exported_nets: Vec<Ipv4Cidr> = Vec::new();
+            // Collect CE-facing connected subnets, static routes, AND PE-CE dynamic routes inside this VRF
+            let mut exported_nets: BTreeSet<Ipv4Cidr> = BTreeSet::new();
             for ifn in &eg_ri.interfaces {
                 if let Some(iface) = eg_dev.interfaces.get(ifn) {
                     if iface.is_up() {
                         for c in &iface.ipv4 {
-                            exported_nets.push(c.network_cidr());
+                            exported_nets.insert(c.network_cidr());
                         }
                     }
                 }
             }
             for sr in &eg_ri.static_routes {
-                exported_nets.push(sr.prefix);
+                exported_nets.insert(sr.prefix);
+            }
+            for dr in &eg_dev.dynamic_routes {
+                if dr.vrf.as_deref() == Some(eg_vrf_name.as_str())
+                    && !matches!(dr.protocol, RoutingProtocol::L3Vpn | RoutingProtocol::Ldp)
+                {
+                    exported_nets.insert(dr.prefix);
+                }
             }
 
             for prefix in exported_nets {
@@ -445,27 +490,24 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                     },
                 );
 
-                // Export to any remote PE whose VRF imports a matching RT and has an LDP LSP to eg_pe
+                // Export to any remote PE whose VRF imports a matching RT and has an active LDP LSP to eg_pe
                 for &in_pe in &pe_ids {
                     if in_pe == eg_pe {
                         continue;
                     }
                     let in_dev = &topo.devices[&in_pe];
-                    let Some((egress_if, nh_ip)) = resolve_igp_for_fec(in_dev, eg_lo) else {
+                    if resolve_igp_for_fec(in_dev, eg_lo).is_none() {
                         continue;
-                    };
-                    let lsp_transport = ldp_routes
+                    }
+                    let Some((out_if, out_nh, mut stack)) = ldp_routes
                         .get(&in_pe)
                         .and_then(|rs| rs.iter().find(|r| r.prefix.addr == eg_lo))
-                        .map(|r| (r.egress_if.clone(), r.next_hop_ip, r.mpls_push_labels.clone()));
-
-                    let (out_if, out_nh, mut stack) = match lsp_transport {
-                        Some((i, n, mut s)) => {
-                            s.push(svc_label);
-                            (i, n, s)
-                        }
-                        None => (egress_if, nh_ip, vec![svc_label]),
+                        .map(|r| (r.egress_if.clone(), r.next_hop_ip, r.mpls_push_labels.clone()))
+                    else {
+                        // Do not install L3VPN route without an LDP transport LSP to the egress PE
+                        continue;
                     };
+                    stack.push(svc_label);
 
                     for (in_vrf_name, in_ri) in &in_dev.routing_instances {
                         if in_ri.instance_type != InstanceType::Vrf {
@@ -492,7 +534,6 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                             });
                         }
                     }
-                    let _ = &mut stack;
                 }
             }
         }

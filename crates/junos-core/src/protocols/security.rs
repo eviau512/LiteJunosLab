@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::junos::config_tree::ConfigNode;
-use crate::model::{Ipv4Cidr, Ipv6Cidr, Topology};
-use crate::protocols::types::{NatKind, NatPool, NatRule};
+use crate::model::{Device, DeviceId, Ipv4Cidr, Ipv6Cidr, RouteNextHop, Topology};
+use crate::protocols::ospf::discover_l2_peers_v4;
+use crate::protocols::types::{NatKind, NatPool, NatRule, RoutingProtocol};
 
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
     node.ordered_children()
@@ -313,6 +314,9 @@ pub struct SecurityState {
     pub nat_pools: Vec<NatPool>,
     /// Key: (inside_ip, inside_port, client_ip) -> (vip_ip, vip_port)
     pub dnat_reverse: BTreeMap<(Ipv4Addr, u16, Ipv4Addr), (Ipv4Addr, u16)>,
+    /// Protocol-scoped reverse DNAT table: (protocol, inside_ip, inside_port, client_ip) -> (vip_ip, vip_port)
+    #[serde(default)]
+    pub dnat_reverse_proto: BTreeMap<(u8, Ipv4Addr, u16, Ipv4Addr), (Ipv4Addr, u16)>,
     pub screens: BTreeMap<String, SecurityScreenOption>,
     pub ike_proposals: BTreeMap<String, IkeProposal>,
     pub ike_policies: BTreeMap<String, IkePolicy>,
@@ -371,7 +375,7 @@ impl SecurityState {
             return true;
         };
         let Some(hit) = self.effective_host_inbound(zone, if_name) else {
-            return true;
+            return false;
         };
         hit.allows_service(service)
     }
@@ -381,9 +385,68 @@ impl SecurityState {
             return true;
         };
         let Some(hit) = self.effective_host_inbound(zone, if_name) else {
-            return true;
+            return false;
         };
         hit.allows_protocol(proto)
+    }
+
+    /// Record a protocol-scoped reverse DNAT mapping (also mirroring into `dnat_reverse` for legacy readers).
+    pub fn insert_dnat_reverse(
+        &mut self,
+        proto: u8,
+        inside_ip: Ipv4Addr,
+        inside_port: u16,
+        client_ip: Ipv4Addr,
+        vip_ip: Ipv4Addr,
+        vip_port: u16,
+    ) {
+        self.dnat_reverse_proto
+            .insert((proto, inside_ip, inside_port, client_ip), (vip_ip, vip_port));
+        self.dnat_reverse
+            .insert((inside_ip, inside_port, client_ip), (vip_ip, vip_port));
+    }
+
+    /// Look up a reverse DNAT mapping scoped by IP protocol so TCP/UDP services on the same port never collide.
+    pub fn lookup_dnat_reverse(
+        &self,
+        proto: u8,
+        inside_ip: Ipv4Addr,
+        inside_port: u16,
+        client_ip: Ipv4Addr,
+    ) -> Option<(Ipv4Addr, u16)> {
+        if let Some(&hit) = self
+            .dnat_reverse_proto
+            .get(&(proto, inside_ip, inside_port, client_ip))
+        {
+            return Some(hit);
+        }
+        if (proto == 1 || proto == 58 || inside_port == 0)
+            && self
+                .dnat_reverse_proto
+                .contains_key(&(proto, inside_ip, 0, client_ip))
+        {
+            return self
+                .dnat_reverse_proto
+                .get(&(proto, inside_ip, 0, client_ip))
+                .copied();
+        }
+        // Only fall back to legacy protocol-less `dnat_reverse` if `dnat_reverse_proto` does not already
+        // track a different protocol for this same (inside_ip, inside_port, client_ip) tuple.
+        let tracked_under_other_proto = self.dnat_reverse_proto.keys().any(|&(p, ip, port, cip)| {
+            p != proto && ip == inside_ip && (port == inside_port || port == 0) && cip == client_ip
+        });
+        if tracked_under_other_proto {
+            return None;
+        }
+        self.dnat_reverse
+            .get(&(inside_ip, inside_port, client_ip))
+            .or_else(|| self.dnat_reverse.get(&(inside_ip, 0, client_ip)))
+            .copied()
+    }
+
+    pub fn clear_dnat_reverse(&mut self) {
+        self.dnat_reverse.clear();
+        self.dnat_reverse_proto.clear();
     }
 
     pub fn resolve_address_match(&self, zone_name: &str, addr_name: &str, ip: Ipv4Addr) -> bool {
@@ -456,9 +519,9 @@ impl SecurityState {
                 return true;
             }
         }
-        // 2. Named address books attached to this zone
+        // 2. Named address books explicitly attached to this zone (unattached named books are inactive)
         for book in self.named_address_books.values() {
-            if (book.attaches.is_empty() || book.attaches.iter().any(|z| z == zone_name))
+            if book.attaches.iter().any(|z| z == zone_name)
                 && Self::book_matches(book, addr_name, ip, visited, zone_name, self)
             {
                 return true;
@@ -656,6 +719,74 @@ impl SecurityState {
         Some(("default-policy".to_string(), default_action, false, false))
     }
 
+    fn session_matches_v4(
+        s: &SecurityFlowSession,
+        zones: Option<(&str, &str)>,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> bool {
+        if s.is_ipv6 || s.protocol != proto {
+            return false;
+        }
+        let eff_dst = s.nat_dst_ip.unwrap_or(s.dst_ip);
+        let eff_src = s.nat_src_ip.unwrap_or(s.src_ip);
+        let eff_dport = s.nat_dst_port.unwrap_or(s.dst_port);
+
+        let fwd_ports_ok = if proto == 1 || proto == 58 {
+            s.src_port == src_port && s.dst_port == dst_port
+        } else {
+            s.src_port == src_port && (s.dst_port == dst_port || eff_dport == dst_port)
+        };
+        let rev_ports_ok = if proto == 1 || proto == 58 {
+            (src_port == s.src_port && dst_port == s.dst_port)
+                || (src_port == eff_dport && dst_port == s.src_port)
+        } else {
+            src_port == eff_dport && dst_port == s.src_port
+        };
+
+        let fwd_zones_ok = zones.is_none_or(|(fz, tz)| s.from_zone == fz && s.to_zone == tz);
+        let rev_zones_ok = zones.is_none_or(|(fz, tz)| s.to_zone == fz && s.from_zone == tz);
+
+        let fwd_ips_ok = (s.src_ip == src_ip && s.dst_ip == dst_ip)
+            || (eff_src == src_ip && eff_dst == dst_ip);
+        let fwd_match = fwd_zones_ok && fwd_ips_ok && fwd_ports_ok;
+        let rev_match = rev_zones_ok && src_ip == eff_dst && dst_ip == eff_src && rev_ports_ok;
+        fwd_match || rev_match
+    }
+
+    fn session_matches_v6(
+        s: &SecurityFlowSession,
+        zones: Option<(&str, &str)>,
+        src_ip: Ipv6Addr,
+        dst_ip: Ipv6Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> bool {
+        if !s.is_ipv6 || s.protocol != proto {
+            return false;
+        }
+        let (Some(s_src), Some(s_dst)) = (s.src_ipv6, s.dst_ipv6) else {
+            return false;
+        };
+        let fwd_ports_ok = s.src_port == src_port && s.dst_port == dst_port;
+        let rev_ports_ok = if proto == 58 || proto == 1 {
+            (src_port == s.src_port && dst_port == s.dst_port)
+                || (src_port == s.dst_port && dst_port == s.src_port)
+        } else {
+            src_port == s.dst_port && dst_port == s.src_port
+        };
+        let fwd_zones_ok = zones.is_none_or(|(fz, tz)| s.from_zone == fz && s.to_zone == tz);
+        let rev_zones_ok = zones.is_none_or(|(fz, tz)| s.to_zone == fz && s.from_zone == tz);
+
+        let fwd_match = fwd_zones_ok && s_src == src_ip && s_dst == dst_ip && fwd_ports_ok;
+        let rev_match = rev_zones_ok && src_ip == s_dst && dst_ip == s_src && rev_ports_ok;
+        fwd_match || rev_match
+    }
+
     pub fn find_matching_flow_session(
         &self,
         src_ip: Ipv4Addr,
@@ -664,22 +795,33 @@ impl SecurityState {
         src_port: u16,
         dst_port: u16,
     ) -> Option<usize> {
+        self.flow_sessions
+            .iter()
+            .position(|s| Self::session_matches_v4(s, None, src_ip, dst_ip, proto, src_port, dst_port))
+    }
+
+    /// Zone-checked stateful flow session match (prevents cross-zone reply spoofing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_matching_flow_session_in_zones(
+        &self,
+        from_zone: &str,
+        to_zone: &str,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> Option<usize> {
         self.flow_sessions.iter().position(|s| {
-            if s.is_ipv6 {
-                return false;
-            }
-            let eff_dst = s.nat_dst_ip.unwrap_or(s.dst_ip);
-            let eff_src = s.nat_src_ip.unwrap_or(s.src_ip);
-            let eff_dport = s.nat_dst_port.unwrap_or(s.dst_port);
-            let fwd_match = s.protocol == proto
-                && s.src_ip == src_ip
-                && s.dst_ip == dst_ip
-                && (proto == 1 || (s.src_port == src_port && s.dst_port == dst_port));
-            let rev_match = s.protocol == proto
-                && src_ip == eff_dst
-                && dst_ip == eff_src
-                && (proto == 1 || (src_port == eff_dport && dst_port == s.src_port));
-            fwd_match || rev_match
+            Self::session_matches_v4(
+                s,
+                Some((from_zone, to_zone)),
+                src_ip,
+                dst_ip,
+                proto,
+                src_port,
+                dst_port,
+            )
         })
     }
 
@@ -691,22 +833,33 @@ impl SecurityState {
         src_port: u16,
         dst_port: u16,
     ) -> Option<usize> {
+        self.flow_sessions
+            .iter()
+            .position(|s| Self::session_matches_v6(s, None, src_ip, dst_ip, proto, src_port, dst_port))
+    }
+
+    /// Zone-checked IPv6 stateful flow session match (prevents cross-zone reply spoofing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_matching_flow_session_v6_in_zones(
+        &self,
+        from_zone: &str,
+        to_zone: &str,
+        src_ip: Ipv6Addr,
+        dst_ip: Ipv6Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> Option<usize> {
         self.flow_sessions.iter().position(|s| {
-            if !s.is_ipv6 {
-                return false;
-            }
-            let (Some(s_src), Some(s_dst)) = (s.src_ipv6, s.dst_ipv6) else {
-                return false;
-            };
-            let fwd_match = s.protocol == proto
-                && s_src == src_ip
-                && s_dst == dst_ip
-                && (proto == 58 || proto == 1 || (s.src_port == src_port && s.dst_port == dst_port));
-            let rev_match = s.protocol == proto
-                && src_ip == s_dst
-                && dst_ip == s_src
-                && (proto == 58 || proto == 1 || (src_port == s.dst_port && dst_port == s.src_port));
-            fwd_match || rev_match
+            Self::session_matches_v6(
+                s,
+                Some((from_zone, to_zone)),
+                src_ip,
+                dst_ip,
+                proto,
+                src_port,
+                dst_port,
+            )
         })
     }
 
@@ -763,7 +916,9 @@ impl SecurityState {
         policy_name: &str,
         log_session_close: bool,
     ) -> u64 {
-        if let Some(idx) = self.find_matching_flow_session(src_ip, dst_ip, protocol, src_port, dst_port) {
+        if let Some(idx) = self.find_matching_flow_session_in_zones(
+            from_zone, to_zone, src_ip, dst_ip, protocol, src_port, dst_port,
+        ) {
             self.flow_sessions[idx].packets += 1;
             self.flow_sessions[idx].bytes += 64;
             return self.flow_sessions[idx].id;
@@ -811,9 +966,9 @@ impl SecurityState {
         policy_name: &str,
         log_session_close: bool,
     ) -> u64 {
-        if let Some(idx) =
-            self.find_matching_flow_session_v6(src_ip, dst_ip, protocol, src_port, dst_port)
-        {
+        if let Some(idx) = self.find_matching_flow_session_v6_in_zones(
+            from_zone, to_zone, src_ip, dst_ip, protocol, src_port, dst_port,
+        ) {
             self.flow_sessions[idx].packets += 1;
             self.flow_sessions[idx].bytes += 64;
             return self.flow_sessions[idx].id;
@@ -876,6 +1031,7 @@ impl SecurityState {
             }
         }
         self.dnat_reverse.clear();
+        self.dnat_reverse_proto.clear();
         count
     }
 }
@@ -1825,6 +1981,14 @@ fn parse_ipv4_cidr_or_host(s: &str) -> Option<Ipv4Cidr> {
     })
 }
 
+fn parse_ipv4_cidr_list(node: &ConfigNode) -> Vec<Ipv4Cidr> {
+    node.ordered_children()
+        .into_iter()
+        .filter(|(_, c)| c.active)
+        .filter_map(|(k, _)| parse_ipv4_cidr_or_host(k))
+        .collect()
+}
+
 pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatPool>) {
     let mut rules = Vec::new();
     let mut nat_pools = Vec::new();
@@ -1889,20 +2053,29 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                         if !rnode.active {
                             continue;
                         }
-                        let src_match = rnode
+                        let mut src_list = rnode
                             .get_path(&["match".into(), "source-address".into()])
                             .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|s| parse_ipv4_cidr_or_host(s))
-                            .unwrap_or(Ipv4Cidr {
+                            .map(parse_ipv4_cidr_list)
+                            .unwrap_or_default();
+                        let src_match = if src_list.is_empty() {
+                            Ipv4Cidr {
                                 addr: Ipv4Addr::UNSPECIFIED,
                                 prefix_len: 0,
-                            });
-                        let dst_match = rnode
+                            }
+                        } else {
+                            src_list.remove(0)
+                        };
+                        let mut dst_list = rnode
                             .get_path(&["match".into(), "destination-address".into()])
                             .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|s| parse_ipv4_cidr_or_host(s));
+                            .map(parse_ipv4_cidr_list)
+                            .unwrap_or_default();
+                        let dst_match = if dst_list.is_empty() {
+                            None
+                        } else {
+                            Some(dst_list.remove(0))
+                        };
                         let off_node = rnode
                             .get_path(&["then".into(), "source-nat".into(), "off".into()])
                             .is_some_and(|n| n.active);
@@ -1943,6 +2116,8 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                 pool_name: None,
                                 rule_set: Some(rs_name.clone()),
                                 hit_count: 0,
+                                extra_src_matches: src_list,
+                                extra_dst_matches: dst_list,
                             });
                         } else if let Some(tip) = pool_or_addr_ip {
                             rules.push(NatRule {
@@ -1958,6 +2133,8 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                 pool_name,
                                 rule_set: Some(rs_name.clone()),
                                 hit_count: 0,
+                                extra_src_matches: src_list,
+                                extra_dst_matches: dst_list,
                             });
                         } else if let Some(inode) = iface_node {
                             let override_ip = first_active_key(inode)
@@ -1976,6 +2153,8 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                 pool_name: None,
                                 rule_set: Some(rs_name.clone()),
                                 hit_count: 0,
+                                extra_src_matches: src_list,
+                                extra_dst_matches: dst_list,
                             });
                         }
                     }
@@ -2009,7 +2188,7 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                             .or_else(|| pnode.children.get("port"))
                             .filter(|n| n.active)
                             .and_then(first_active_key)
-                            .and_then(|s| s.parse::<u16>().ok());
+                            .and_then(|s| parse_single_port(&s.to_ascii_lowercase()));
                         if let Some(c) = cidr {
                             dst_pools.insert(pname.clone(), (c.addr, port));
                             nat_pools.push(NatPool {
@@ -2030,6 +2209,7 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                 }
                 let from_zone = rset
                     .get_path(&["from".into(), "zone".into()])
+                    .or_else(|| rset.get_path(&["from".into(), "interface".into()]))
                     .filter(|n| n.active)
                     .and_then(first_active_key)
                     .cloned();
@@ -2038,25 +2218,34 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                         if !rnode.active {
                             continue;
                         }
-                        let dst_match = rnode
+                        let mut dst_list = rnode
                             .get_path(&["match".into(), "destination-address".into()])
                             .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|s| parse_ipv4_cidr_or_host(s));
+                            .map(parse_ipv4_cidr_list)
+                            .unwrap_or_default();
+                        let dst_match = if dst_list.is_empty() {
+                            None
+                        } else {
+                            Some(dst_list.remove(0))
+                        };
                         let dst_port = rnode
                             .get_path(&["match".into(), "destination-port".into()])
                             .filter(|n| n.active)
                             .and_then(first_active_key)
-                            .and_then(|s| s.parse::<u16>().ok());
-                        let src_match = rnode
+                            .and_then(|s| parse_single_port(&s.to_ascii_lowercase()));
+                        let mut src_list = rnode
                             .get_path(&["match".into(), "source-address".into()])
                             .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|s| parse_ipv4_cidr_or_host(s))
-                            .unwrap_or(Ipv4Cidr {
+                            .map(parse_ipv4_cidr_list)
+                            .unwrap_or_default();
+                        let src_match = if src_list.is_empty() {
+                            Ipv4Cidr {
                                 addr: Ipv4Addr::UNSPECIFIED,
                                 prefix_len: 0,
-                            });
+                            }
+                        } else {
+                            src_list.remove(0)
+                        };
                         if rnode
                             .get_path(&["then".into(), "destination-nat".into(), "off".into()])
                             .is_some_and(|n| n.active)
@@ -2074,6 +2263,8 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                 pool_name: None,
                                 rule_set: Some(rs_name.clone()),
                                 hit_count: 0,
+                                extra_src_matches: src_list,
+                                extra_dst_matches: dst_list,
                             });
                         } else if let Some(pname) = rnode
                             .get_path(&["then".into(), "destination-nat".into(), "pool".into()])
@@ -2094,6 +2285,8 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                     pool_name: Some(pname.clone()),
                                     rule_set: Some(rs_name.clone()),
                                     hit_count: 0,
+                                    extra_src_matches: src_list,
+                                    extra_dst_matches: dst_list,
                                 });
                             }
                         }
@@ -2112,6 +2305,7 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                 }
                 let from_zone = rset
                     .get_path(&["from".into(), "zone".into()])
+                    .or_else(|| rset.get_path(&["from".into(), "interface".into()]))
                     .filter(|n| n.active)
                     .and_then(first_active_key)
                     .cloned();
@@ -2147,6 +2341,8 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                 pool_name: None,
                                 rule_set: Some(rs_name.clone()),
                                 hit_count: 0,
+                                extra_src_matches: Vec::new(),
+                                extra_dst_matches: Vec::new(),
                             });
                         }
                     }
@@ -2158,9 +2354,212 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
     (rules, nat_pools)
 }
 
+fn gw_ext_interface_up_and_ips(
+    dev_ifs: &BTreeMap<String, crate::model::Interface>,
+    gw: &IkeGateway,
+) -> (bool, Vec<Ipv4Addr>) {
+    if let Some(ext) = &gw.external_interface {
+        let norm = normalize_zone_if_name(ext);
+        let Some(iface) = dev_ifs.get(ext).or_else(|| dev_ifs.get(&norm)) else {
+            return (false, Vec::new());
+        };
+        if !iface.is_up() {
+            return (false, Vec::new());
+        }
+        let mut ips: Vec<Ipv4Addr> = iface.ipv4.iter().map(|c| c.addr).collect();
+        if let Some(la) = gw.local_address {
+            if !ips.contains(&la) {
+                ips.push(la);
+            }
+        }
+        (true, ips)
+    } else {
+        let ips: Vec<Ipv4Addr> = dev_ifs
+            .values()
+            .filter(|i| i.is_up())
+            .flat_map(|i| i.ipv4.iter().map(|c| c.addr))
+            .collect();
+        (!ips.is_empty(), ips)
+    }
+}
+
+fn ike_proposals_compatible(
+    my_sec: &SecurityState,
+    my_pol: &IkePolicy,
+    peer_sec: &SecurityState,
+    peer_pol: &IkePolicy,
+) -> bool {
+    if my_pol.proposals.is_empty() && peer_pol.proposals.is_empty() {
+        return true;
+    }
+    let my_props: Vec<&IkeProposal> = my_pol
+        .proposals
+        .iter()
+        .filter_map(|n| my_sec.ike_proposals.get(n))
+        .collect();
+    let peer_props: Vec<&IkeProposal> = peer_pol
+        .proposals
+        .iter()
+        .filter_map(|n| peer_sec.ike_proposals.get(n))
+        .collect();
+    if my_props.is_empty() || peer_props.is_empty() {
+        return false;
+    }
+    my_props.iter().any(|mp| {
+        peer_props.iter().any(|pp| {
+            mp.authentication_method
+                .eq_ignore_ascii_case(&pp.authentication_method)
+                && mp.dh_group.eq_ignore_ascii_case(&pp.dh_group)
+                && mp
+                    .authentication_algorithm
+                    .eq_ignore_ascii_case(&pp.authentication_algorithm)
+                && mp
+                    .encryption_algorithm
+                    .eq_ignore_ascii_case(&pp.encryption_algorithm)
+        })
+    })
+}
+
+fn ipsec_policies_compatible(
+    my_sec: &SecurityState,
+    my_pol: &IpsecPolicy,
+    peer_sec: &SecurityState,
+    peer_pol: &IpsecPolicy,
+) -> bool {
+    let pfs_match = match (&my_pol.pfs_keys, &peer_pol.pfs_keys) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    if !pfs_match {
+        return false;
+    }
+    if my_pol.proposals.is_empty() && peer_pol.proposals.is_empty() {
+        return true;
+    }
+    let my_props: Vec<&IpsecProposal> = my_pol
+        .proposals
+        .iter()
+        .filter_map(|n| my_sec.ipsec_proposals.get(n))
+        .collect();
+    let peer_props: Vec<&IpsecProposal> = peer_pol
+        .proposals
+        .iter()
+        .filter_map(|n| peer_sec.ipsec_proposals.get(n))
+        .collect();
+    if my_props.is_empty() || peer_props.is_empty() {
+        return false;
+    }
+    my_props.iter().any(|mp| {
+        peer_props.iter().any(|pp| {
+            mp.protocol.eq_ignore_ascii_case(&pp.protocol)
+                && mp
+                    .authentication_algorithm
+                    .eq_ignore_ascii_case(&pp.authentication_algorithm)
+                && mp
+                    .encryption_algorithm
+                    .eq_ignore_ascii_case(&pp.encryption_algorithm)
+        })
+    })
+}
+
+fn ipsec_l3_next_hop(dev: &Device, dst_ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
+    for (ifn, cidr) in dev.global_l3_ips() {
+        if cidr.contains(dst_ip) {
+            return Some((ifn, dst_ip));
+        }
+    }
+    let mut best: Option<(u8, u32, String, Ipv4Addr)> = None;
+    for sr in &dev.static_routes {
+        if sr.prefix.contains(dst_ip) {
+            if let RouteNextHop::Ip(nh) = sr.next_hop {
+                if let Some((ifn, _)) = dev.global_l3_ips().into_iter().find(|(_, c)| c.contains(nh))
+                {
+                    let better = best.as_ref().is_none_or(|(pl, pr, _, _)| {
+                        sr.prefix.prefix_len > *pl
+                            || (sr.prefix.prefix_len == *pl && sr.preference < *pr)
+                    });
+                    if better {
+                        best = Some((sr.prefix.prefix_len, sr.preference, ifn, nh));
+                    }
+                }
+            }
+        }
+    }
+    for dr in &dev.dynamic_routes {
+        if dr.vrf.is_none()
+            && !matches!(dr.protocol, RoutingProtocol::Ldp | RoutingProtocol::L3Vpn)
+            && dr.prefix.contains(dst_ip)
+        {
+            let better = best.as_ref().is_none_or(|(pl, pr, _, _)| {
+                dr.prefix.prefix_len > *pl || (dr.prefix.prefix_len == *pl && dr.preference < *pr)
+            });
+            if better {
+                best = Some((
+                    dr.prefix.prefix_len,
+                    dr.preference,
+                    dr.egress_if.clone(),
+                    dr.next_hop_ip,
+                ));
+            }
+        }
+    }
+    best.map(|(_, _, ifn, nh)| (ifn, nh))
+}
+
+fn ipsec_can_reach_peer_l3(
+    topo: &Topology,
+    src_dev: DeviceId,
+    dst_dev: DeviceId,
+    dst_ip: Ipv4Addr,
+) -> bool {
+    let mut cur = src_dev;
+    let mut visited = BTreeSet::new();
+    for _ in 0..16 {
+        if cur == dst_dev {
+            return true;
+        }
+        if !visited.insert(cur) {
+            return false;
+        }
+        let Some(dev) = topo.devices.get(&cur) else {
+            return false;
+        };
+        let Some((out_if, nh_ip)) = ipsec_l3_next_hop(dev, dst_ip) else {
+            return false;
+        };
+        let peers = discover_l2_peers_v4(topo, cur, &out_if);
+        if peers.iter().any(|(pid, pif, _)| {
+            *pid == dst_dev
+                && topo.devices.get(pid).is_some_and(|pd| {
+                    pd.interfaces
+                        .get(pif)
+                        .is_some_and(|i| i.is_up() && i.ipv4.iter().any(|c| c.addr == dst_ip))
+                })
+        }) {
+            return true;
+        }
+        if let Some((next_dev, _, _)) = peers.iter().find(|(pid, pif, _)| {
+            topo.devices.get(pid).is_some_and(|pd| {
+                pd.interfaces
+                    .get(pif)
+                    .is_some_and(|i| i.is_up() && i.ipv4.iter().any(|c| c.addr == nh_ip))
+                    || pd
+                        .vrrp_groups
+                        .iter()
+                        .any(|v| v.interface == *pif && v.is_master && v.virtual_ip == nh_ip)
+            })
+        }) {
+            cur = *next_dev;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
 pub fn recompute_ipsec_sas(topo: &mut Topology) {
     let dev_ids: Vec<_> = topo.devices.keys().copied().collect();
-    // Collect snapshot of all devices' local IPs and IKE gateways/policies
     let snapshots: BTreeMap<_, _> = dev_ids
         .iter()
         .filter_map(|id| {
@@ -2177,66 +2576,125 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
         if sec_snap.ike_gateways.is_empty() && sec_snap.ipsec_vpns.is_empty() {
             continue;
         }
-        let mut gw_results: BTreeMap<String, bool> = BTreeMap::new();
+        // Track (gw_up, Option<(peer_id, matched_peer_gw_name)>)
+        let mut gw_results: BTreeMap<String, (bool, Option<(DeviceId, String)>)> = BTreeMap::new();
         for (gname, gw) in &sec_snap.ike_gateways {
             let mut up = false;
+            let mut matched_peer: Option<(DeviceId, String)> = None;
             if !gw.sa_cleared {
-                let ext_up = gw.external_interface.as_ref().is_none_or(|ext| {
-                    let norm = normalize_zone_if_name(ext);
-                    ifs_snap
-                        .get(ext)
-                        .or_else(|| ifs_snap.get(&norm))
-                        .is_some_and(|i| i.is_up())
-                });
-                let has_ike_pol = sec_snap.ike_policies.contains_key(&gw.ike_policy);
-                if ext_up && has_ike_pol {
-                    if let Some(peer_ip) = gw.address {
-                        // If a peer device in topology owns `peer_ip`, verify peer has a matching IKE gateway
+                let (ext_up, my_ext_ips) = gw_ext_interface_up_and_ips(ifs_snap, gw);
+                let my_ike_pol = sec_snap.ike_policies.get(&gw.ike_policy);
+                if ext_up {
+                    if let (Some(my_pol), Some(peer_ip)) = (my_ike_pol, gw.address) {
                         let peer_dev = snapshots
                             .iter()
                             .find(|(pid, (ips, _, _))| **pid != id && ips.contains(&peer_ip));
-                        if let Some((_, (_, peer_sec, _))) = peer_dev {
-                            let my_psk = sec_snap
-                                .ike_policies
-                                .get(&gw.ike_policy)
-                                .and_then(|p| p.pre_shared_key.as_ref());
-                            up = peer_sec.ike_gateways.values().any(|pgw| {
-                                !pgw.sa_cleared
-                                    && peer_sec
-                                        .ike_policies
-                                        .get(&pgw.ike_policy)
-                                        .and_then(|p| p.pre_shared_key.as_ref())
-                                        == my_psk
-                                    && pgw
-                                        .address
-                                        .is_some_and(|a| snapshots[&id].0.contains(&a))
-                            });
+                        if let Some((&peer_id, (_, peer_sec, peer_ifs))) = peer_dev {
+                            for (pgname, pgw) in &peer_sec.ike_gateways {
+                                if pgw.sa_cleared {
+                                    continue;
+                                }
+                                let (pext_up, peer_ext_ips) =
+                                    gw_ext_interface_up_and_ips(peer_ifs, pgw);
+                                if !pext_up || !peer_ext_ips.contains(&peer_ip) {
+                                    continue;
+                                }
+                                let Some(pgw_target_ip) = pgw.address else {
+                                    continue;
+                                };
+                                if !my_ext_ips.contains(&pgw_target_ip) {
+                                    continue;
+                                }
+                                if !gw.version.eq_ignore_ascii_case(&pgw.version) {
+                                    continue;
+                                }
+                                let Some(peer_pol) = peer_sec.ike_policies.get(&pgw.ike_policy)
+                                else {
+                                    continue;
+                                };
+                                let mode_ok = gw.version.eq_ignore_ascii_case("v2-only")
+                                    || my_pol.mode.eq_ignore_ascii_case(&peer_pol.mode);
+                                if !mode_ok {
+                                    continue;
+                                }
+                                let psk_ok = my_pol.pre_shared_key.is_some()
+                                    && my_pol.pre_shared_key == peer_pol.pre_shared_key;
+                                if !psk_ok {
+                                    continue;
+                                }
+                                if !ike_proposals_compatible(sec_snap, my_pol, peer_sec, peer_pol) {
+                                    continue;
+                                }
+                                if !ipsec_can_reach_peer_l3(topo, id, peer_id, peer_ip)
+                                    || !ipsec_can_reach_peer_l3(topo, peer_id, id, pgw_target_ip)
+                                {
+                                    continue;
+                                }
+                                up = true;
+                                matched_peer = Some((peer_id, pgname.clone()));
+                                break;
+                            }
                         } else {
-                            // Single-device configuration test: valid policy + up external interface
-                            up = true;
+                            // Single-device configuration test: validate local policy & proposals
+                            let props_valid = my_pol.proposals.is_empty()
+                                || my_pol
+                                    .proposals
+                                    .iter()
+                                    .any(|p| sec_snap.ike_proposals.contains_key(p));
+                            up = props_valid;
                         }
                     }
                 }
             }
-            gw_results.insert(gname.clone(), up);
+            gw_results.insert(gname.clone(), (up, matched_peer));
         }
 
         let mut vpn_results: BTreeMap<String, bool> = BTreeMap::new();
         for (vname, vpn) in &sec_snap.ipsec_vpns {
-            let gw_up = vpn
+            let gw_entry = vpn
                 .ike_gateway
                 .as_deref()
-                .is_some_and(|g| gw_results.get(g).copied().unwrap_or(false));
-            let has_ipsec_pol = vpn
+                .and_then(|g| gw_results.get(g));
+            let my_ipsec_pol = vpn
                 .ipsec_policy
                 .as_ref()
-                .is_some_and(|p| sec_snap.ipsec_policies.contains_key(p));
-            let up = !vpn.sa_cleared && gw_up && has_ipsec_pol;
+                .and_then(|p| sec_snap.ipsec_policies.get(p));
+            let up = if !vpn.sa_cleared {
+                match (gw_entry, my_ipsec_pol) {
+                    (Some((true, Some((peer_id, peer_gw_name)))), Some(my_pol)) => {
+                        let (_, peer_sec, _) = &snapshots[peer_id];
+                        peer_sec.ipsec_vpns.values().any(|pvpn| {
+                            !pvpn.sa_cleared
+                                && pvpn.ike_gateway.as_deref() == Some(peer_gw_name.as_str())
+                                && pvpn
+                                    .ipsec_policy
+                                    .as_ref()
+                                    .and_then(|pp| peer_sec.ipsec_policies.get(pp))
+                                    .is_some_and(|peer_pol| {
+                                        ipsec_policies_compatible(
+                                            sec_snap, my_pol, peer_sec, peer_pol,
+                                        )
+                                    })
+                        })
+                    }
+                    (Some((true, None)), Some(my_pol)) => {
+                        // Single-device configuration test: validate local IPsec policy & proposals
+                        my_pol.proposals.is_empty()
+                            || my_pol
+                                .proposals
+                                .iter()
+                                .any(|p| sec_snap.ipsec_proposals.contains_key(p))
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
             vpn_results.insert(vname.clone(), up);
         }
 
         if let Some(dev) = topo.devices.get_mut(&id) {
-            for (gname, up) in gw_results {
+            for (gname, (up, _)) in gw_results {
                 if let Some(gw) = dev.security.ike_gateways.get_mut(&gname) {
                     gw.established = up;
                 }

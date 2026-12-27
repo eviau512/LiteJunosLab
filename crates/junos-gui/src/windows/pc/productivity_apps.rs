@@ -15,7 +15,8 @@ pub fn draw_web_browser(
     win: &mut PcWindowState,
     topo: &mut Topology,
     engine: &mut SimEngine,
-) {
+) -> bool {
+    let mut remote_mutated = false;
     ui.horizontal(|ui| {
         if ui
             .add_enabled(win.browser_hist_pos > 0, egui::Button::new("<"))
@@ -76,10 +77,14 @@ pub fn draw_web_browser(
                 .id_salt(("pc_browser_ac", dev_id.0))
                 .show(ui, |ui| match style {
                     Some(AcStyle::ClassicWlc) => {
-                        render_classic_wlc_web(ui, ac_id, topo, &mut win.classic_ui);
+                        if render_classic_wlc_web(ui, ac_id, topo, &mut win.classic_ui) {
+                            remote_mutated = true;
+                        }
                     }
                     Some(AcStyle::MistCloud) => {
-                        render_mist_ac_web(ui, ac_id, topo, &mut win.mist_ui);
+                        if render_mist_ac_web(ui, ac_id, topo, &mut win.mist_ui) {
+                            remote_mutated = true;
+                        }
                     }
                     None => {
                         ui.label("Controller offline.");
@@ -119,6 +124,7 @@ pub fn draw_web_browser(
                 });
         }
     }
+    remote_mutated
 }
 
 fn navigate_browser(
@@ -194,10 +200,18 @@ pub fn draw_text_editor(
                 if ui.button("Create").clicked() && !win.editor_new_name.trim().is_empty() {
                     let name = win.editor_new_name.trim().to_string();
                     if let Some(h) = topo.devices.get_mut(&dev_id).and_then(|d| d.host.as_mut()) {
-                        h.files.entry(name.clone()).or_default();
+                        if let Some(existing) = h.files.get(&name).cloned() {
+                            win.editor_filename = name.clone();
+                            win.editor_content = existing;
+                            win.editor_status =
+                                format!("File '{name}' already exists (opened existing).");
+                        } else {
+                            h.files.insert(name.clone(), String::new());
+                            win.editor_filename = name.clone();
+                            win.editor_content.clear();
+                            win.editor_status = format!("Created '{name}'.");
+                        }
                     }
-                    win.editor_filename = name;
-                    win.editor_content.clear();
                     win.editor_new_name.clear();
                 }
             });

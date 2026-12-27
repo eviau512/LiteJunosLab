@@ -189,6 +189,9 @@ fn finish_load_session(
 }
 
 fn looks_like_hierarchical_line(trimmed: &str) -> bool {
+    if trimmed.starts_with('#') {
+        return false;
+    }
     if trimmed.starts_with("/*") || trimmed == "}" {
         return true;
     }
@@ -216,6 +219,9 @@ fn looks_like_hierarchical_line(trimmed: &str) -> bool {
             in_quotes = !in_quotes;
             last_non_ws = Some(ch);
             continue;
+        }
+        if !in_quotes && ch == '#' {
+            break;
         }
         if !in_quotes && !ch.is_whitespace() {
             last_non_ws = Some(ch);
@@ -346,6 +352,59 @@ fn strip_hierarchical_comments(line: &str, in_block_comment: &mut bool) -> Strin
     out
 }
 
+fn split_hierarchical_clauses(line: &str) -> Vec<String> {
+    let mut clauses = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if !in_quotes {
+            match ch {
+                '{' | ';' => {
+                    cur.push(ch);
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty() {
+                        clauses.push(trimmed.to_string());
+                    }
+                    cur.clear();
+                    continue;
+                }
+                '}' => {
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty() {
+                        clauses.push(trimmed.to_string());
+                    }
+                    cur.clear();
+                    clauses.push("}".to_string());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        cur.push(ch);
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        clauses.push(trimmed.to_string());
+    }
+    clauses
+}
+
 fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bool), String> {
     let mut stack: Vec<Vec<String>> = Vec::new();
     let mut stmts: Vec<HierarchicalStmt> = Vec::new();
@@ -359,76 +418,85 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
             break;
         }
         let stripped = strip_hierarchical_comments(trimmed_raw, &mut in_block_comment);
-        let line = stripped.trim();
-        if line.is_empty() {
+        let stripped_trimmed = stripped.trim();
+        if stripped_trimmed.is_empty() {
             continue;
         }
-        if line == "}" {
-            if stack.pop().is_none() {
-                return Err("error: unexpected '}' in hierarchical config".into());
-            }
-            continue;
-        }
-        let mut inactive = false;
-        let mut protected = false;
-        let mut rest = line;
-        loop {
-            if let Some(r) = rest.strip_prefix("inactive:") {
-                inactive = true;
-                rest = r.trim();
-            } else if let Some(r) = rest.strip_prefix("protect:") {
-                protected = true;
-                rest = r.trim();
-            } else {
-                break;
-            }
-        }
-        if let Some(before_brace) = rest.strip_suffix('{') {
-            let toks = split_shell_tokens_checked(before_brace.trim())?;
-            if toks.is_empty() {
-                return Err("error: empty block header before '{'".into());
-            }
-            stack.push(toks);
-            if inactive || protected {
-                let path: Vec<String> = stack.iter().flatten().cloned().collect();
-                stmts.push(HierarchicalStmt {
-                    flag_path: path.clone(),
-                    path,
-                    inactive,
-                    protected,
-                });
-            }
-        } else if let Some(stmt_body) = rest.strip_suffix(';') {
-            let mut toks = split_shell_tokens_checked(stmt_body.trim())?;
-            if toks.is_empty() {
+        for clause in split_hierarchical_clauses(stripped_trimmed) {
+            let line = clause.as_str();
+            if line == "}" {
+                if stack.pop().is_none() {
+                    return Err("error: unexpected '}' in hierarchical config".into());
+                }
                 continue;
             }
-            if stack.is_empty() && toks.first().is_some_and(|t| t == "version") {
-                continue;
+            let mut inactive = false;
+            let mut protected = false;
+            let mut rest = line;
+            loop {
+                if let Some(r) = rest.strip_prefix("inactive:") {
+                    inactive = true;
+                    rest = r.trim();
+                } else if let Some(r) = rest.strip_prefix("protect:") {
+                    protected = true;
+                    rest = r.trim();
+                } else {
+                    break;
+                }
             }
-            let base: Vec<String> = stack.iter().flatten().cloned().collect();
-            let mut flag_path = base.clone();
-            if toks.last().is_some_and(|t| t == "]") {
-                if let Some(lb_idx) = toks.iter().position(|t| t == "[") {
-                    flag_path.extend_from_slice(&toks[..lb_idx]);
+            if let Some(before_brace) = rest.strip_suffix('{') {
+                let toks = split_shell_tokens_checked(before_brace.trim())?;
+                if toks.is_empty() {
+                    return Err("error: empty block header before '{'".into());
+                }
+                stack.push(toks);
+                if inactive || protected {
+                    let path: Vec<String> = stack.iter().flatten().cloned().collect();
+                    stmts.push(HierarchicalStmt {
+                        flag_path: path.clone(),
+                        path,
+                        inactive,
+                        protected,
+                    });
+                }
+            } else if let Some(stmt_body) = rest.strip_suffix(';') {
+                let mut toks = split_shell_tokens_checked(stmt_body.trim())?;
+                if toks.is_empty() {
+                    continue;
+                }
+                if stack.is_empty() && toks.first().is_some_and(|t| t == "version") {
+                    continue;
+                }
+                let base: Vec<String> = stack.iter().flatten().cloned().collect();
+                let mut flag_path = base.clone();
+                if toks.last().is_some_and(|t| t == "]") {
+                    if let Some(lb_idx) = toks.iter().position(|t| t == "[") {
+                        flag_path.extend_from_slice(&toks[..lb_idx]);
+                    } else {
+                        flag_path.extend_from_slice(&toks);
+                    }
+                } else if toks.len() >= 2 {
+                    let mut parent_path = base.clone();
+                    parent_path.extend_from_slice(&toks[..toks.len() - 1]);
+                    if ConfigNode::is_single_value_parent_at(&parent_path) {
+                        flag_path = parent_path;
+                    } else {
+                        flag_path.extend_from_slice(&toks);
+                    }
                 } else {
                     flag_path.extend_from_slice(&toks);
                 }
-            } else if toks.len() >= 2 {
-                flag_path.extend_from_slice(&toks[..toks.len() - 1]);
+                let mut path = base;
+                path.append(&mut toks);
+                stmts.push(HierarchicalStmt {
+                    path,
+                    flag_path,
+                    inactive,
+                    protected,
+                });
             } else {
-                flag_path.extend_from_slice(&toks);
+                return Err(format!("syntax error in hierarchical input: '{line}'"));
             }
-            let mut path = base;
-            path.append(&mut toks);
-            stmts.push(HierarchicalStmt {
-                path,
-                flag_path,
-                inactive,
-                protected,
-            });
-        } else {
-            return Err(format!("syntax error in hierarchical input: '{line}'"));
         }
     }
 
@@ -441,23 +509,57 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
     Ok((stmts, saw_eof))
 }
 
-fn apply_parsed_hierarchical_stmts(candidate: &mut ConfigNode, stmts: Vec<HierarchicalStmt>) {
-    for stmt in stmts {
+fn apply_parsed_hierarchical_stmts_with_base(
+    candidate: &mut ConfigNode,
+    base_path: &[String],
+    stmts: Vec<HierarchicalStmt>,
+) {
+    let resolved: Vec<HierarchicalStmt> = if base_path.is_empty() {
+        stmts
+    } else {
+        stmts
+            .into_iter()
+            .map(|mut s| {
+                let mut p = base_path.to_vec();
+                p.append(&mut s.path);
+                let mut fp = base_path.to_vec();
+                fp.append(&mut s.flag_path);
+                HierarchicalStmt {
+                    path: p,
+                    flag_path: fp,
+                    inactive: s.inactive,
+                    protected: s.protected,
+                }
+            })
+            .collect()
+    };
+
+    // Pass 1: populate all paths against pre-existing protection state
+    for stmt in &resolved {
         let path = &stmt.path;
-        let flag_path = &stmt.flag_path;
         if !candidate.would_clobber_protected(path)
             && ((!path.is_empty() && candidate.get_path(path).is_none())
                 || (!stmt.inactive && !stmt.protected))
         {
             candidate.set(path);
         }
+    }
+    // Pass 2: apply inactive flags before applying new protections from this load
+    for stmt in &resolved {
         if stmt.inactive {
-            candidate.set_active(flag_path, false);
-        }
-        if stmt.protected && !candidate.is_path_protected(flag_path) {
-            candidate.set_protected(flag_path, true);
+            candidate.set_active(&stmt.flag_path, false);
         }
     }
+    // Pass 3: apply protect flags after children have been loaded
+    for stmt in &resolved {
+        if stmt.protected && !candidate.is_path_protected(&stmt.flag_path) {
+            candidate.set_protected(&stmt.flag_path, true);
+        }
+    }
+}
+
+fn apply_parsed_hierarchical_stmts(candidate: &mut ConfigNode, stmts: Vec<HierarchicalStmt>) {
+    apply_parsed_hierarchical_stmts_with_base(candidate, &[], stmts);
 }
 
 fn has_any_protected(node: &ConfigNode) -> bool {
@@ -540,6 +642,14 @@ fn load_hierarchical_block(
     };
 
     let is_override = session.loading_override;
+    let base_path = if session.loading_relative {
+        match &session.mode {
+            CliMode::Configuration { edit_path } => edit_path.clone(),
+            CliMode::Operational => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let cand = effective_candidate_mut(junos, session);
     if is_override {
         if has_any_protected(cand) {
@@ -547,7 +657,7 @@ fn load_hierarchical_block(
         }
         *cand = ConfigNode::new();
     }
-    apply_parsed_hierarchical_stmts(cand, stmts);
+    apply_parsed_hierarchical_stmts_with_base(cand, &base_path, stmts);
     if saw_eof {
         reset_loading_state(session);
     } else {
@@ -1257,47 +1367,100 @@ fn execute_operational(
             CliOutput::ok("Session remains open in operational mode.")
         }
         "help" => {
-            if tokens.len() > 1 {
-                return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
+            const OP_HELP_LINES: &[&str] = &[
+                "Operational mode commands:",
+                "  configure [exclusive | private | batch | dynamic]",
+                "                                          Enter configuration mode",
+                "  show version                            Display Junos OS & SKU info",
+                "  show configuration [| display set|xml|inheritance | compare [rollback <n>]]",
+                "  show interfaces [terse|brief|detail|descriptions|media]",
+                "  show vlans [brief|detail|summary|<name>] Display configured VLANs",
+                "  show ethernet-switching interfaces [brief|detail|<if>]",
+                "  show ethernet-switching table [brief|detail|vlan|interface]",
+                "  show ethernet-switching mac-learning-log",
+                "  show spanning-tree [bridge|interface|statistics]",
+                "  show lldp [neighbors|local-information|statistics]",
+                "  show chassis [hardware|environment|alarms|mac-addresses|fpc]",
+                "  show system [uptime|users|storage|commit|alarms|rollback]",
+                "  show arp / show route / show ipv6       Display ARP / routing / IPv6 tables",
+                "  show security [zones|policies|flow|nat|screen|ike|ipsec|log]",
+                "  ping <ip> [count <n> rapid size <n> source <ip> ttl <n> routing-instance <name>]",
+                "  traceroute <ip> [ttl <n> source <ip> no-resolve routing-instance <name>]",
+                "  clear arp / clear lldp neighbors / clear interfaces statistics",
+                "  clear ethernet-switching table [vlan <name>|interface <if>]",
+                "  clear firewall [all|<name>] / clear bgp / clear ospf / clear security",
+                "  file <list|show|delete> [filename]      Manage saved configuration files",
+                "  test <policy <name> <prefix> | configuration>",
+                "  set cli <screen-length|screen-width|complete-on-space|idle-timeout|timestamp|prompt> <val>",
+                "  request system configuration rescue <save|delete>",
+                "  request system reboot                   Reboot from active configuration",
+                "  request security <ike re-initiate | internal-security-association>",
+            ];
+            if tokens.len() == 1 {
+                return CliOutput::ok(OP_HELP_LINES.join("\n"));
             }
-            CliOutput::ok(
-                [
-                    "Operational mode commands:",
-                    "  configure [exclusive | private | batch | dynamic]",
-                    "                                          Enter configuration mode",
-                    "  show version                            Display Junos OS & SKU info",
-                    "  show configuration [| display set|xml|inheritance | compare [rollback <n>]]",
-                    "  show interfaces [terse|brief|detail|descriptions|media]",
-                    "  show vlans [brief|detail|summary|<name>] Display configured VLANs",
-                    "  show ethernet-switching interfaces [brief|detail|<if>]",
-                    "  show ethernet-switching table [brief|detail|vlan|interface]",
-                    "  show ethernet-switching mac-learning-log",
-                    "  show spanning-tree [bridge|interface|statistics]",
-                    "  show lldp [neighbors|local-information|statistics]",
-                    "  show chassis [hardware|environment|alarms|mac-addresses|fpc]",
-                    "  show system [uptime|users|storage|commit|alarms|rollback]",
-                    "  show arp / show route / show ipv6       Display ARP / routing / IPv6 tables",
-                    "  show security [zones|policies|flow|nat|screen|ike|ipsec|log]",
-                    "  ping <ip> [count <n> rapid size <n> source <ip> ttl <n> routing-instance <name>]",
-                    "  traceroute <ip> [ttl <n> source <ip> no-resolve routing-instance <name>]",
-                    "  clear arp / clear lldp neighbors / clear interfaces statistics",
-                    "  clear ethernet-switching table [vlan <name>|interface <if>]",
-                    "  clear firewall [all|<name>] / clear bgp / clear ospf / clear security",
-                    "  file <list|show|delete> [filename]      Manage saved configuration files",
-                    "  test <policy <name> <prefix> | configuration>",
-                    "  set cli <screen-length|screen-width|complete-on-space|idle-timeout|timestamp|prompt> <val>",
-                    "  request system configuration rescue <save|delete>",
-                    "  request system reboot                   Reboot from active configuration",
-                    "  request security <ike re-initiate | internal-security-association>",
-                ]
-                .join("\n"),
-            )
+            let sub = tokens[1].to_ascii_lowercase();
+            let resolved_help = match resolve_command_typed(
+                &sub,
+                &["apropos", "reference", "syslog", "tip", "topic"],
+            ) {
+                Ok(v) => v,
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
+                    return CliOutput::err(syntax_caret(tokens, 1, "unknown 'help' argument"));
+                }
+            };
+            match resolved_help {
+                "tip" => {
+                    if tokens.len() > 2 {
+                        return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+                    }
+                    CliOutput::ok(
+                        "Tip: Use '?' at any point for context-sensitive help, or '| display set' to view configuration as set commands.",
+                    )
+                }
+                "apropos" => {
+                    let Some(kw) = tokens.get(2) else {
+                        return CliOutput::err("error: missing search keyword after 'help apropos'");
+                    };
+                    if tokens.len() > 3 {
+                        return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+                    }
+                    let needle = kw.to_ascii_lowercase();
+                    let matches: Vec<&str> = OP_HELP_LINES
+                        .iter()
+                        .skip(1)
+                        .copied()
+                        .filter(|l| l.to_ascii_lowercase().contains(&needle))
+                        .collect();
+                    if matches.is_empty() {
+                        CliOutput::ok(format!("No help entries matching '{kw}'."))
+                    } else {
+                        CliOutput::ok(matches.join("\n"))
+                    }
+                }
+                "reference" | "syslog" | "topic" => {
+                    if tokens.len() > 3 {
+                        return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+                    }
+                    if let Some(topic) = tokens.get(2) {
+                        CliOutput::ok(format!(
+                            "Help {resolved_help} for '{topic}': use '?' after commands or 'help apropos {topic}' for matching commands."
+                        ))
+                    } else {
+                        CliOutput::ok(format!(
+                            "Usage: help {resolved_help} <topic>\nUse 'help apropos <keyword>' to search commands."
+                        ))
+                    }
+                }
+                _ => unreachable!(),
+            }
         }
         "ping" => execute_ping(topo, engine, dev_id, tokens),
         "traceroute" => execute_traceroute(topo, engine, dev_id, tokens),
         "clear" => execute_clear(topo, dev_id, tokens),
         "file" => execute_file(topo, dev_id, tokens),
-        "test" => execute_test(topo, dev_id, tokens),
+        "test" => execute_test(topo, dev_id, session, tokens),
         "request" => execute_request(topo, dev_id, session, tokens),
         "set" => {
             if tokens.len() < 2 {
@@ -1612,6 +1775,9 @@ fn execute_ping(
             );
 
             if rapid {
+                if res.lines.first().is_some_and(|l| l.starts_with("ping:")) {
+                    return CliOutput::ok(res.lines.join("\n"));
+                }
                 let mut out = vec![format!("PING {v4} ({v4}): {size} data bytes")];
                 let mut dots = String::new();
                 for l in &res.lines {
@@ -1641,7 +1807,9 @@ fn execute_ping(
             if size != 56 {
                 let mut lines = res.lines;
                 if let Some(first) = lines.first_mut() {
-                    *first = format!("PING {v4}: {size} data bytes");
+                    if first.starts_with("PING ") {
+                        *first = format!("PING {v4}: {size} data bytes");
+                    }
                 }
                 for line in &mut lines {
                     if line.starts_with("64 bytes from") {
@@ -1822,6 +1990,22 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
     let Some(dev) = topo.devices.get_mut(&dev_id) else {
         return CliOutput::err("error: device not found");
     };
+
+    let is_l3 = dev.kind.is_l3_capable();
+    let has_switching = dev.kind.supports_ethernet_switching();
+    let is_legacy = dev.kind.is_switch() && dev.os_mode == crate::model::SwitchOsMode::Legacy;
+
+    let allowed = match resolved_clear {
+        "arp" | "interfaces" | "ipv6" | "lldp" => true,
+        "dot1x" | "ethernet-switching" => has_switching,
+        "bgp" | "dhcp" | "firewall" | "ospf" | "security" => is_l3,
+        _ => false,
+    };
+    if !allowed {
+        return CliOutput::err(format!(
+            "error: 'clear {resolved_clear}' is not supported on this device platform"
+        ));
+    }
 
     match resolved_clear {
         "arp" => {
@@ -2074,8 +2258,18 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     }
                     return CliOutput::ok("Cleared 802.1X sessions on all interfaces.");
                 }
-                if let Some(p) = dev.dot1x_ports.get_mut(target) {
-                    p.authenticated_macs.clear();
+                let dot1x_key = if dev.dot1x_ports.contains_key(target) {
+                    Some(target)
+                } else {
+                    target
+                        .strip_suffix(".0")
+                        .filter(|phys| dev.dot1x_ports.contains_key(*phys))
+                };
+                if let Some(k) = dot1x_key {
+                    let k_owned = k.to_string();
+                    if let Some(p) = dev.dot1x_ports.get_mut(&k_owned) {
+                        p.authenticated_macs.clear();
+                    }
                     return CliOutput::ok(format!("Cleared 802.1X sessions on {target}."));
                 }
                 return CliOutput::err(format!("error: 802.1X interface '{target}' not found"));
@@ -2208,7 +2402,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     match resolved_nat {
                         "all" => {
                             dev.nat_sessions.clear();
-                            dev.security.dnat_reverse.clear();
+                            dev.security.clear_dnat_reverse();
                             for r in &mut dev.nat_rules {
                                 r.hit_count = 0;
                             }
@@ -2222,7 +2416,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                             }
                         }
                         "destination" => {
-                            dev.security.dnat_reverse.clear();
+                            dev.security.clear_dnat_reverse();
                             for r in &mut dev.nat_rules {
                                 if r.kind == NatKind::Destination {
                                     r.hit_count = 0;
@@ -2238,7 +2432,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                         }
                         "incoming-table" => {
                             dev.nat_sessions.clear();
-                            dev.security.dnat_reverse.clear();
+                            dev.security.clear_dnat_reverse();
                         }
                         "statistics" => {
                             for r in &mut dev.nat_rules {
@@ -2448,6 +2642,11 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
             if tokens.len() > 3 {
                 return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
             }
+            if !is_legacy {
+                return CliOutput::err(format!(
+                    "error: 'clear ethernet-switching {resolved_es}' is only supported in Legacy Non-ELS mode"
+                ));
+            }
             if resolved_es == "mac-learning-log" {
                 return CliOutput::err(
                     "error: 'clear ethernet-switching mac-learning-log' is not implemented in simulation",
@@ -2499,6 +2698,13 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                 iface.rx_frames = 0;
                 iface.tx_frames = 0;
                 return CliOutput::ok(format!("Cleared statistics for interface {target}."));
+            }
+            if let Some(base) = target.strip_suffix(".0") {
+                if let Some(iface) = dev.interfaces.get_mut(base).filter(|i| !i.is_logical) {
+                    iface.rx_frames = 0;
+                    iface.tx_frames = 0;
+                    return CliOutput::ok(format!("Cleared statistics for interface {target}."));
+                }
             }
             CliOutput::err(format!("error: interface {target} not found"))
         }
@@ -2576,7 +2782,12 @@ fn execute_file(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cli
     CliOutput::err(syntax_caret(tokens, 1, "unknown file operation"))
 }
 
-fn execute_test(topo: &Topology, dev_id: DeviceId, tokens: &[String]) -> CliOutput {
+fn execute_test(
+    topo: &Topology,
+    dev_id: DeviceId,
+    session: &CliSession,
+    tokens: &[String],
+) -> CliOutput {
     let Some(dev) = topo.devices.get(&dev_id) else {
         return CliOutput::err("error: device not found");
     };
@@ -2644,7 +2855,8 @@ fn execute_test(topo: &Topology, dev_id: DeviceId, tokens: &[String]) -> CliOutp
         let Some(j) = &dev.junos else {
             return CliOutput::err("error: device does not run Junos OS");
         };
-        return match JunosConfigState::validate_node_for_kind(&j.candidate, dev.os_mode, dev.kind) {
+        let cand = effective_candidate(j, session);
+        return match JunosConfigState::validate_node_for_kind(cand, dev.os_mode, dev.kind) {
             Ok(()) => CliOutput::ok("configuration check succeeds"),
             Err(e) => CliOutput::err(e),
         };
@@ -2725,7 +2937,7 @@ fn execute_request(
             dev.firewall_counters.clear();
             dev.junos_dhcp_leases.clear();
             dev.security.flow_sessions.clear();
-            dev.security.dnat_reverse.clear();
+            dev.security.clear_dnat_reverse();
             dev.security.security_logs.clear();
             if let Some(j) = &mut dev.junos {
                 j.exclusive_lock = None;
@@ -2740,6 +2952,15 @@ fn execute_request(
         topo.recompute_link_states();
         return CliOutput::ok(
             "Rebooting system...\nSystem rebooted cleanly from active configuration.",
+        );
+    }
+    if !topo
+        .devices
+        .get(&dev_id)
+        .is_some_and(|d| d.kind.is_l3_capable())
+    {
+        return CliOutput::err(
+            "error: 'request security' is not supported on this device platform",
         );
     }
     let Some(sub2) = tokens.get(2).map(|s| s.to_ascii_lowercase()) else {
@@ -3311,7 +3532,7 @@ fn execute_configuration(
             }
             let src_low = src.to_ascii_lowercase();
             let is_terminal = src_low == "terminal";
-            let is_relative = is_set && src_low == "relative";
+            let is_relative = (is_set || is_merge) && src_low == "relative";
             if is_terminal || is_relative {
                 if is_override && has_any_protected(effective_candidate(junos, session)) {
                     return CliOutput::err("error: cannot override protected configuration");

@@ -37,68 +37,81 @@ pub fn show_lab_browser_window(ctx: &egui::Context, app: &mut LabApp) {
 
                 cols[1].heading("Lab Details & Verifier");
                 cols[1].separator();
-                if let Some(spec) = labs.iter().find(|l| l.id == app.selected_lab_id) {
-                    cols[1].label(RichText::new(spec.title).strong().size(15.0));
-                    cols[1].label(
-                        RichText::new(format!("Track: {} · Level: {}", spec.track, spec.difficulty))
-                            .small()
-                            .color(crate::theme::accent_primary(cols[1].visuals().dark_mode)),
-                    );
-                    cols[1].add_space(6.0);
-                    cols[1].label(spec.summary);
-                    cols[1].add_space(6.0);
-                    cols[1].label(RichText::new("Objectives:").strong());
-                    for obj in spec.objectives {
-                        cols[1].label(format!("  • {obj}"));
-                    }
-                    cols[1].add_space(10.0);
-                    cols[1].horizontal(|ui| {
-                        if ui.button("Load This Lab").clicked() {
-                            app.request_action(
-                                ctx,
-                                PendingDiscardAction::LoadCuratedLab(spec.id.to_string()),
+                egui::ScrollArea::vertical()
+                    .id_salt("lab_detail_scroll")
+                    .auto_shrink([false, false])
+                    .show(&mut cols[1], |ui| {
+                        if let Some(spec) = labs.iter().find(|l| l.id == app.selected_lab_id) {
+                            ui.label(RichText::new(spec.title).strong().size(15.0));
+                            ui.label(
+                                RichText::new(format!(
+                                    "Track: {} · Level: {}",
+                                    spec.track, spec.difficulty
+                                ))
+                                .small()
+                                .color(crate::theme::accent_primary(ui.visuals().dark_mode)),
                             );
-                        }
-                        if ui.button("Verify Active Topology").clicked() {
-                            let prev_mode = app.engine.mode;
-                            app.engine.mode = junos_core::SimMode::Realtime;
-                            app.lab_report =
-                                Some(verify_lab(spec.id, &mut app.topology, &mut app.engine));
-                            app.engine.mode = prev_mode;
+                            ui.add_space(6.0);
+                            ui.label(spec.summary);
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Objectives:").strong());
+                            for obj in spec.objectives {
+                                ui.label(format!("  • {obj}"));
+                            }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Load This Lab").clicked() {
+                                    app.request_action(
+                                        ctx,
+                                        PendingDiscardAction::LoadCuratedLab(spec.id.to_string()),
+                                    );
+                                }
+                                if ui.button("Verify Active Topology").clicked() {
+                                    let prev_mode = app.engine.mode;
+                                    app.engine.mode = junos_core::SimMode::Realtime;
+                                    app.lab_report = Some(verify_lab(
+                                        spec.id,
+                                        &mut app.topology,
+                                        &mut app.engine,
+                                    ));
+                                    app.engine.mode = prev_mode;
+                                }
+                            });
+
+                            if let Some(rep) = &app.lab_report {
+                                ui.add_space(8.0);
+                                ui.separator();
+                                let header_col = if rep.all_passed() {
+                                    Color32::from_rgb(16, 185, 129)
+                                } else {
+                                    Color32::from_rgb(245, 158, 11)
+                                };
+                                ui.label(
+                                    RichText::new(if rep.all_passed() {
+                                        "Verification: ALL CHECKS PASSED"
+                                    } else {
+                                        "Verification Results:"
+                                    })
+                                    .strong()
+                                    .color(header_col),
+                                );
+                                for chk in &rep.checks {
+                                    let (badge, col) = if chk.passed {
+                                        ("[PASS]", Color32::from_rgb(52, 211, 153))
+                                    } else {
+                                        ("[FAIL]", Color32::from_rgb(248, 113, 113))
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.colored_label(col, badge);
+                                        ui.label(RichText::new(&chk.name).strong());
+                                        ui.label(
+                                            RichText::new(&chk.detail).small().color(Color32::GRAY),
+                                        );
+                                    });
+                                }
+                            }
                         }
                     });
-
-                    if let Some(rep) = &app.lab_report {
-                        cols[1].add_space(8.0);
-                        cols[1].separator();
-                        let header_col = if rep.all_passed() {
-                            Color32::from_rgb(16, 185, 129)
-                        } else {
-                            Color32::from_rgb(245, 158, 11)
-                        };
-                        cols[1].label(
-                            RichText::new(if rep.all_passed() {
-                                "Verification: ALL CHECKS PASSED"
-                            } else {
-                                "Verification Results:"
-                            })
-                            .strong()
-                            .color(header_col),
-                        );
-                        for chk in &rep.checks {
-                            let (badge, col) = if chk.passed {
-                                ("[PASS]", Color32::from_rgb(52, 211, 153))
-                            } else {
-                                ("[FAIL]", Color32::from_rgb(248, 113, 113))
-                            };
-                            cols[1].horizontal_wrapped(|ui| {
-                                ui.colored_label(col, badge);
-                                ui.label(RichText::new(&chk.name).strong());
-                                ui.label(RichText::new(&chk.detail).small().color(Color32::GRAY));
-                            });
-                        }
-                    }
-                }
             });
         });
 

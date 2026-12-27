@@ -611,11 +611,11 @@ fn build_jncia_ipv6_fw_sec() -> Topology {
         &[
             "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:10::1/64",
             "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:20::1/64",
-            "set firewall family inet filter re-protect term allow-icmp from protocol icmp",
-            "set firewall family inet filter re-protect term allow-icmp then count icmp-cnt",
-            "set firewall family inet filter re-protect term allow-icmp then accept",
-            "set firewall family inet filter re-protect term allow-all then accept",
-            "set interfaces lo0 unit 0 family inet filter input re-protect",
+            "set firewall family inet6 filter re-protect term allow-icmp from protocol icmpv6",
+            "set firewall family inet6 filter re-protect term allow-icmp then count icmp-cnt",
+            "set firewall family inet6 filter re-protect term allow-icmp then accept",
+            "set firewall family inet6 filter re-protect term allow-all then accept",
+            "set interfaces lo0 unit 0 family inet6 filter input re-protect",
         ],
     );
     topo.recompute_link_states();

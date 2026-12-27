@@ -439,13 +439,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
             }
             ui.separator();
             if ui.button("Delete Device").clicked() {
-                app.push_undo_snapshot();
-                app.topology.remove_device(did);
-                app.cli_windows.remove(&did);
-                app.pc_windows.remove(&did);
-                if app.selected_device == Some(did) {
-                    app.selected_device = None;
-                }
+                app.delete_device(did);
                 ui.close_menu();
             }
         });
@@ -629,8 +623,11 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
 
     // Drag-and-drop from left palette onto canvas
     if let Some(payload) = egui::DragAndDrop::payload::<PaletteItem>(ui.ctx()) {
-        if response.hovered() && ui.input(|i| i.pointer.any_released()) {
-            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+        if response.contains_pointer() && ui.input(|i| i.pointer.any_released()) {
+            if let Some(pos) = ui
+                .input(|i| i.pointer.interact_pos())
+                .or_else(|| ui.ctx().pointer_latest_pos())
+            {
                 app.push_undo_snapshot();
                 let world = to_world(pos);
                 let did = app

@@ -1,11 +1,13 @@
-use egui::{Color32, FontId, Key, RichText, Stroke};
+use egui::{Color32, FontId, Key, Modifiers, RichText, Stroke};
 use junos_core::{
     complete_cli_with_trigger, execute_cli_line, execute_pc_command_full, help_cli,
     resolve_hostname, CompletionTrigger, DeviceId, ServiceProto, SimEngine, Topology,
 };
 
 use crate::windows::cli_shortcuts::{
-    handle_terminal_shortcuts, set_cursor_pos, TerminalShortcutResult,
+    clear_text_edit_undoer, consume_key_exact, extract_help_query, handle_terminal_shortcuts,
+    set_cursor_pos, should_trigger_space_completion, should_trigger_tab_completion,
+    TerminalShortcutResult,
 };
 use crate::windows::pc::{PcApp, PcWindowState};
 
@@ -113,31 +115,43 @@ pub fn draw_command_prompt(
                             }
 
                             let prev_input = win.term_input.clone();
-                            let tab_pressed =
-                                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut win.term_input)
-                                    .id(input_id)
-                                    .frame(false)
-                                    .font(FontId::monospace(13.0))
-                                    .text_color(Color32::from_rgb(241, 245, 249))
-                                    .desired_width(ui.available_width())
-                                    .lock_focus(true),
-                            );
+                            let had_focus = ctx.memory(|m| m.has_focus(input_id));
+                            let tab_pressed = had_focus
+                                && !win.remote_session.loading_set
+                                && consume_key_exact(ui, Modifiers::NONE, Key::Tab);
+                            let output = egui::TextEdit::singleline(&mut win.term_input)
+                                .id(input_id)
+                                .frame(false)
+                                .font(FontId::monospace(13.0))
+                                .text_color(Color32::from_rgb(241, 245, 249))
+                                .desired_width(ui.available_width())
+                                .lock_focus(true)
+                                .show(ui);
+                            let resp = output.response;
+                            let cursor_at_end = {
+                                let end = win.term_input.chars().count();
+                                output
+                                    .cursor_range
+                                    .map(|r| {
+                                        r.primary.ccursor.index == end
+                                            && r.secondary.ccursor.index == end
+                                    })
+                                    .unwrap_or(true)
+                            };
 
                             if win.term_needs_focus {
                                 resp.request_focus();
                                 win.term_needs_focus = false;
                             }
 
-                            if win.remote_session.complete_on_space
-                                && resp.changed()
-                                && win.term_input.len() == prev_input.len() + 1
-                                && win.term_input.ends_with(' ')
-                                && win.term_input.starts_with(&prev_input)
-                                && !prev_input.trim().is_empty()
-                                && !prev_input.ends_with(' ')
-                            {
+                            if should_trigger_space_completion(
+                                win.remote_session.complete_on_space,
+                                win.remote_session.loading_set,
+                                resp.changed(),
+                                &prev_input,
+                                &win.term_input,
+                                cursor_at_end,
+                            ) {
                                 if let Some(tdev) = topo.devices.get(&target_id) {
                                     let res = complete_cli_with_trigger(
                                         tdev,
@@ -155,7 +169,13 @@ pub fn draw_command_prompt(
                                 }
                             }
 
-                            if resp.has_focus() && tab_pressed {
+                            if should_trigger_tab_completion(
+                                had_focus || resp.has_focus(),
+                                win.remote_session.loading_set,
+                                tab_pressed,
+                                &win.term_input,
+                                cursor_at_end,
+                            ) {
                                 if let Some(tdev) = topo.devices.get(&target_id) {
                                     let res = complete_cli_with_trigger(
                                         tdev,
@@ -176,10 +196,18 @@ pub fn draw_command_prompt(
                                     }
                                 }
                                 resp.request_focus();
+                            } else if tab_pressed {
+                                resp.request_focus();
                             }
 
-                            if resp.has_focus() && win.term_input.ends_with('?') {
-                                let q = win.term_input.trim_end_matches('?').to_string();
+                            if let Some(q) = extract_help_query(
+                                win.remote_session.loading_set,
+                                resp.has_focus(),
+                                resp.changed(),
+                                &prev_input,
+                                &win.term_input,
+                                cursor_at_end,
+                            ) {
                                 win.term_input = q.clone();
                                 if let Some(tdev) = topo.devices.get(&target_id) {
                                     let items = help_cli(tdev, &win.remote_session, &q);
@@ -226,6 +254,7 @@ pub fn draw_command_prompt(
                                         }
                                     }
                                 }
+                                clear_text_edit_undoer(ctx, input_id);
                                 resp.request_focus();
                             }
                         });
@@ -494,28 +523,41 @@ pub fn draw_serial_terminal(
                         }
 
                         let prev = win.serial_input.clone();
-                        let tab = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut win.serial_input)
-                                .id(input_id)
-                                .frame(false)
-                                .font(FontId::monospace(13.0))
-                                .text_color(Color32::from_rgb(241, 245, 249))
-                                .desired_width(ui.available_width())
-                                .lock_focus(true),
-                        );
+                        let had_focus = ctx.memory(|m| m.has_focus(input_id));
+                        let tab = had_focus
+                            && !win.serial_session.loading_set
+                            && consume_key_exact(ui, Modifiers::NONE, Key::Tab);
+                        let output = egui::TextEdit::singleline(&mut win.serial_input)
+                            .id(input_id)
+                            .frame(false)
+                            .font(FontId::monospace(13.0))
+                            .text_color(Color32::from_rgb(241, 245, 249))
+                            .desired_width(ui.available_width())
+                            .lock_focus(true)
+                            .show(ui);
+                        let resp = output.response;
+                        let cursor_at_end = {
+                            let end = win.serial_input.chars().count();
+                            output
+                                .cursor_range
+                                .map(|r| {
+                                    r.primary.ccursor.index == end
+                                        && r.secondary.ccursor.index == end
+                                })
+                                .unwrap_or(true)
+                        };
                         if win.serial_needs_focus {
                             resp.request_focus();
                             win.serial_needs_focus = false;
                         }
-                        if win.serial_session.complete_on_space
-                            && resp.changed()
-                            && win.serial_input.len() == prev.len() + 1
-                            && win.serial_input.ends_with(' ')
-                            && win.serial_input.starts_with(&prev)
-                            && !prev.trim().is_empty()
-                            && !prev.ends_with(' ')
-                        {
+                        if should_trigger_space_completion(
+                            win.serial_session.complete_on_space,
+                            win.serial_session.loading_set,
+                            resp.changed(),
+                            &prev,
+                            &win.serial_input,
+                            cursor_at_end,
+                        ) {
                             if let Some(tdev) = topo.devices.get(&target_id) {
                                 let res = complete_cli_with_trigger(
                                     tdev,
@@ -524,10 +566,21 @@ pub fn draw_serial_terminal(
                                     CompletionTrigger::Space,
                                 );
                                 win.serial_input = res.completed;
+                                if res.ambiguous && !res.matches.is_empty() {
+                                    win.serial_output.push(format!("{prompt}{prev}"));
+                                    win.serial_output.push("ambiguous command".into());
+                                    win.serial_output.push(format_help(&res.matches));
+                                }
                                 set_cursor_pos(ctx, input_id, win.serial_input.chars().count());
                             }
                         }
-                        if resp.has_focus() && tab {
+                        if should_trigger_tab_completion(
+                            had_focus || resp.has_focus(),
+                            win.serial_session.loading_set,
+                            tab,
+                            &win.serial_input,
+                            cursor_at_end,
+                        ) {
                             if let Some(tdev) = topo.devices.get(&target_id) {
                                 let res = complete_cli_with_trigger(
                                     tdev,
@@ -542,12 +595,24 @@ pub fn draw_serial_terminal(
                                         input_id,
                                         win.serial_input.chars().count(),
                                     );
+                                } else if !res.matches.is_empty() {
+                                    win.serial_output
+                                        .push(format!("{prompt}{}", win.serial_input));
+                                    win.serial_output.push(format_help(&res.matches));
                                 }
                             }
                             resp.request_focus();
+                        } else if tab {
+                            resp.request_focus();
                         }
-                        if resp.has_focus() && win.serial_input.ends_with('?') {
-                            let q = win.serial_input.trim_end_matches('?').to_string();
+                        if let Some(q) = extract_help_query(
+                            win.serial_session.loading_set,
+                            resp.has_focus(),
+                            resp.changed(),
+                            &prev,
+                            &win.serial_input,
+                            cursor_at_end,
+                        ) {
                             win.serial_input = q.clone();
                             if let Some(tdev) = topo.devices.get(&target_id) {
                                 let items = help_cli(tdev, &win.serial_session, &q);
@@ -582,6 +647,7 @@ pub fn draw_serial_terminal(
                                     win.serial_output.push(out.text);
                                 }
                             }
+                            clear_text_edit_undoer(ctx, input_id);
                             resp.request_focus();
                         }
                     });
@@ -696,6 +762,10 @@ fn apply_junos_shortcut_outcome(
     if let Some(old) = sc.cancel_line {
         output.push(format!("{prompt}{old}^C"));
         session.loading_set = false;
+        session.loading_relative = false;
+        session.loading_override = false;
+        session.loading_hierarchical = false;
+        session.loading_buffer.clear();
     }
     if sc.redraw_line {
         output.push(format!("{prompt}{input}"));
@@ -723,4 +793,46 @@ fn format_help(items: &[(String, String)]) -> String {
         .map(|(k, d)| format!("  {k:<22} {d}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use junos_core::{CliSession, DeviceKind};
+
+    #[test]
+    fn test_ctrl_c_resets_all_loading_fields() {
+        let mut topo = Topology::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let mut engine = SimEngine::new();
+        let mut session = CliSession {
+            loading_set: true,
+            loading_relative: true,
+            loading_override: true,
+            loading_hierarchical: true,
+            loading_buffer: vec!["interfaces {".into()],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sc = TerminalShortcutResult {
+            cancel_line: Some("partial".into()),
+            ..Default::default()
+        };
+        let mutated = apply_junos_shortcut_outcome(
+            sc,
+            "lab@R1# ",
+            "",
+            &mut out,
+            r1,
+            &mut session,
+            &mut topo,
+            &mut engine,
+        );
+        assert!(!mutated);
+        assert!(!session.loading_set);
+        assert!(!session.loading_relative);
+        assert!(!session.loading_override);
+        assert!(!session.loading_hierarchical);
+        assert!(session.loading_buffer.is_empty());
+    }
 }

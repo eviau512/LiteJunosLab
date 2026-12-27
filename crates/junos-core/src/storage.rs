@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::host::HostState;
 use crate::junos::apply_junos_config;
 use crate::model::Topology;
 
@@ -33,6 +34,9 @@ pub fn load_from_string(json: &str) -> Result<ProjectFile, String> {
     for dev in file.topology.devices.values_mut() {
         if dev.junos.is_some() {
             apply_junos_config(dev);
+        }
+        if dev.host.is_some() {
+            HostState::apply_to_device_interfaces(dev);
         }
     }
     file.topology.recompute_link_states();

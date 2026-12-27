@@ -135,9 +135,22 @@ impl DhcpServerConfig {
         if let Some(&existing) = self.leases.get(&key) {
             return Some(existing);
         }
+        let subnet = Ipv4Cidr::new(self.start_ip, self.prefix_len).ok()?;
+        let network = subnet.network();
+        let broadcast = subnet.broadcast();
         let start_u32 = u32::from(self.start_ip);
         for offset in 0..u32::from(self.max_users) {
-            let candidate = Ipv4Addr::from(start_u32 + offset);
+            let cand_u32 = start_u32.checked_add(offset)?;
+            let candidate = Ipv4Addr::from(cand_u32);
+            if !subnet.contains(candidate) {
+                break;
+            }
+            if candidate.is_unspecified() || candidate.is_broadcast() {
+                continue;
+            }
+            if self.prefix_len < 31 && (candidate == network || candidate == broadcast) {
+                continue;
+            }
             if !self.leases.values().any(|&ip| ip == candidate) {
                 self.leases.insert(key, candidate);
                 return Some(candidate);
@@ -322,7 +335,7 @@ impl HostState {
         if let Some(wlan) = dev.interfaces.get_mut("wlan0") {
             wlan.ipv4 = host.wlan_ip.into_iter().collect();
             let mut v6s: Vec<Ipv6Cidr> = host.wlan_ipv6.into_iter().collect();
-            if host.wlan_ipv6.is_some() {
+            if host.wlan_ipv6.is_some() || host.ipv6_mode != Ipv6ConfigMode::Static {
                 let ll = wlan.mac.link_local_ipv6();
                 if !v6s.contains(&ll) {
                     v6s.push(ll);
@@ -389,14 +402,31 @@ pub fn evaluate_ipv6_firewall(
         if r.proto != FirewallProto::Any && r.proto != proto {
             continue;
         }
-        let remote = r.remote_ip.trim();
-        if !remote.is_empty() && !remote.eq_ignore_ascii_case("any") && remote != "::/0" {
-            if let Ok(cidr) = remote.parse::<Ipv6Cidr>() {
+        let remote_norm: String = r.remote_ip.split_whitespace().collect();
+        let wild_t = r.wildcard.trim();
+        if !remote_norm.is_empty() && !remote_norm.eq_ignore_ascii_case("any") {
+            if let Ok(cidr) = remote_norm.parse::<Ipv6Cidr>() {
+                if !wild_t.is_empty()
+                    && wild_t != "0.0.0.0"
+                    && wild_t != "::"
+                    && wild_t.parse::<Ipv6Addr>().is_err()
+                {
+                    continue;
+                }
                 if !cidr.contains(src_ip) {
                     continue;
                 }
-            } else if let Ok(ip) = remote.parse::<Ipv6Addr>() {
-                if ip != src_ip {
+            } else if let Ok(ip) = remote_norm.parse::<Ipv6Addr>() {
+                if wild_t.is_empty() || wild_t == "0.0.0.0" || wild_t == "::" {
+                    if ip != src_ip {
+                        continue;
+                    }
+                } else if let Ok(wild6) = wild_t.parse::<Ipv6Addr>() {
+                    let mask = !u128::from(wild6);
+                    if (u128::from(src_ip) & mask) != (u128::from(ip) & mask) {
+                        continue;
+                    }
+                } else {
                     continue;
                 }
             } else {
@@ -420,23 +450,28 @@ pub fn evaluate_ipv6_firewall(
 
 fn ipv4_matches_wildcard(ip: Ipv4Addr, remote: &str, wildcard: &str) -> bool {
     let remote_t = remote.trim();
-    if remote_t.is_empty()
-        || remote_t.eq_ignore_ascii_case("any")
-        || remote_t == "0.0.0.0" && wildcard.trim() == "255.255.255.255"
-    {
+    let wild_t = wildcard.trim();
+    if remote_t.is_empty() || remote_t.eq_ignore_ascii_case("any") {
         return true;
     }
     if let Ok(cidr) = remote_t.parse::<Ipv4Cidr>() {
+        if !wild_t.is_empty() && wild_t.parse::<Ipv4Addr>().is_err() {
+            return false;
+        }
         return cidr.contains(ip);
     }
     let Ok(rem_ip) = remote_t.parse::<Ipv4Addr>() else {
         return false;
     };
-    let wild_u32 = wildcard
-        .trim()
-        .parse::<Ipv4Addr>()
-        .map(u32::from)
-        .unwrap_or(0);
-    let mask = !wild_u32;
+    if wild_t.is_empty() {
+        if rem_ip.is_unspecified() {
+            return true;
+        }
+        return ip == rem_ip;
+    }
+    let Ok(wild_ip) = wild_t.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let mask = !u32::from(wild_ip);
     (u32::from(ip) & mask) == (u32::from(rem_ip) & mask)
 }

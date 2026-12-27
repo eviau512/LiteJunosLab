@@ -34,7 +34,7 @@ pub fn recompute_lags(topo: &mut Topology) {
                     *entry = true;
                 }
             }
-            let list: Vec<(String, bool)> = dev
+            let base_up_map: BTreeMap<String, bool> = dev
                 .interfaces
                 .keys()
                 .filter(|k| k.starts_with("ae") && !k.contains('.'))
@@ -44,6 +44,21 @@ pub fn recompute_lags(topo: &mut Topology) {
                     (ae.clone(), up)
                 })
                 .collect();
+            let mut list: Vec<(String, bool)> = base_up_map
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect();
+            // Also propagate operational state to tagged LAG logical sub-interfaces (`aeX.Y`)
+            for (if_name, iface) in &dev.interfaces {
+                if if_name.starts_with("ae") && if_name.contains('.') {
+                    let base = if_name.split('.').next().unwrap_or(if_name);
+                    let parent_up = base_up_map
+                        .get(base)
+                        .copied()
+                        .unwrap_or_else(|| ae_states.get(base).copied().unwrap_or(false));
+                    list.push((if_name.clone(), parent_up && iface.admin_up));
+                }
+            }
             (did, list)
         })
         .collect();
@@ -57,6 +72,48 @@ pub fn recompute_lags(topo: &mut Topology) {
             }
         }
     }
+}
+
+fn lldp_disabled_on_interface(dev: &Device, if_name: &str) -> bool {
+    let Some(j) = &dev.junos else {
+        return false;
+    };
+    let Some(lldp) = j
+        .active
+        .get_path(&["protocols".into(), "lldp".into()])
+        .filter(|n| n.active)
+    else {
+        return false;
+    };
+    if lldp.children.get("disable").is_some_and(|n| n.active) {
+        return true;
+    }
+    let Some(if_root) = lldp.children.get("interface").filter(|n| n.active) else {
+        return false;
+    };
+    let norm_target = crate::protocols::security::normalize_protocol_if_name(if_name);
+    let mut explicit_seen = false;
+    for (k, node) in &if_root.children {
+        if !node.active || k == "all" {
+            continue;
+        }
+        if crate::protocols::security::normalize_protocol_if_name(k) == norm_target {
+            explicit_seen = true;
+            if node.children.get("disable").is_some_and(|d| d.active) {
+                return true;
+            }
+        }
+    }
+    if !explicit_seen
+        && if_root
+            .children
+            .get("all")
+            .filter(|n| n.active)
+            .is_some_and(|n| n.children.get("disable").is_some_and(|d| d.active))
+    {
+        return true;
+    }
+    false
 }
 
 pub fn sync_lldp_tables(topo: &mut Topology) {
@@ -80,36 +137,12 @@ pub fn sync_lldp_tables(topo: &mut Topology) {
 
         let mut neighs = BTreeMap::new();
         for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.is_up()) {
-            let iface_lldp_disabled = dev
-                .junos
-                .as_ref()
-                .and_then(|j| {
-                    j.active.get_path(&[
-                        "protocols".into(),
-                        "lldp".into(),
-                        "interface".into(),
-                        iface.name.clone(),
-                        "disable".into(),
-                    ])
-                })
-                .is_some_and(|n| n.active);
-            if iface_lldp_disabled {
+            if lldp_disabled_on_interface(dev, &iface.name) {
                 continue;
             }
             if let Some((_, peer_id, peer_if)) = topo.peer_of(did, &iface.name) {
                 if let Some(peer) = topo.devices.get(&peer_id) {
-                    let peer_disabled = peer
-                        .junos
-                        .as_ref()
-                        .and_then(|j| {
-                            j.active.get_path(&[
-                                "protocols".into(),
-                                "lldp".into(),
-                                "disable".into(),
-                            ])
-                        })
-                        .is_some_and(|n| n.active);
-                    if peer_disabled {
+                    if lldp_disabled_on_interface(peer, &peer_if) {
                         continue;
                     }
                     let peer_mac = peer
@@ -237,12 +270,69 @@ struct BridgeInfo {
 }
 
 impl BridgeInfo {
-    fn port_cfg(&self, if_name: &str) -> StpPortCfg {
-        self.port_cfgs
+    fn port_cfg_for(&self, dev: &Device, if_name: &str) -> StpPortCfg {
+        let mut cfg = self
+            .port_cfgs
             .get(if_name)
-            .or_else(|| self.port_cfgs.get("all"))
             .cloned()
-            .unwrap_or_default()
+            .or_else(|| {
+                if if_name.starts_with("ae") {
+                    dev.lag_members
+                        .iter()
+                        .filter(|(_, ae)| ae.as_str() == if_name)
+                        .find_map(|(phys, _)| self.port_cfgs.get(phys).cloned())
+                } else {
+                    dev.lag_members
+                        .get(if_name)
+                        .and_then(|ae| self.port_cfgs.get(ae).cloned())
+                }
+            })
+            .or_else(|| self.port_cfgs.get("all").cloned())
+            .unwrap_or_default();
+        if if_name.starts_with("ae") {
+            let member_no_root = dev
+                .lag_members
+                .iter()
+                .filter(|(_, ae)| ae.as_str() == if_name)
+                .any(|(phys, _)| self.port_cfgs.get(phys).is_some_and(|c| c.no_root_port));
+            if member_no_root {
+                cfg.no_root_port = true;
+            }
+        } else if let Some(ae) = dev.lag_members.get(if_name) {
+            if self.port_cfgs.get(ae).is_some_and(|c| c.no_root_port) {
+                cfg.no_root_port = true;
+            }
+        }
+        cfg
+    }
+}
+
+fn port_sort_key(if_name: &str) -> (String, Vec<u32>) {
+    let prefix: String = if_name
+        .chars()
+        .take_while(|c| !c.is_ascii_digit())
+        .collect();
+    let nums: Vec<u32> = if_name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect();
+    (prefix, nums)
+}
+
+fn is_l2_switched_port(dev: &Device, if_name: &str) -> bool {
+    let Some(iface) = dev.interfaces.get(if_name) else {
+        return false;
+    };
+    if iface.is_logical || !iface.is_up() {
+        return false;
+    }
+    if let Some(ae) = dev.lag_members.get(if_name) {
+        dev.interfaces
+            .get(ae)
+            .is_some_and(|a| !matches!(a.port_mode, SwitchPortMode::Routed))
+    } else {
+        !matches!(iface.port_mode, SwitchPortMode::Routed)
     }
 }
 
@@ -258,23 +348,19 @@ fn switch_adjacencies(
         };
         let mut seen_peers: BTreeSet<(DeviceId, String)> = BTreeSet::new();
         for iface in dev.interfaces.values() {
-            if iface.is_logical || !iface.is_up() {
-                continue;
-            }
-            if matches!(iface.port_mode, SwitchPortMode::Routed)
-                && !dev.lag_members.contains_key(&iface.name)
-                || dev
-                    .lag_members
-                    .get(&iface.name)
-                    .and_then(|ae| dev.interfaces.get(ae))
-                    .is_some_and(|a| matches!(a.port_mode, SwitchPortMode::Routed))
-            {
+            if !is_l2_switched_port(dev, &iface.name) {
                 continue;
             }
             let Some((_, peer_id, peer_if)) = topo.peer_of(did, &iface.name) else {
                 continue;
             };
             if !enabled_set.contains(&peer_id) {
+                continue;
+            }
+            let Some(peer_dev) = topo.devices.get(&peer_id) else {
+                continue;
+            };
+            if !is_l2_switched_port(peer_dev, &peer_if) {
                 continue;
             }
             let local_logical = dev
@@ -285,7 +371,7 @@ fn switch_adjacencies(
             if !seen_peers.insert((peer_id, local_logical.clone())) {
                 continue;
             }
-            let peer_logical = topo.devices[&peer_id]
+            let peer_logical = peer_dev
                 .lag_members
                 .get(&peer_if)
                 .cloned()
@@ -303,6 +389,12 @@ pub fn recompute_stp(topo: &mut Topology) {
     let mut enabled_set = BTreeSet::new();
     for (&did, dev) in &topo.devices {
         if !dev.kind.supports_ethernet_switching() {
+            continue;
+        }
+        // SRX devices default to routed L3 interfaces; only participate in STP when at least one port is L2-switched.
+        if dev.kind == crate::model::DeviceKind::Srx
+            && !dev.interfaces.keys().any(|k| is_l2_switched_port(dev, k))
+        {
             continue;
         }
         let (enabled, prio, bridge_id, port_cfgs) = stp_enabled_and_bridge_id(dev);
@@ -375,11 +467,11 @@ pub fn recompute_stp(topo: &mut Topology) {
             }
             if let Some(edges) = adj.get(&u) {
                 for (u_if, v, v_if) in edges {
-                    let v_cfg = bridges[v].port_cfg(v_if);
+                    let v_cfg = bridges[v].port_cfg_for(&topo.devices[v], v_if);
                     if v_cfg.no_root_port {
                         continue;
                     }
-                    let u_cfg = bridges[&u].port_cfg(u_if);
+                    let u_cfg = bridges[&u].port_cfg_for(&topo.devices[&u], u_if);
                     let cand_cost = u_cost.saturating_add(v_cfg.cost);
                     let better = match root_cost.get(v) {
                         None => true,
@@ -387,14 +479,19 @@ pub fn recompute_stp(topo: &mut Topology) {
                         Some(&cur) if cand_cost == cur => {
                             let cur_p = parent_bridge[v];
                             let cur_u_if = &parent_port[v];
-                            let cur_u_cfg = bridges[&cur_p].port_cfg(cur_u_if);
-                            (bridges[&u].prio, &bridges[&u].bridge_id, u_cfg.priority, u_if)
-                                < (
-                                    bridges[&cur_p].prio,
-                                    &bridges[&cur_p].bridge_id,
-                                    cur_u_cfg.priority,
-                                    cur_u_if,
-                                )
+                            let cur_u_cfg =
+                                bridges[&cur_p].port_cfg_for(&topo.devices[&cur_p], cur_u_if);
+                            (
+                                bridges[&u].prio,
+                                &bridges[&u].bridge_id,
+                                u_cfg.priority,
+                                port_sort_key(u_if),
+                            ) < (
+                                bridges[&cur_p].prio,
+                                &bridges[&cur_p].bridge_id,
+                                cur_u_cfg.priority,
+                                port_sort_key(cur_u_if),
+                            )
                         }
                         _ => false,
                     };
@@ -419,20 +516,7 @@ pub fn recompute_stp(topo: &mut Topology) {
             let mut port_states = BTreeMap::new();
 
             for iface in dev.interfaces.values() {
-                if !iface.is_up() {
-                    continue;
-                }
-                if iface.is_logical && !iface.name.starts_with("ae") {
-                    continue;
-                }
-                if matches!(iface.port_mode, SwitchPortMode::Routed)
-                    && !dev.lag_members.contains_key(&iface.name)
-                    || dev
-                        .lag_members
-                        .get(&iface.name)
-                        .and_then(|ae| dev.interfaces.get(ae))
-                        .is_some_and(|a| matches!(a.port_mode, SwitchPortMode::Routed))
-                {
+                if !is_l2_switched_port(dev, &iface.name) {
                     continue;
                 }
 
@@ -441,18 +525,18 @@ pub fn recompute_stp(topo: &mut Topology) {
                     .get(&iface.name)
                     .cloned()
                     .unwrap_or_else(|| iface.name.clone());
-                let port_cost = bridges[&u]
-                    .port_cfgs
-                    .get(&iface.name)
-                    .or_else(|| bridges[&u].port_cfgs.get(&logical_if))
-                    .or_else(|| bridges[&u].port_cfgs.get("all"))
-                    .map(|c| c.cost)
-                    .unwrap_or(20_000);
+                let my_port_cfg = bridges[&u].port_cfg_for(dev, &iface.name);
+                let port_cost = my_port_cfg.cost;
 
                 let Some((_, peer_id, peer_if)) = topo.peer_of(u, &iface.name) else {
                     continue;
                 };
-                if !enabled_set.contains(&peer_id) {
+                let peer_is_stp_l2 = enabled_set.contains(&peer_id)
+                    && topo
+                        .devices
+                        .get(&peer_id)
+                        .is_some_and(|pd| is_l2_switched_port(pd, &peer_if));
+                if !peer_is_stp_l2 {
                     port_states.insert(
                         iface.name.clone(),
                         StpPortState {
@@ -484,24 +568,34 @@ pub fn recompute_stp(topo: &mut Topology) {
                     continue;
                 }
 
+                let peer_dev = &topo.devices[&peer_id];
                 let peer_cost = root_cost.get(&peer_id).copied().unwrap_or(u32::MAX);
-                let peer_logical = topo.devices[&peer_id]
+                let peer_logical = peer_dev
                     .lag_members
                     .get(&peer_if)
                     .cloned()
-                    .unwrap_or(peer_if);
-                let peer_is_root_port_towards_me = root_port.get(&peer_id) == Some(&peer_logical);
+                    .unwrap_or_else(|| peer_if.clone());
+                let peer_port_cfg = bridges[&peer_id].port_cfg_for(peer_dev, &peer_if);
+                let peer_is_root_port_towards_me = root_port.get(&peer_id) == Some(&peer_logical)
+                    && parent_bridge.get(&peer_id) == Some(&u)
+                    && parent_port.get(&peer_id) == Some(&logical_if);
 
                 let i_am_designated = if peer_is_root_port_towards_me {
                     true
                 } else {
-                    (my_cost, bridges[&u].prio, &my_bridge, &logical_if)
-                        < (
-                            peer_cost,
-                            bridges[&peer_id].prio,
-                            &bridges[&peer_id].bridge_id,
-                            &peer_logical,
-                        )
+                    (
+                        my_cost,
+                        bridges[&u].prio,
+                        &my_bridge,
+                        my_port_cfg.priority,
+                        port_sort_key(&logical_if),
+                    ) < (
+                        peer_cost,
+                        bridges[&peer_id].prio,
+                        &bridges[&peer_id].bridge_id,
+                        peer_port_cfg.priority,
+                        port_sort_key(&peer_logical),
+                    )
                 };
 
                 if i_am_designated {

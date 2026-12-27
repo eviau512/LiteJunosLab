@@ -149,6 +149,24 @@ pub struct FirewallTerm {
     pub source_port: Option<u16>,
     pub action: FirewallActionKind,
     pub count_name: Option<String>,
+    #[serde(default)]
+    pub extra_source_addresses: Vec<Ipv4Cidr>,
+    #[serde(default)]
+    pub extra_destination_addresses: Vec<Ipv4Cidr>,
+    #[serde(default)]
+    pub extra_source_addresses_v6: Vec<Ipv6Cidr>,
+    #[serde(default)]
+    pub extra_destination_addresses_v6: Vec<Ipv6Cidr>,
+    #[serde(default)]
+    pub extra_protocols: Vec<FirewallMatchProto>,
+    #[serde(default)]
+    pub extra_destination_ports: Vec<u16>,
+    #[serde(default)]
+    pub extra_source_ports: Vec<u16>,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    #[serde(default)]
+    pub next_term: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -245,6 +263,10 @@ pub struct NatRule {
     pub rule_set: Option<String>,
     #[serde(default)]
     pub hit_count: u64,
+    #[serde(default)]
+    pub extra_src_matches: Vec<Ipv4Cidr>,
+    #[serde(default)]
+    pub extra_dst_matches: Vec<Ipv4Cidr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
