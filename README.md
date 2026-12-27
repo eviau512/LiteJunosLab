@@ -1,7 +1,7 @@
 # LiteJunosLab
 
 > [!NOTE]
-> The program is made by Gemini 4 models, quite a lot of features might not implemented, please notify me via GitHub Issue if you've meet any
+> The program is made by Gemini 4 models, quite a lot of features might not implemented due to serious model hallucination or over confidence, please notify me via GitHub Issue if you've meet any
 
 An English-only, pure-Rust (`#![forbid(unsafe_code)]`), lightweight logical network simulator tailored for **JNCIA / JNCIS** certification practice.
 
