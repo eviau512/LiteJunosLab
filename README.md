@@ -1,5 +1,8 @@
 # LiteJunosLab
 
+> [!NOTE]
+> The program is made by Gemini 4 models, quite a lot of features might not implemented, please notify me via GitHub Issue if you've meet any
+
 An English-only, pure-Rust (`#![forbid(unsafe_code)]`), lightweight logical network simulator tailored for **JNCIA / JNCIS** certification practice.
 
 > **Disclaimer**: *LiteJunosLab is an unofficial educational network simulator and is not affiliated with, endorsed by, or sponsored by Juniper Networks or Hewlett Packard Enterprise.*
