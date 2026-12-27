@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::junos::config_tree::ConfigNode;
-use crate::model::{Device, DeviceId, Ipv4Cidr, Ipv6Cidr, RouteNextHop, Topology};
+use crate::model::{Device, DeviceId, DeviceKind, Ipv4Cidr, Ipv6Cidr, RouteNextHop, Topology};
 use crate::protocols::ospf::discover_l2_peers_v4;
-use crate::protocols::types::{NatKind, NatPool, NatRule, RoutingProtocol};
+use crate::protocols::types::{NatKind, NatMatchScope, NatPool, NatRule, RoutingProtocol};
 
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
     node.ordered_children()
@@ -44,18 +44,33 @@ pub fn zone_if_matches(bound: &str, candidate: &str) -> bool {
 pub struct HostInboundTraffic {
     pub system_services: BTreeSet<String>,
     pub protocols: BTreeSet<String>,
+    #[serde(default)]
+    pub system_services_except: BTreeSet<String>,
+    #[serde(default)]
+    pub protocols_except: BTreeSet<String>,
 }
 
 impl HostInboundTraffic {
     pub fn is_empty(&self) -> bool {
-        self.system_services.is_empty() && self.protocols.is_empty()
+        self.system_services.is_empty()
+            && self.protocols.is_empty()
+            && self.system_services_except.is_empty()
+            && self.protocols_except.is_empty()
     }
 
     pub fn allows_service(&self, svc: &str) -> bool {
+        let low = svc.to_ascii_lowercase();
+        if self.system_services_except.contains("all")
+            || self.system_services_except.contains("any-service")
+            || self.system_services_except.contains(&low)
+            || (low == "dhcp" && self.system_services_except.contains("bootp"))
+            || (low == "bootp" && self.system_services_except.contains("dhcp"))
+        {
+            return false;
+        }
         if self.system_services.contains("all") || self.system_services.contains("any-service") {
             return true;
         }
-        let low = svc.to_ascii_lowercase();
         if self.system_services.contains(&low) {
             return true;
         }
@@ -69,10 +84,14 @@ impl HostInboundTraffic {
     }
 
     pub fn allows_protocol(&self, proto: &str) -> bool {
+        let low = proto.to_ascii_lowercase();
+        if self.protocols_except.contains("all") || self.protocols_except.contains(&low) {
+            return false;
+        }
         if self.protocols.contains("all") {
             return true;
         }
-        self.protocols.contains(&proto.to_ascii_lowercase())
+        self.protocols.contains(&low)
     }
 }
 
@@ -89,6 +108,12 @@ pub struct SecurityAddressBook {
     pub addresses_v6: BTreeMap<String, Ipv6Cidr>,
     pub address_sets: BTreeMap<String, AddressSet>,
     pub attaches: Vec<String>,
+}
+
+impl SecurityAddressBook {
+    pub fn is_empty(&self) -> bool {
+        self.addresses.is_empty() && self.addresses_v6.is_empty() && self.address_sets.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -169,12 +194,17 @@ pub struct SecurityFlowSession {
     pub src_port: u16,
     pub dst_port: u16,
     pub nat_src_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub nat_src_port: Option<u16>,
     pub nat_dst_ip: Option<Ipv4Addr>,
     pub nat_dst_port: Option<u16>,
     pub protocol: u8,
     pub policy_name: String,
+    #[serde(default)]
+    pub policy_index: usize,
     pub packets: u64,
     pub bytes: u64,
+    #[serde(default)]
     pub timeout: u32,
     #[serde(default)]
     pub is_ipv6: bool,
@@ -254,7 +284,19 @@ pub struct IkePolicy {
     pub name: String,
     pub mode: String,
     pub proposals: Vec<String>,
+    #[serde(default)]
+    pub proposal_set: Option<String>,
     pub pre_shared_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IkeDeadPeerDetection {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub interval: Option<u32>,
+    #[serde(default)]
+    pub threshold: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -265,6 +307,16 @@ pub struct IkeGateway {
     pub external_interface: Option<String>,
     pub local_address: Option<Ipv4Addr>,
     pub version: String,
+    #[serde(default)]
+    pub local_identity: Option<String>,
+    #[serde(default)]
+    pub remote_identity: Option<String>,
+    #[serde(default)]
+    pub dead_peer_detection: Option<IkeDeadPeerDetection>,
+    #[serde(default)]
+    pub no_nat_traversal: bool,
+    #[serde(default)]
+    pub nat_keepalive: Option<u32>,
     #[serde(default)]
     pub established: bool,
     #[serde(default)]
@@ -284,7 +336,29 @@ pub struct IpsecProposal {
 pub struct IpsecPolicy {
     pub name: String,
     pub proposals: Vec<String>,
+    #[serde(default)]
+    pub proposal_set: Option<String>,
     pub pfs_keys: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsecTrafficSelector {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub local_ip: Option<Ipv4Cidr>,
+    #[serde(default)]
+    pub remote_ip: Option<Ipv4Cidr>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsecProxyIdentity {
+    #[serde(default)]
+    pub local: Option<Ipv4Cidr>,
+    #[serde(default)]
+    pub remote: Option<Ipv4Cidr>,
+    #[serde(default)]
+    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -293,6 +367,12 @@ pub struct IpsecVpn {
     pub bind_interface: Option<String>,
     pub ike_gateway: Option<String>,
     pub ipsec_policy: Option<String>,
+    #[serde(default)]
+    pub establish_tunnels: Option<String>,
+    #[serde(default)]
+    pub proxy_identity: Option<IpsecProxyIdentity>,
+    #[serde(default)]
+    pub traffic_selectors: Vec<IpsecTrafficSelector>,
     pub established: bool,
     #[serde(default)]
     pub sa_cleared: bool,
@@ -337,9 +417,18 @@ pub struct SecurityState {
     pub screen_syn_hits: BTreeMap<String, u32>,
     #[serde(default)]
     pub proxy_arp_entries: Vec<ProxyArpEntry>,
+    #[serde(default)]
+    pub proxy_arp_ranges: BTreeMap<String, Vec<Ipv4Cidr>>,
 }
 
 impl SecurityState {
+    /// Returns true whenever security policy enforcement should be active:
+    /// configuring any security zone, zone policy, or global policy enforces Default Deny
+    /// unless an explicit permit rule or `default-policy permit-all` matches.
+    pub fn has_security_enforcement(&self) -> bool {
+        !self.zones.is_empty() || self.has_security_policies || !self.global_policies.is_empty()
+    }
+
     pub fn zone_for_interface(&self, if_name: &str) -> Option<&SecurityZone> {
         self.zones
             .values()
@@ -388,6 +477,56 @@ impl SecurityState {
             return false;
         };
         hit.allows_protocol(proto)
+    }
+
+    /// SRX-aware host-inbound service check:
+    /// On `DeviceKind::Srx`, an interface not bound to any security zone is denied by default
+    /// (Junos SRX Default Deny for unbound interfaces), whereas non-SRX devices without zones
+    /// remain permitted.
+    pub fn allows_host_inbound_service_for_kind(
+        &self,
+        kind: DeviceKind,
+        if_name: &str,
+        service: &str,
+    ) -> bool {
+        let Some(zone) = self.zone_for_interface(if_name) else {
+            return kind != DeviceKind::Srx;
+        };
+        let Some(hit) = self.effective_host_inbound(zone, if_name) else {
+            return false;
+        };
+        hit.allows_service(service)
+    }
+
+    /// SRX-aware host-inbound protocol check:
+    /// On `DeviceKind::Srx`, an interface not bound to any security zone is denied by default.
+    pub fn allows_host_inbound_protocol_for_kind(
+        &self,
+        kind: DeviceKind,
+        if_name: &str,
+        proto: &str,
+    ) -> bool {
+        let Some(zone) = self.zone_for_interface(if_name) else {
+            return kind != DeviceKind::Srx;
+        };
+        let Some(hit) = self.effective_host_inbound(zone, if_name) else {
+            return false;
+        };
+        hit.allows_protocol(proto)
+    }
+
+    /// Returns true if `ip` is explicitly covered by a `security nat proxy-arp` entry on `if_name`.
+    pub fn proxy_arp_matches(&self, if_name: &str, ip: Ipv4Addr) -> bool {
+        if self
+            .proxy_arp_entries
+            .iter()
+            .any(|pa| zone_if_matches(&pa.interface, if_name) && pa.contains(ip))
+        {
+            return true;
+        }
+        self.proxy_arp_ranges.iter().any(|(pa_if, cidrs)| {
+            zone_if_matches(pa_if, if_name) && cidrs.iter().any(|c| c.contains(ip))
+        })
     }
 
     /// Record a protocol-scoped reverse DNAT mapping (also mirroring into `dnat_reverse` for legacy readers).
@@ -506,7 +645,12 @@ impl SecurityState {
             return false;
         }
 
-        // 1. Zone-scoped address book
+        // 1. Zone-scoped address book (if non-empty, Junos SRX uses the zone address-book
+        // exclusively for that zone and does NOT fall back to the global address book).
+        let has_zone_book = self
+            .zones
+            .get(zone_name)
+            .is_some_and(|z| !z.address_book.is_empty());
         if let Some(zone) = self.zones.get(zone_name) {
             if Self::book_matches(
                 &zone.address_book,
@@ -520,14 +664,19 @@ impl SecurityState {
             }
         }
         // 2. Named address books explicitly attached to this zone (unattached named books are inactive)
+        let mut has_attached_named_book = false;
         for book in self.named_address_books.values() {
-            if book.attaches.iter().any(|z| z == zone_name)
-                && Self::book_matches(book, addr_name, ip, visited, zone_name, self)
-            {
-                return true;
+            if book.attaches.iter().any(|z| z == zone_name) {
+                has_attached_named_book = true;
+                if Self::book_matches(book, addr_name, ip, visited, zone_name, self) {
+                    return true;
+                }
             }
         }
-        // 3. Global address book
+        if has_zone_book || has_attached_named_book {
+            return false;
+        }
+        // 3. Global address book (only when no zone-scoped or attached named address book exists for this zone)
         Self::book_matches(
             &self.global_address_book,
             addr_name,
@@ -665,7 +814,7 @@ impl SecurityState {
         dst_port: u16,
         increment_hit: bool,
     ) -> Option<(String, SecurityPolicyAction, bool, bool)> {
-        if !self.has_security_policies {
+        if !self.has_security_enforcement() {
             return None;
         }
         // Snapshot immutable lookups for address/app resolution without double-borrowing `self`
@@ -719,7 +868,26 @@ impl SecurityState {
         Some(("default-policy".to_string(), default_action, false, false))
     }
 
-    fn session_matches_v4(
+    /// Look up the 1-based Junos policy index for a policy name and zone pair (0 for default-policy).
+    pub fn policy_index_for(&self, from_zone: &str, to_zone: &str, policy_name: &str) -> usize {
+        if let Some(p) = self
+            .policies
+            .iter()
+            .find(|p| p.from_zone == from_zone && p.to_zone == to_zone && p.name == policy_name)
+        {
+            return p.index;
+        }
+        if let Some(p) = self
+            .global_policies
+            .iter()
+            .find(|p| p.name == policy_name)
+        {
+            return p.index;
+        }
+        0
+    }
+
+    fn session_matches_v4_forward(
         s: &SecurityFlowSession,
         zones: Option<(&str, &str)>,
         src_ip: Ipv4Addr,
@@ -731,30 +899,102 @@ impl SecurityState {
         if s.is_ipv6 || s.protocol != proto {
             return false;
         }
+        let fwd_zones_ok = zones.is_none_or(|(fz, tz)| s.from_zone == fz && s.to_zone == tz);
+        if !fwd_zones_ok {
+            return false;
+        }
         let eff_dst = s.nat_dst_ip.unwrap_or(s.dst_ip);
         let eff_src = s.nat_src_ip.unwrap_or(s.src_ip);
+        let eff_sport = s.nat_src_port.unwrap_or(s.src_port);
         let eff_dport = s.nat_dst_port.unwrap_or(s.dst_port);
 
-        let fwd_ports_ok = if proto == 1 || proto == 58 {
-            s.src_port == src_port && s.dst_port == dst_port
-        } else {
-            s.src_port == src_port && (s.dst_port == dst_port || eff_dport == dst_port)
-        };
-        let rev_ports_ok = if proto == 1 || proto == 58 {
-            (src_port == s.src_port && dst_port == s.dst_port)
-                || (src_port == eff_dport && dst_port == s.src_port)
-        } else {
-            src_port == eff_dport && dst_port == s.src_port
-        };
+        let orig_match = s.src_ip == src_ip
+            && s.dst_ip == dst_ip
+            && s.src_port == src_port
+            && (if proto == 1 || proto == 58 {
+                s.dst_port == dst_port
+            } else {
+                s.dst_port == dst_port || eff_dport == dst_port
+            });
+        let post_nat_match = eff_src == src_ip
+            && eff_dst == dst_ip
+            && (s.src_port == src_port || eff_sport == src_port)
+            && (if proto == 1 || proto == 58 {
+                s.dst_port == dst_port
+            } else {
+                s.dst_port == dst_port || eff_dport == dst_port
+            });
+        orig_match || post_nat_match
+    }
 
-        let fwd_zones_ok = zones.is_none_or(|(fz, tz)| s.from_zone == fz && s.to_zone == tz);
+    fn session_matches_v4_reverse(
+        s: &SecurityFlowSession,
+        zones: Option<(&str, &str)>,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> bool {
+        if s.is_ipv6 || s.protocol != proto {
+            return false;
+        }
         let rev_zones_ok = zones.is_none_or(|(fz, tz)| s.to_zone == fz && s.from_zone == tz);
+        if !rev_zones_ok {
+            return false;
+        }
+        let eff_dst = s.nat_dst_ip.unwrap_or(s.dst_ip);
+        let eff_src = s.nat_src_ip.unwrap_or(s.src_ip);
+        let eff_sport = s.nat_src_port.unwrap_or(s.src_port);
+        let eff_dport = s.nat_dst_port.unwrap_or(s.dst_port);
 
-        let fwd_ips_ok = (s.src_ip == src_ip && s.dst_ip == dst_ip)
-            || (eff_src == src_ip && eff_dst == dst_ip);
-        let fwd_match = fwd_zones_ok && fwd_ips_ok && fwd_ports_ok;
-        let rev_match = rev_zones_ok && src_ip == eff_dst && dst_ip == eff_src && rev_ports_ok;
-        fwd_match || rev_match
+        let rev_ports_ok = if proto == 1 || proto == 58 {
+            // ICMP echo reply carries the translated ICMP ID in src_port (or original ID if no PAT remap)
+            (src_port == eff_sport && dst_port == s.dst_port)
+                || (src_port == eff_dport && dst_port == eff_sport)
+                || (s.nat_src_port.is_none()
+                    && ((src_port == s.src_port && dst_port == s.dst_port)
+                        || (src_port == eff_dport && dst_port == s.src_port)))
+        } else {
+            src_port == eff_dport && dst_port == eff_sport
+        };
+        src_ip == eff_dst && dst_ip == eff_src && rev_ports_ok
+    }
+
+    fn session_matches_v4(
+        s: &SecurityFlowSession,
+        zones: Option<(&str, &str)>,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> bool {
+        Self::session_matches_v4_forward(s, zones, src_ip, dst_ip, proto, src_port, dst_port)
+            || Self::session_matches_v4_reverse(s, zones, src_ip, dst_ip, proto, src_port, dst_port)
+    }
+
+    fn session_matches_v6_forward(
+        s: &SecurityFlowSession,
+        zones: Option<(&str, &str)>,
+        src_ip: Ipv6Addr,
+        dst_ip: Ipv6Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> bool {
+        if !s.is_ipv6 || s.protocol != proto {
+            return false;
+        }
+        let (Some(s_src), Some(s_dst)) = (s.src_ipv6, s.dst_ipv6) else {
+            return false;
+        };
+        let fwd_zones_ok = zones.is_none_or(|(fz, tz)| s.from_zone == fz && s.to_zone == tz);
+        fwd_zones_ok
+            && s_src == src_ip
+            && s_dst == dst_ip
+            && s.src_port == src_port
+            && s.dst_port == dst_port
     }
 
     fn session_matches_v6(
@@ -772,19 +1012,131 @@ impl SecurityState {
         let (Some(s_src), Some(s_dst)) = (s.src_ipv6, s.dst_ipv6) else {
             return false;
         };
-        let fwd_ports_ok = s.src_port == src_port && s.dst_port == dst_port;
         let rev_ports_ok = if proto == 58 || proto == 1 {
             (src_port == s.src_port && dst_port == s.dst_port)
                 || (src_port == s.dst_port && dst_port == s.src_port)
         } else {
             src_port == s.dst_port && dst_port == s.src_port
         };
-        let fwd_zones_ok = zones.is_none_or(|(fz, tz)| s.from_zone == fz && s.to_zone == tz);
         let rev_zones_ok = zones.is_none_or(|(fz, tz)| s.to_zone == fz && s.from_zone == tz);
 
-        let fwd_match = fwd_zones_ok && s_src == src_ip && s_dst == dst_ip && fwd_ports_ok;
+        let fwd_match =
+            Self::session_matches_v6_forward(s, zones, src_ip, dst_ip, proto, src_port, dst_port);
         let rev_match = rev_zones_ok && src_ip == s_dst && dst_ip == s_src && rev_ports_ok;
         fwd_match || rev_match
+    }
+
+    /// Forward-direction Fast-Path flow session lookup (matching original client -> server traffic
+    /// so subsequent packets bypass first-path policy evaluation & duplicate NAT allocation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_forward_flow_session(
+        &self,
+        from_zone: &str,
+        to_zone: &str,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> Option<usize> {
+        self.flow_sessions.iter().position(|s| {
+            Self::session_matches_v4_forward(
+                s,
+                Some((from_zone, to_zone)),
+                src_ip,
+                dst_ip,
+                proto,
+                src_port,
+                dst_port,
+            )
+        })
+    }
+
+    /// IPv6 forward-direction Fast-Path flow session lookup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_forward_flow_session_v6(
+        &self,
+        from_zone: &str,
+        to_zone: &str,
+        src_ip: Ipv6Addr,
+        dst_ip: Ipv6Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> Option<usize> {
+        self.flow_sessions.iter().position(|s| {
+            Self::session_matches_v6_forward(
+                s,
+                Some((from_zone, to_zone)),
+                src_ip,
+                dst_ip,
+                proto,
+                src_port,
+                dst_port,
+            )
+        })
+    }
+
+    /// Matches an upstream ICMP error (TimeExceeded / DestUnreachable) against an existing
+    /// flow session using the embedded original packet's 5-tuple (or outer destination IP
+    /// when embedded tuple is unavailable).
+    ///
+    /// `in_zone` is the zone on which the ICMP error arrived (the session's `to_zone`).
+    /// `outer_dst_ip` is the ICMP error's outer IPv4 destination (matching the session's post-SNAT source IP).
+    /// `embedded_orig` optionally provides `(orig_src_ip, orig_dst_ip, orig_proto, orig_src_port, orig_dst_port)`
+    /// from the ICMP error payload's embedded original IP header.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_session_for_icmp_error(
+        &self,
+        in_zone: Option<&str>,
+        outer_dst_ip: Ipv4Addr,
+        embedded_orig: Option<(Ipv4Addr, Ipv4Addr, u8, u16, u16)>,
+    ) -> Option<usize> {
+        if let Some((emb_src, emb_dst, emb_proto, emb_sp, emb_dp)) = embedded_orig {
+            // Exact match against the session's post-NAT (or pre-NAT) forward 5-tuple
+            if let Some(idx) = self.flow_sessions.iter().rposition(|s| {
+                if s.is_ipv6 || s.protocol != emb_proto {
+                    return false;
+                }
+                if let Some(iz) = in_zone {
+                    if s.to_zone != iz {
+                        return false;
+                    }
+                }
+                let eff_src = s.nat_src_ip.unwrap_or(s.src_ip);
+                let eff_dst = s.nat_dst_ip.unwrap_or(s.dst_ip);
+                let eff_sp = s.nat_src_port.unwrap_or(s.src_port);
+                let eff_dp = s.nat_dst_port.unwrap_or(s.dst_port);
+                let ip_ok = (eff_src == emb_src && eff_dst == emb_dst)
+                    || (s.src_ip == emb_src && s.dst_ip == emb_dst);
+                let outer_ok = eff_src == outer_dst_ip || s.src_ip == outer_dst_ip;
+                let ports_ok = if emb_proto == 1 {
+                    (emb_sp == 0 || eff_sp == emb_sp || s.src_port == emb_sp)
+                        && (emb_dp == 0 || s.dst_port == emb_dp)
+                } else {
+                    (eff_sp == emb_sp || s.src_port == emb_sp)
+                        && (eff_dp == emb_dp || s.dst_port == emb_dp)
+                };
+                ip_ok && outer_ok && ports_ok
+            }) {
+                return Some(idx);
+            }
+        }
+        // Fallback when simulator ICMP error lacks embedded header: match most recent session
+        // whose post-SNAT (or original) source IP equals the ICMP error's outer destination IP
+        // and whose egress zone matches the zone where the error arrived.
+        self.flow_sessions.iter().rposition(|s| {
+            if s.is_ipv6 {
+                return false;
+            }
+            if let Some(iz) = in_zone {
+                if s.to_zone != iz {
+                    return false;
+                }
+            }
+            let eff_src = s.nat_src_ip.unwrap_or(s.src_ip);
+            eff_src == outer_dst_ip || s.src_ip == outer_dst_ip
+        })
     }
 
     pub fn find_matching_flow_session(
@@ -916,11 +1268,59 @@ impl SecurityState {
         policy_name: &str,
         log_session_close: bool,
     ) -> u64 {
+        let policy_index = self.policy_index_for(from_zone, to_zone, policy_name);
+        self.record_flow_session_full(
+            in_if,
+            out_if,
+            from_zone,
+            to_zone,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            nat_src_ip,
+            None,
+            nat_dst_ip,
+            nat_dst_port,
+            protocol,
+            policy_name,
+            policy_index,
+            log_session_close,
+        )
+    }
+
+    /// Full-fidelity IPv4 flow session recorder capturing PAT `nat_src_port` and `policy_index`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_flow_session_full(
+        &mut self,
+        in_if: &str,
+        out_if: &str,
+        from_zone: &str,
+        to_zone: &str,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        nat_src_ip: Option<Ipv4Addr>,
+        nat_src_port: Option<u16>,
+        nat_dst_ip: Option<Ipv4Addr>,
+        nat_dst_port: Option<u16>,
+        protocol: u8,
+        policy_name: &str,
+        policy_index: usize,
+        log_session_close: bool,
+    ) -> u64 {
         if let Some(idx) = self.find_matching_flow_session_in_zones(
             from_zone, to_zone, src_ip, dst_ip, protocol, src_port, dst_port,
         ) {
             self.flow_sessions[idx].packets += 1;
             self.flow_sessions[idx].bytes += 64;
+            if nat_src_port.is_some() && self.flow_sessions[idx].nat_src_port.is_none() {
+                self.flow_sessions[idx].nat_src_port = nat_src_port;
+            }
+            if policy_index != 0 && self.flow_sessions[idx].policy_index == 0 {
+                self.flow_sessions[idx].policy_index = policy_index;
+            }
             return self.flow_sessions[idx].id;
         }
         self.next_session_id += 1;
@@ -936,10 +1336,12 @@ impl SecurityState {
             src_port,
             dst_port,
             nat_src_ip,
+            nat_src_port,
             nat_dst_ip,
             nat_dst_port,
             protocol,
             policy_name: policy_name.to_string(),
+            policy_index,
             packets: 1,
             bytes: 64,
             timeout: if protocol == 6 { 1800 } else { 60 },
@@ -973,6 +1375,7 @@ impl SecurityState {
             self.flow_sessions[idx].bytes += 64;
             return self.flow_sessions[idx].id;
         }
+        let policy_index = self.policy_index_for(from_zone, to_zone, policy_name);
         self.next_session_id += 1;
         let id = self.next_session_id;
         self.flow_sessions.push(SecurityFlowSession {
@@ -986,10 +1389,12 @@ impl SecurityState {
             src_port,
             dst_port,
             nat_src_ip: None,
+            nat_src_port: None,
             nat_dst_ip: None,
             nat_dst_port: None,
             protocol,
             policy_name: policy_name.to_string(),
+            policy_index,
             packets: 1,
             bytes: 64,
             timeout: if protocol == 6 { 1800 } else { 60 },
@@ -1202,15 +1607,27 @@ fn parse_host_inbound_node(node: &ConfigNode) -> HostInboundTraffic {
     let mut hit = HostInboundTraffic::default();
     if let Some(svcs) = node.children.get("system-services").filter(|n| n.active) {
         for (k, c) in &svcs.children {
-            if c.active {
-                hit.system_services.insert(k.to_ascii_lowercase());
+            if !c.active {
+                continue;
+            }
+            let low = k.to_ascii_lowercase();
+            if c.children.get("except").is_some_and(|n| n.active) {
+                hit.system_services_except.insert(low);
+            } else {
+                hit.system_services.insert(low);
             }
         }
     }
     if let Some(protos) = node.children.get("protocols").filter(|n| n.active) {
         for (k, c) in &protos.children {
-            if c.active {
-                hit.protocols.insert(k.to_ascii_lowercase());
+            if !c.active {
+                continue;
+            }
+            let low = k.to_ascii_lowercase();
+            if c.children.get("except").is_some_and(|n| n.active) {
+                hit.protocols_except.insert(low);
+            } else {
+                hit.protocols.insert(low);
             }
         }
     }
@@ -1224,15 +1641,23 @@ fn parse_address_book_node(node: &ConfigNode) -> SecurityAddressBook {
             if !anode.active {
                 continue;
             }
-            if let Some(cidr_s) = first_active_key(anode) {
-                if let Ok(cidr) = cidr_s.parse::<Ipv4Cidr>() {
+            // Iterate all active children so a `description` configured before the CIDR/IP
+            // never hides the actual address entry.
+            for (k, c) in anode.ordered_children() {
+                if !c.active || k == "description" {
+                    continue;
+                }
+                if let Ok(cidr) = k.parse::<Ipv4Cidr>() {
                     book.addresses.insert(name.clone(), cidr);
-                } else if let Ok(ip) = cidr_s.parse::<Ipv4Addr>() {
+                    break;
+                } else if let Ok(ip) = k.parse::<Ipv4Addr>() {
                     book.addresses
                         .insert(name.clone(), Ipv4Cidr { addr: ip, prefix_len: 32 });
-                } else if let Ok(cidr6) = cidr_s.parse::<Ipv6Cidr>() {
+                    break;
+                } else if let Ok(cidr6) = k.parse::<Ipv6Cidr>() {
                     book.addresses_v6.insert(name.clone(), cidr6);
-                } else if let Ok(ip6) = cidr_s.parse::<Ipv6Addr>() {
+                    break;
+                } else if let Ok(ip6) = k.parse::<Ipv6Addr>() {
                     book.addresses_v6.insert(
                         name.clone(),
                         Ipv6Cidr {
@@ -1240,6 +1665,7 @@ fn parse_address_book_node(node: &ConfigNode) -> SecurityAddressBook {
                             prefix_len: 128,
                         },
                     );
+                    break;
                 }
             }
         }
@@ -1769,6 +2195,12 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                         }
                     }
                 }
+                let proposal_set = pnode
+                    .children
+                    .get("proposal-set")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+                    .cloned();
                 let pre_shared_key = pnode
                     .get_path(&["pre-shared-key".into(), "ascii-text".into()])
                     .and_then(first_active_key)
@@ -1785,6 +2217,7 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                         name: pname.clone(),
                         mode,
                         proposals,
+                        proposal_set,
                         pre_shared_key,
                     },
                 );
@@ -1795,6 +2228,45 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                 if !gnode.active {
                     continue;
                 }
+                let local_identity = parse_ike_identity_node(gnode.children.get("local-identity"));
+                let remote_identity = parse_ike_identity_node(gnode.children.get("remote-identity"));
+                let dead_peer_detection = gnode
+                    .children
+                    .get("dead-peer-detection")
+                    .filter(|n| n.active)
+                    .map(|dpd| {
+                        let mode = ["optimized", "always-send", "probe-idle-tunnel"]
+                            .into_iter()
+                            .find(|m| dpd.children.get(*m).is_some_and(|n| n.active))
+                            .map(str::to_string);
+                        let interval = dpd
+                            .children
+                            .get("interval")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .and_then(|s| s.parse::<u32>().ok());
+                        let threshold = dpd
+                            .children
+                            .get("threshold")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .and_then(|s| s.parse::<u32>().ok());
+                        IkeDeadPeerDetection {
+                            mode,
+                            interval,
+                            threshold,
+                        }
+                    });
+                let no_nat_traversal = gnode
+                    .children
+                    .get("no-nat-traversal")
+                    .is_some_and(|n| n.active);
+                let nat_keepalive = gnode
+                    .children
+                    .get("nat-keepalive")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+                    .and_then(|s| s.parse::<u32>().ok());
                 state.ike_gateways.insert(
                     gname.clone(),
                     IkeGateway {
@@ -1826,6 +2298,11 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                             .and_then(first_active_key)
                             .cloned()
                             .unwrap_or_else(|| "v1-only".into()),
+                        local_identity,
+                        remote_identity,
+                        dead_peer_detection,
+                        no_nat_traversal,
+                        nat_keepalive,
                         established: false,
                         sa_cleared: false,
                     },
@@ -1885,6 +2362,12 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                         }
                     }
                 }
+                let proposal_set = pnode
+                    .children
+                    .get("proposal-set")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+                    .cloned();
                 let pfs_keys = pnode
                     .get_path(&["perfect-forward-secrecy".into(), "keys".into()])
                     .and_then(first_active_key)
@@ -1894,6 +2377,7 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                     IpsecPolicy {
                         name: pname.clone(),
                         proposals,
+                        proposal_set,
                         pfs_keys,
                     },
                 );
@@ -1917,6 +2401,58 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                     .get_path(&["ike".into(), "ipsec-policy".into()])
                     .and_then(first_active_key)
                     .cloned();
+                let establish_tunnels = vnode
+                    .children
+                    .get("establish-tunnels")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+                    .cloned();
+                let proxy_identity = vnode
+                    .get_path(&["ike".into(), "proxy-identity".into()])
+                    .filter(|n| n.active)
+                    .map(|pi| IpsecProxyIdentity {
+                        local: pi
+                            .children
+                            .get("local")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .and_then(|s| parse_ipv4_cidr_or_host(s)),
+                        remote: pi
+                            .children
+                            .get("remote")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .and_then(|s| parse_ipv4_cidr_or_host(s)),
+                        service: pi
+                            .children
+                            .get("service")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .cloned(),
+                    });
+                let mut traffic_selectors = Vec::new();
+                if let Some(ts_root) = vnode.children.get("traffic-selector").filter(|n| n.active) {
+                    for (ts_name, ts_node) in ts_root.ordered_children() {
+                        if !ts_node.active {
+                            continue;
+                        }
+                        traffic_selectors.push(IpsecTrafficSelector {
+                            name: ts_name.clone(),
+                            local_ip: ts_node
+                                .children
+                                .get("local-ip")
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                                .and_then(|s| parse_ipv4_cidr_or_host(s)),
+                            remote_ip: ts_node
+                                .children
+                                .get("remote-ip")
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                                .and_then(|s| parse_ipv4_cidr_or_host(s)),
+                        });
+                    }
+                }
                 state.ipsec_vpns.insert(
                     vname.clone(),
                     IpsecVpn {
@@ -1924,6 +2460,9 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                         bind_interface,
                         ike_gateway,
                         ipsec_policy,
+                        establish_tunnels,
+                        proxy_identity,
+                        traffic_selectors,
                         established: false,
                         sa_cleared: false,
                     },
@@ -1965,12 +2504,46 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                         end_address,
                         prefix_len: cidr.prefix_len,
                     });
+                    let range_entry = state
+                        .proxy_arp_ranges
+                        .entry(normalize_zone_if_name(if_name))
+                        .or_default();
+                    if let Some(end_ip) = end_address {
+                        let lo = u32::from(cidr.addr).min(u32::from(end_ip));
+                        let hi = u32::from(cidr.addr).max(u32::from(end_ip));
+                        if hi - lo <= 1024 {
+                            for v in lo..=hi {
+                                range_entry.push(Ipv4Cidr {
+                                    addr: Ipv4Addr::from(v),
+                                    prefix_len: 32,
+                                });
+                            }
+                        } else {
+                            range_entry.push(cidr);
+                        }
+                    } else {
+                        range_entry.push(cidr);
+                    }
                 }
             }
         }
     }
 
     state
+}
+
+fn parse_ike_identity_node(node: Option<&ConfigNode>) -> Option<String> {
+    let n = node.filter(|n| n.active)?;
+    for (k, c) in n.ordered_children() {
+        if !c.active {
+            continue;
+        }
+        if let Some(val) = first_active_key(c) {
+            return Some(format!("{k}:{val}"));
+        }
+        return Some(k.clone());
+    }
+    None
 }
 
 fn parse_ipv4_cidr_or_host(s: &str) -> Option<Ipv4Cidr> {
@@ -1989,6 +2562,45 @@ fn parse_ipv4_cidr_list(node: &ConfigNode) -> Vec<Ipv4Cidr> {
         .collect()
 }
 
+fn parse_nat_direction(
+    rset: &ConfigNode,
+    dir: &str,
+) -> (Option<String>, Vec<String>, NatMatchScope, Option<String>) {
+    let Some(dir_node) = rset.children.get(dir).filter(|n| n.active) else {
+        return (None, Vec::new(), NatMatchScope::Any, None);
+    };
+    let active_list = |sub: &str| -> Vec<String> {
+        dir_node
+            .children
+            .get(sub)
+            .filter(|n| n.active)
+            .map(|n| {
+                n.ordered_children()
+                    .into_iter()
+                    .filter(|(_, c)| c.active)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let if_list = active_list("interface");
+    if !if_list.is_empty() {
+        let first = if_list.first().cloned();
+        return (first, if_list, NatMatchScope::Interface, None);
+    }
+    let zone_list = active_list("zone");
+    if !zone_list.is_empty() {
+        let first = zone_list.first().cloned();
+        return (first, zone_list, NatMatchScope::Zone, None);
+    }
+    let ri_list = active_list("routing-instance");
+    if !ri_list.is_empty() {
+        let first = ri_list.first().cloned();
+        return (None, ri_list, NatMatchScope::RoutingInstance, first);
+    }
+    (None, Vec::new(), NatMatchScope::Any, None)
+}
+
 pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatPool>) {
     let mut rules = Vec::new();
     let mut nat_pools = Vec::new();
@@ -2000,33 +2612,39 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
     };
 
     // 1. Source NAT pools & rule-sets
-    let mut src_pools: BTreeMap<String, Ipv4Addr> = BTreeMap::new();
+    let mut src_pools: BTreeMap<String, NatPool> = BTreeMap::new();
     if let Some(src) = nat.children.get("source").filter(|n| n.active) {
         if let Some(pn) = src.children.get("pool").filter(|n| n.active) {
             for (pname, pnode) in pn.ordered_children() {
                 if !pnode.active {
                     continue;
                 }
-                if let Some(addr_str) = pnode
-                    .children
-                    .get("address")
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                {
-                    let cidr = addr_str.parse::<Ipv4Cidr>().ok().or_else(|| {
-                        addr_str
-                            .parse::<Ipv4Addr>()
-                            .ok()
-                            .map(|ip| Ipv4Cidr { addr: ip, prefix_len: 32 })
-                    });
-                    if let Some(c) = cidr {
-                        src_pools.insert(pname.clone(), c.addr);
-                        nat_pools.push(NatPool {
-                            name: pname.clone(),
-                            kind: NatKind::SourcePat,
-                            address: c,
-                            port: None,
-                        });
+                if let Some(addr_node) = pnode.children.get("address").filter(|n| n.active) {
+                    if let Some(addr_str) = first_active_key(addr_node) {
+                        if let Some(c) = parse_ipv4_cidr_or_host(addr_str) {
+                            let end_address = addr_node
+                                .children
+                                .get(addr_str)
+                                .and_then(|n| n.children.get("to"))
+                                .or_else(|| addr_node.children.get("to"))
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                                .and_then(|s| parse_ipv4_cidr_or_host(s))
+                                .map(|ec| ec.addr);
+                            let port_no_translation = pnode
+                                .get_path(&["port".into(), "no-translation".into()])
+                                .is_some_and(|n| n.active);
+                            let pool = NatPool {
+                                name: pname.clone(),
+                                kind: NatKind::SourcePat,
+                                address: c,
+                                end_address,
+                                port: None,
+                                port_no_translation,
+                            };
+                            src_pools.insert(pname.clone(), pool.clone());
+                            nat_pools.push(pool);
+                        }
                     }
                 }
             }
@@ -2036,18 +2654,8 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                 if !rset.active {
                     continue;
                 }
-                let from_zone = rset
-                    .get_path(&["from".into(), "zone".into()])
-                    .or_else(|| rset.get_path(&["from".into(), "interface".into()]))
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                    .cloned();
-                let to_zone = rset
-                    .get_path(&["to".into(), "zone".into()])
-                    .or_else(|| rset.get_path(&["to".into(), "interface".into()]))
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                    .cloned();
+                let (from_zone, from_zones, from_scope, from_ri) = parse_nat_direction(rset, "from");
+                let (to_zone, to_zones, to_scope, to_ri) = parse_nat_direction(rset, "to");
                 if let Some(rn) = rset.children.get("rule").filter(|n| n.active) {
                     for (rname, rnode) in rn.ordered_children() {
                         if !rnode.active {
@@ -2087,13 +2695,13 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                             .filter(|n| n.active)
                             .and_then(first_active_key)
                             .cloned();
-                        let pool_or_addr_ip = pool_name
-                            .as_deref()
-                            .and_then(|pn| {
-                                src_pools
-                                    .get(pn)
-                                    .copied()
-                                    .or_else(|| pn.parse::<Ipv4Addr>().ok())
+                        let matched_pool = pool_name.as_deref().and_then(|pn| src_pools.get(pn));
+                        let pool_or_addr_ip = matched_pool
+                            .map(|p| p.address.addr)
+                            .or_else(|| {
+                                pool_name
+                                    .as_deref()
+                                    .and_then(|pn| pn.parse::<Ipv4Addr>().ok())
                             })
                             .or_else(|| {
                                 rnode
@@ -2111,6 +2719,15 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                 dst_match,
                                 from_zone: from_zone.clone(),
                                 to_zone: to_zone.clone(),
+                                from_zones: from_zones.clone(),
+                                to_zones: to_zones.clone(),
+                                from_scope,
+                                to_scope,
+                                from_routing_instance: from_ri.clone(),
+                                to_routing_instance: to_ri.clone(),
+                                translated_prefix_len: None,
+                                pool_end_ip: None,
+                                port_no_translation: false,
                                 dst_port: None,
                                 translated_port: None,
                                 pool_name: None,
@@ -2128,6 +2745,16 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                 dst_match,
                                 from_zone: from_zone.clone(),
                                 to_zone: to_zone.clone(),
+                                from_zones: from_zones.clone(),
+                                to_zones: to_zones.clone(),
+                                from_scope,
+                                to_scope,
+                                from_routing_instance: from_ri.clone(),
+                                to_routing_instance: to_ri.clone(),
+                                translated_prefix_len: matched_pool.map(|p| p.address.prefix_len),
+                                pool_end_ip: matched_pool.and_then(|p| p.end_address),
+                                port_no_translation: matched_pool
+                                    .is_some_and(|p| p.port_no_translation),
                                 dst_port: None,
                                 translated_port: None,
                                 pool_name,
@@ -2148,6 +2775,15 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                 dst_match,
                                 from_zone: from_zone.clone(),
                                 to_zone: to_zone.clone(),
+                                from_zones: from_zones.clone(),
+                                to_zones: to_zones.clone(),
+                                from_scope,
+                                to_scope,
+                                from_routing_instance: from_ri.clone(),
+                                to_routing_instance: to_ri.clone(),
+                                translated_prefix_len: None,
+                                pool_end_ip: None,
+                                port_no_translation: false,
                                 dst_port: None,
                                 translated_port: None,
                                 pool_name: None,
@@ -2164,7 +2800,7 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
     }
 
     // 2. Destination NAT pools & rule-sets
-    let mut dst_pools: BTreeMap<String, (Ipv4Addr, Option<u16>)> = BTreeMap::new();
+    let mut dst_pools: BTreeMap<String, (Ipv4Cidr, Option<Ipv4Addr>, Option<u16>)> = BTreeMap::new();
     if let Some(dst) = nat.children.get("destination").filter(|n| n.active) {
         if let Some(pn) = dst.children.get("pool").filter(|n| n.active) {
             for (pname, pnode) in pn.ordered_children() {
@@ -2173,12 +2809,16 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                 }
                 if let Some(addr_node) = pnode.children.get("address").filter(|n| n.active) {
                     if let Some(addr_str) = first_active_key(addr_node) {
-                        let cidr = addr_str.parse::<Ipv4Cidr>().ok().or_else(|| {
-                            addr_str
-                                .parse::<Ipv4Addr>()
-                                .ok()
-                                .map(|ip| Ipv4Cidr { addr: ip, prefix_len: 32 })
-                        });
+                        let cidr = parse_ipv4_cidr_or_host(addr_str);
+                        let end_address = addr_node
+                            .children
+                            .get(addr_str)
+                            .and_then(|n| n.children.get("to"))
+                            .or_else(|| addr_node.children.get("to"))
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .and_then(|s| parse_ipv4_cidr_or_host(s))
+                            .map(|ec| ec.addr);
                         // Support both `address <ip> port <p>` (nested under <ip> or sibling `port <p>`)
                         let port = addr_node
                             .children
@@ -2190,12 +2830,14 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                             .and_then(first_active_key)
                             .and_then(|s| parse_single_port(&s.to_ascii_lowercase()));
                         if let Some(c) = cidr {
-                            dst_pools.insert(pname.clone(), (c.addr, port));
+                            dst_pools.insert(pname.clone(), (c, end_address, port));
                             nat_pools.push(NatPool {
                                 name: pname.clone(),
                                 kind: NatKind::Destination,
                                 address: c,
+                                end_address,
                                 port,
+                                port_no_translation: false,
                             });
                         }
                     }
@@ -2207,12 +2849,7 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                 if !rset.active {
                     continue;
                 }
-                let from_zone = rset
-                    .get_path(&["from".into(), "zone".into()])
-                    .or_else(|| rset.get_path(&["from".into(), "interface".into()]))
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                    .cloned();
+                let (from_zone, from_zones, from_scope, from_ri) = parse_nat_direction(rset, "from");
                 if let Some(rn) = rset.children.get("rule").filter(|n| n.active) {
                     for (rname, rnode) in rn.ordered_children() {
                         if !rnode.active {
@@ -2258,6 +2895,15 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                                 dst_match,
                                 from_zone: from_zone.clone(),
                                 to_zone: None,
+                                from_zones: from_zones.clone(),
+                                to_zones: Vec::new(),
+                                from_scope,
+                                to_scope: NatMatchScope::Any,
+                                from_routing_instance: from_ri.clone(),
+                                to_routing_instance: None,
+                                translated_prefix_len: None,
+                                pool_end_ip: None,
+                                port_no_translation: false,
                                 dst_port,
                                 translated_port: None,
                                 pool_name: None,
@@ -2271,15 +2917,24 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
                             .filter(|n| n.active)
                             .and_then(first_active_key)
                         {
-                            if let Some(&(tip, tport)) = dst_pools.get(pname) {
+                            if let Some(&(tcidr, end_ip, tport)) = dst_pools.get(pname) {
                                 rules.push(NatRule {
                                     name: rname.clone(),
                                     kind: NatKind::Destination,
                                     src_match,
-                                    translated_ip: tip,
+                                    translated_ip: tcidr.addr,
                                     dst_match,
                                     from_zone: from_zone.clone(),
                                     to_zone: None,
+                                    from_zones: from_zones.clone(),
+                                    to_zones: Vec::new(),
+                                    from_scope,
+                                    to_scope: NatMatchScope::Any,
+                                    from_routing_instance: from_ri.clone(),
+                                    to_routing_instance: None,
+                                    translated_prefix_len: Some(tcidr.prefix_len),
+                                    pool_end_ip: end_ip,
+                                    port_no_translation: false,
                                     dst_port,
                                     translated_port: tport,
                                     pool_name: Some(pname.clone()),
@@ -2296,46 +2951,47 @@ pub fn parse_nat_rules_and_pools(active: &ConfigNode) -> (Vec<NatRule>, Vec<NatP
         }
     }
 
-    // 3. Static 1:1 NAT
+    // 3. Static 1:1 NAT (preserving full prefix length for subnet-to-subnet offset translation!)
     if let Some(st) = nat.children.get("static").filter(|n| n.active) {
         if let Some(rs) = st.children.get("rule-set").filter(|n| n.active) {
             for (rs_name, rset) in rs.ordered_children() {
                 if !rset.active {
                     continue;
                 }
-                let from_zone = rset
-                    .get_path(&["from".into(), "zone".into()])
-                    .or_else(|| rset.get_path(&["from".into(), "interface".into()]))
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                    .cloned();
+                let (from_zone, from_zones, from_scope, from_ri) = parse_nat_direction(rset, "from");
                 if let Some(rn) = rset.children.get("rule").filter(|n| n.active) {
                     for (rname, rnode) in rn.ordered_children() {
                         if !rnode.active {
                             continue;
                         }
-                        let pub_ip = rnode
+                        let pub_cidr = rnode
                             .get_path(&["match".into(), "destination-address".into()])
                             .filter(|n| n.active)
                             .and_then(first_active_key)
-                            .and_then(|s| s.split('/').next().unwrap_or(s).parse::<Ipv4Addr>().ok());
-                        let priv_ip = rnode
+                            .and_then(|s| parse_ipv4_cidr_or_host(s));
+                        let priv_cidr = rnode
                             .get_path(&["then".into(), "static-nat".into(), "prefix".into()])
                             .filter(|n| n.active)
                             .and_then(first_active_key)
-                            .and_then(|s| s.split('/').next().unwrap_or(s).parse::<Ipv4Addr>().ok());
-                        if let (Some(ext), Some(int_ip)) = (pub_ip, priv_ip) {
+                            .and_then(|s| parse_ipv4_cidr_or_host(s));
+                        if let (Some(ext_cidr), Some(int_cidr)) = (pub_cidr, priv_cidr) {
                             rules.push(NatRule {
                                 name: rname.clone(),
                                 kind: NatKind::StaticOneToOne,
-                                src_match: Ipv4Cidr {
-                                    addr: int_ip,
-                                    prefix_len: 32,
-                                },
-                                translated_ip: ext,
-                                dst_match: None,
+                                src_match: int_cidr,
+                                translated_ip: ext_cidr.addr,
+                                dst_match: Some(ext_cidr),
                                 from_zone: from_zone.clone(),
                                 to_zone: None,
+                                from_zones: from_zones.clone(),
+                                to_zones: Vec::new(),
+                                from_scope,
+                                to_scope: NatMatchScope::Any,
+                                from_routing_instance: from_ri.clone(),
+                                to_routing_instance: None,
+                                translated_prefix_len: Some(ext_cidr.prefix_len),
+                                pool_end_ip: None,
+                                port_no_translation: false,
                                 dst_port: None,
                                 translated_port: None,
                                 pool_name: None,
@@ -2383,25 +3039,189 @@ fn gw_ext_interface_up_and_ips(
     }
 }
 
+fn expand_ike_proposal_set(set_name: &str) -> Vec<IkeProposal> {
+    match set_name.to_ascii_lowercase().as_str() {
+        "basic" => vec![
+            IkeProposal {
+                name: "psk-sha1-des".into(),
+                authentication_method: "pre-shared-keys".into(),
+                dh_group: "group2".into(),
+                authentication_algorithm: "sha1".into(),
+                encryption_algorithm: "des-cbc".into(),
+                lifetime_seconds: 28800,
+            },
+            IkeProposal {
+                name: "psk-sha1-3des".into(),
+                authentication_method: "pre-shared-keys".into(),
+                dh_group: "group2".into(),
+                authentication_algorithm: "sha1".into(),
+                encryption_algorithm: "3des-cbc".into(),
+                lifetime_seconds: 28800,
+            },
+        ],
+        "standard" => vec![
+            IkeProposal {
+                name: "psk-sha256-aes256".into(),
+                authentication_method: "pre-shared-keys".into(),
+                dh_group: "group14".into(),
+                authentication_algorithm: "sha-256".into(),
+                encryption_algorithm: "aes-256-cbc".into(),
+                lifetime_seconds: 28800,
+            },
+            IkeProposal {
+                name: "psk-sha1-aes128".into(),
+                authentication_method: "pre-shared-keys".into(),
+                dh_group: "group2".into(),
+                authentication_algorithm: "sha1".into(),
+                encryption_algorithm: "aes-128-cbc".into(),
+                lifetime_seconds: 28800,
+            },
+        ],
+        "compatible" => vec![
+            IkeProposal {
+                name: "psk-sha256-aes256".into(),
+                authentication_method: "pre-shared-keys".into(),
+                dh_group: "group14".into(),
+                authentication_algorithm: "sha-256".into(),
+                encryption_algorithm: "aes-256-cbc".into(),
+                lifetime_seconds: 28800,
+            },
+            IkeProposal {
+                name: "psk-sha1-aes128".into(),
+                authentication_method: "pre-shared-keys".into(),
+                dh_group: "group2".into(),
+                authentication_algorithm: "sha1".into(),
+                encryption_algorithm: "aes-128-cbc".into(),
+                lifetime_seconds: 28800,
+            },
+            IkeProposal {
+                name: "psk-sha1-3des".into(),
+                authentication_method: "pre-shared-keys".into(),
+                dh_group: "group2".into(),
+                authentication_algorithm: "sha1".into(),
+                encryption_algorithm: "3des-cbc".into(),
+                lifetime_seconds: 28800,
+            },
+            IkeProposal {
+                name: "psk-sha1-des".into(),
+                authentication_method: "pre-shared-keys".into(),
+                dh_group: "group2".into(),
+                authentication_algorithm: "sha1".into(),
+                encryption_algorithm: "des-cbc".into(),
+                lifetime_seconds: 28800,
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn expand_ipsec_proposal_set(set_name: &str) -> Vec<IpsecProposal> {
+    match set_name.to_ascii_lowercase().as_str() {
+        "basic" => vec![
+            IpsecProposal {
+                name: "basic-esp-3des-sha".into(),
+                protocol: "esp".into(),
+                authentication_algorithm: "hmac-sha1-96".into(),
+                encryption_algorithm: "3des-cbc".into(),
+                lifetime_seconds: 3600,
+            },
+            IpsecProposal {
+                name: "basic-esp-des-sha".into(),
+                protocol: "esp".into(),
+                authentication_algorithm: "hmac-sha1-96".into(),
+                encryption_algorithm: "des-cbc".into(),
+                lifetime_seconds: 3600,
+            },
+        ],
+        "standard" => vec![
+            IpsecProposal {
+                name: "std-esp-aes256-sha256".into(),
+                protocol: "esp".into(),
+                authentication_algorithm: "hmac-sha-256-128".into(),
+                encryption_algorithm: "aes-256-cbc".into(),
+                lifetime_seconds: 3600,
+            },
+            IpsecProposal {
+                name: "std-esp-aes128-sha".into(),
+                protocol: "esp".into(),
+                authentication_algorithm: "hmac-sha1-96".into(),
+                encryption_algorithm: "aes-128-cbc".into(),
+                lifetime_seconds: 3600,
+            },
+        ],
+        "compatible" => vec![
+            IpsecProposal {
+                name: "compat-esp-aes256-sha256".into(),
+                protocol: "esp".into(),
+                authentication_algorithm: "hmac-sha-256-128".into(),
+                encryption_algorithm: "aes-256-cbc".into(),
+                lifetime_seconds: 3600,
+            },
+            IpsecProposal {
+                name: "compat-esp-aes128-sha".into(),
+                protocol: "esp".into(),
+                authentication_algorithm: "hmac-sha1-96".into(),
+                encryption_algorithm: "aes-128-cbc".into(),
+                lifetime_seconds: 3600,
+            },
+            IpsecProposal {
+                name: "compat-esp-3des-sha".into(),
+                protocol: "esp".into(),
+                authentication_algorithm: "hmac-sha1-96".into(),
+                encryption_algorithm: "3des-cbc".into(),
+                lifetime_seconds: 3600,
+            },
+            IpsecProposal {
+                name: "compat-esp-des-sha".into(),
+                protocol: "esp".into(),
+                authentication_algorithm: "hmac-sha1-96".into(),
+                encryption_algorithm: "des-cbc".into(),
+                lifetime_seconds: 3600,
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn effective_ike_proposals(sec: &SecurityState, pol: &IkePolicy) -> Vec<IkeProposal> {
+    if !pol.proposals.is_empty() {
+        pol.proposals
+            .iter()
+            .filter_map(|n| sec.ike_proposals.get(n).cloned())
+            .collect()
+    } else if let Some(set_name) = &pol.proposal_set {
+        expand_ike_proposal_set(set_name)
+    } else {
+        Vec::new()
+    }
+}
+
+fn effective_ipsec_proposals(sec: &SecurityState, pol: &IpsecPolicy) -> Vec<IpsecProposal> {
+    if !pol.proposals.is_empty() {
+        pol.proposals
+            .iter()
+            .filter_map(|n| sec.ipsec_proposals.get(n).cloned())
+            .collect()
+    } else if let Some(set_name) = &pol.proposal_set {
+        expand_ipsec_proposal_set(set_name)
+    } else {
+        Vec::new()
+    }
+}
+
 fn ike_proposals_compatible(
     my_sec: &SecurityState,
     my_pol: &IkePolicy,
     peer_sec: &SecurityState,
     peer_pol: &IkePolicy,
 ) -> bool {
-    if my_pol.proposals.is_empty() && peer_pol.proposals.is_empty() {
+    let my_has_any_spec = !my_pol.proposals.is_empty() || my_pol.proposal_set.is_some();
+    let peer_has_any_spec = !peer_pol.proposals.is_empty() || peer_pol.proposal_set.is_some();
+    if !my_has_any_spec && !peer_has_any_spec {
         return true;
     }
-    let my_props: Vec<&IkeProposal> = my_pol
-        .proposals
-        .iter()
-        .filter_map(|n| my_sec.ike_proposals.get(n))
-        .collect();
-    let peer_props: Vec<&IkeProposal> = peer_pol
-        .proposals
-        .iter()
-        .filter_map(|n| peer_sec.ike_proposals.get(n))
-        .collect();
+    let my_props = effective_ike_proposals(my_sec, my_pol);
+    let peer_props = effective_ike_proposals(peer_sec, peer_pol);
     if my_props.is_empty() || peer_props.is_empty() {
         return false;
     }
@@ -2434,19 +3254,13 @@ fn ipsec_policies_compatible(
     if !pfs_match {
         return false;
     }
-    if my_pol.proposals.is_empty() && peer_pol.proposals.is_empty() {
+    let my_has_any_spec = !my_pol.proposals.is_empty() || my_pol.proposal_set.is_some();
+    let peer_has_any_spec = !peer_pol.proposals.is_empty() || peer_pol.proposal_set.is_some();
+    if !my_has_any_spec && !peer_has_any_spec {
         return true;
     }
-    let my_props: Vec<&IpsecProposal> = my_pol
-        .proposals
-        .iter()
-        .filter_map(|n| my_sec.ipsec_proposals.get(n))
-        .collect();
-    let peer_props: Vec<&IpsecProposal> = peer_pol
-        .proposals
-        .iter()
-        .filter_map(|n| peer_sec.ipsec_proposals.get(n))
-        .collect();
+    let my_props = effective_ipsec_proposals(my_sec, my_pol);
+    let peer_props = effective_ipsec_proposals(peer_sec, peer_pol);
     if my_props.is_empty() || peer_props.is_empty() {
         return false;
     }
@@ -2461,6 +3275,72 @@ fn ipsec_policies_compatible(
                     .eq_ignore_ascii_case(&pp.encryption_algorithm)
         })
     })
+}
+
+fn ike_identities_compatible(my_gw: &IkeGateway, peer_gw: &IkeGateway) -> bool {
+    if let (Some(req_remote), Some(peer_local)) = (&my_gw.remote_identity, &peer_gw.local_identity)
+    {
+        if !req_remote.eq_ignore_ascii_case(peer_local) {
+            return false;
+        }
+    }
+    if let (Some(req_remote), Some(my_local)) = (&peer_gw.remote_identity, &my_gw.local_identity) {
+        if !req_remote.eq_ignore_ascii_case(my_local) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ipsec_selectors_compatible(my_vpn: &IpsecVpn, peer_vpn: &IpsecVpn) -> bool {
+    if !my_vpn.traffic_selectors.is_empty() || !peer_vpn.traffic_selectors.is_empty() {
+        if my_vpn.traffic_selectors.is_empty() || peer_vpn.traffic_selectors.is_empty() {
+            return false;
+        }
+        // At least one local traffic-selector must mirror a peer traffic-selector (local <-> remote)
+        let matched = my_vpn.traffic_selectors.iter().any(|mts| {
+            peer_vpn.traffic_selectors.iter().any(|pts| {
+                mts.local_ip.map(Ipv4Cidr::network_cidr)
+                    == pts.remote_ip.map(Ipv4Cidr::network_cidr)
+                    && mts.remote_ip.map(Ipv4Cidr::network_cidr)
+                        == pts.local_ip.map(Ipv4Cidr::network_cidr)
+            })
+        });
+        if !matched {
+            return false;
+        }
+    }
+    if let (Some(mpi), Some(ppi)) = (&my_vpn.proxy_identity, &peer_vpn.proxy_identity) {
+        let local_ok = mpi.local.map(Ipv4Cidr::network_cidr)
+            == ppi.remote.map(Ipv4Cidr::network_cidr);
+        let remote_ok = mpi.remote.map(Ipv4Cidr::network_cidr)
+            == ppi.local.map(Ipv4Cidr::network_cidr);
+        let svc_ok = match (&mpi.service, &ppi.service) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        };
+        if !local_ok || !remote_ok || !svc_ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strictly enforces `allows_host_inbound_service(ext_if, "ike")` whenever the gateway's
+/// external interface is bound to a security zone (and denies unbound interfaces on SRX when
+/// security zones exist).
+fn gw_allows_ike_inbound(
+    sec: &SecurityState,
+    kind: DeviceKind,
+    gw: &IkeGateway,
+) -> bool {
+    let Some(ext_if) = gw.external_interface.as_deref() else {
+        return true;
+    };
+    if sec.zone_for_interface(ext_if).is_some() {
+        return sec.allows_host_inbound_service(ext_if, "ike");
+    }
+    kind != DeviceKind::Srx || sec.zones.is_empty()
 }
 
 fn ipsec_l3_next_hop(dev: &Device, dst_ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
@@ -2560,17 +3440,22 @@ fn ipsec_can_reach_peer_l3(
 
 pub fn recompute_ipsec_sas(topo: &mut Topology) {
     let dev_ids: Vec<_> = topo.devices.keys().copied().collect();
+    let single_device_topology = topo.devices.len() == 1;
     let snapshots: BTreeMap<_, _> = dev_ids
         .iter()
         .filter_map(|id| {
             let d = topo.devices.get(id)?;
-            let local_ips: Vec<Ipv4Addr> = d.primary_l3_ips().into_iter().map(|(_, c)| c.addr).collect();
-            Some((*id, (local_ips, d.security.clone(), d.interfaces.clone())))
+            let local_ips: Vec<Ipv4Addr> = d
+                .interfaces
+                .values()
+                .flat_map(|i| i.ipv4.iter().map(|c| c.addr))
+                .collect();
+            Some((*id, (d.kind, local_ips, d.security.clone(), d.interfaces.clone())))
         })
         .collect();
 
     for id in dev_ids {
-        let Some((_, sec_snap, ifs_snap)) = snapshots.get(&id) else {
+        let Some((my_kind, _, sec_snap, ifs_snap)) = snapshots.get(&id) else {
             continue;
         };
         if sec_snap.ike_gateways.is_empty() && sec_snap.ipsec_vpns.is_empty() {
@@ -2581,17 +3466,19 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
         for (gname, gw) in &sec_snap.ike_gateways {
             let mut up = false;
             let mut matched_peer: Option<(DeviceId, String)> = None;
-            if !gw.sa_cleared {
+            if !gw.sa_cleared && gw_allows_ike_inbound(sec_snap, *my_kind, gw) {
                 let (ext_up, my_ext_ips) = gw_ext_interface_up_and_ips(ifs_snap, gw);
                 let my_ike_pol = sec_snap.ike_policies.get(&gw.ike_policy);
                 if ext_up {
                     if let (Some(my_pol), Some(peer_ip)) = (my_ike_pol, gw.address) {
                         let peer_dev = snapshots
                             .iter()
-                            .find(|(pid, (ips, _, _))| **pid != id && ips.contains(&peer_ip));
-                        if let Some((&peer_id, (_, peer_sec, peer_ifs))) = peer_dev {
+                            .find(|(pid, (_, ips, _, _))| **pid != id && ips.contains(&peer_ip));
+                        if let Some((&peer_id, (peer_kind, _, peer_sec, peer_ifs))) = peer_dev {
                             for (pgname, pgw) in &peer_sec.ike_gateways {
-                                if pgw.sa_cleared {
+                                if pgw.sa_cleared
+                                    || !gw_allows_ike_inbound(peer_sec, *peer_kind, pgw)
+                                {
                                     continue;
                                 }
                                 let (pext_up, peer_ext_ips) =
@@ -2606,6 +3493,9 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
                                     continue;
                                 }
                                 if !gw.version.eq_ignore_ascii_case(&pgw.version) {
+                                    continue;
+                                }
+                                if !ike_identities_compatible(gw, pgw) {
                                     continue;
                                 }
                                 let Some(peer_pol) = peer_sec.ike_policies.get(&pgw.ike_policy)
@@ -2634,15 +3524,15 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
                                 matched_peer = Some((peer_id, pgname.clone()));
                                 break;
                             }
-                        } else {
-                            // Single-device configuration test: validate local policy & proposals
-                            let props_valid = my_pol.proposals.is_empty()
-                                || my_pol
-                                    .proposals
-                                    .iter()
-                                    .any(|p| sec_snap.ike_proposals.contains_key(p));
+                        } else if single_device_topology {
+                            // Standalone single-device topology only: validate local policy & proposals
+                            let props_valid = (my_pol.proposals.is_empty()
+                                && my_pol.proposal_set.is_none())
+                                || !effective_ike_proposals(sec_snap, my_pol).is_empty();
                             up = props_valid;
                         }
+                        // When topo.devices.len() > 1 and no device owns `peer_ip` (or peer interface is down),
+                        // NEVER fake UP: peer is unreachable / misconfigured -> DOWN.
                     }
                 }
             }
@@ -2662,10 +3552,11 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
             let up = if !vpn.sa_cleared {
                 match (gw_entry, my_ipsec_pol) {
                     (Some((true, Some((peer_id, peer_gw_name)))), Some(my_pol)) => {
-                        let (_, peer_sec, _) = &snapshots[peer_id];
+                        let (_, _, peer_sec, _) = &snapshots[peer_id];
                         peer_sec.ipsec_vpns.values().any(|pvpn| {
                             !pvpn.sa_cleared
                                 && pvpn.ike_gateway.as_deref() == Some(peer_gw_name.as_str())
+                                && ipsec_selectors_compatible(vpn, pvpn)
                                 && pvpn
                                     .ipsec_policy
                                     .as_ref()
@@ -2677,13 +3568,10 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
                                     })
                         })
                     }
-                    (Some((true, None)), Some(my_pol)) => {
-                        // Single-device configuration test: validate local IPsec policy & proposals
-                        my_pol.proposals.is_empty()
-                            || my_pol
-                                .proposals
-                                .iter()
-                                .any(|p| sec_snap.ipsec_proposals.contains_key(p))
+                    (Some((true, None)), Some(my_pol)) if single_device_topology => {
+                        // Standalone single-device topology only: validate local IPsec policy & proposals
+                        (my_pol.proposals.is_empty() && my_pol.proposal_set.is_none())
+                            || !effective_ipsec_proposals(sec_snap, my_pol).is_empty()
                     }
                     _ => false,
                 }

@@ -51,7 +51,7 @@ impl RoutingProtocol {
             Self::Rip => "RIP",
             Self::Bgp => "BGP",
             Self::Ldp => "LDP",
-            Self::L3Vpn => "BGP-VRF",
+            Self::L3Vpn => "BGP",
         }
     }
 }
@@ -71,6 +71,134 @@ pub struct DynamicRoute {
     pub med: u32,
     #[serde(default)]
     pub ecmp_next_hops: Vec<(Ipv4Addr, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicRouteV6 {
+    #[serde(default = "default_routing_proto_ospf")]
+    pub protocol: RoutingProtocol,
+    pub prefix: Ipv6Cidr,
+    pub next_hop_ip: Ipv6Addr,
+    #[serde(default)]
+    pub egress_if: String,
+    #[serde(default)]
+    pub preference: u32,
+    #[serde(default)]
+    pub metric: u32,
+    #[serde(default)]
+    pub vrf: Option<String>,
+    #[serde(default)]
+    pub mpls_push_labels: Vec<u32>,
+    #[serde(default)]
+    pub as_path: Vec<u32>,
+    #[serde(default)]
+    pub local_pref: u32,
+    #[serde(default)]
+    pub med: u32,
+    #[serde(default)]
+    pub ecmp_next_hops: Vec<(Ipv6Addr, String)>,
+}
+
+fn default_routing_proto_ospf() -> RoutingProtocol {
+    RoutingProtocol::Ospf
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RsvpLspState {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_unspec_v4")]
+    pub from: Ipv4Addr,
+    #[serde(default = "default_unspec_v4")]
+    pub to: Ipv4Addr,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub primary_path: Option<String>,
+    #[serde(default)]
+    pub active_path: Option<String>,
+    #[serde(default)]
+    pub ero_hops: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub out_label: Option<u32>,
+    #[serde(default)]
+    pub in_label: Option<u32>,
+    #[serde(default)]
+    pub egress_if: Option<String>,
+    #[serde(default)]
+    pub next_hop_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub cspf_enabled: bool,
+    #[serde(default)]
+    pub bandwidth_kbps: Option<u32>,
+    #[serde(default)]
+    pub fast_reroute: bool,
+    #[serde(default)]
+    pub up: bool,
+}
+
+impl Default for RsvpLspState {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            from: Ipv4Addr::UNSPECIFIED,
+            to: Ipv4Addr::UNSPECIFIED,
+            state: String::new(),
+            primary_path: None,
+            active_path: None,
+            ero_hops: Vec::new(),
+            out_label: None,
+            in_label: None,
+            egress_if: None,
+            next_hop_ip: None,
+            cspf_enabled: false,
+            bandwidth_kbps: None,
+            fast_reroute: false,
+            up: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BfdSessionState {
+    #[serde(default)]
+    pub interface: String,
+    #[serde(default = "default_unspec_v4")]
+    pub neighbor_ip: Ipv4Addr,
+    #[serde(default)]
+    pub neighbor_ipv6: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub client_protocol: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub detect_time_ms: u32,
+    #[serde(default)]
+    pub tx_interval_ms: u32,
+    #[serde(default)]
+    pub multiplier: u8,
+    #[serde(default)]
+    pub up: bool,
+}
+
+impl Default for BfdSessionState {
+    fn default() -> Self {
+        Self {
+            interface: String::new(),
+            neighbor_ip: Ipv4Addr::UNSPECIFIED,
+            neighbor_ipv6: None,
+            client_protocol: String::new(),
+            state: String::new(),
+            detect_time_ms: 0,
+            tx_interval_ms: 0,
+            multiplier: 0,
+            up: false,
+        }
+    }
+}
+
+fn default_unspec_v4() -> Ipv4Addr {
+    Ipv4Addr::UNSPECIFIED
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +256,36 @@ pub enum FirewallMatchProto {
     Icmp,
     Tcp,
     Udp,
+    Ospf,
+    Bgp,
+    Isis,
+    Gre,
+    Esp,
+    Ah,
+    Vrrp,
+    Pim,
+    Igmp,
+    Rip,
+    Other(u8),
+}
+
+impl FirewallMatchProto {
+    /// Convert an IP protocol number into `FirewallMatchProto`.
+    pub fn from_ip_proto(proto: u8) -> Self {
+        match proto {
+            1 | 58 => Self::Icmp,
+            2 => Self::Igmp,
+            6 => Self::Tcp,
+            17 => Self::Udp,
+            47 => Self::Gre,
+            50 => Self::Esp,
+            51 => Self::Ah,
+            89 => Self::Ospf,
+            103 => Self::Pim,
+            112 => Self::Vrrp,
+            other => Self::Other(other),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +293,30 @@ pub enum FirewallActionKind {
     Accept,
     Discard,
     Reject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommunityActionKind {
+    Add,
+    Delete,
+    Set,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityAction {
+    pub kind: CommunityActionKind,
+    pub community: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallPolicer {
+    pub name: String,
+    #[serde(default)]
+    pub bandwidth_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub burst_size_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub discard: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,15 +340,65 @@ pub struct FirewallTerm {
     #[serde(default)]
     pub extra_destination_addresses_v6: Vec<Ipv6Cidr>,
     #[serde(default)]
+    pub source_address_except: Vec<Ipv4Cidr>,
+    #[serde(default)]
+    pub destination_address_except: Vec<Ipv4Cidr>,
+    #[serde(default)]
+    pub source_address_v6_except: Vec<Ipv6Cidr>,
+    #[serde(default)]
+    pub destination_address_v6_except: Vec<Ipv6Cidr>,
+    #[serde(default)]
+    pub source_prefix_lists: Vec<String>,
+    #[serde(default)]
+    pub destination_prefix_lists: Vec<String>,
+    #[serde(default)]
+    pub source_prefix_list_except: Vec<String>,
+    #[serde(default)]
+    pub destination_prefix_list_except: Vec<String>,
+    #[serde(default)]
     pub extra_protocols: Vec<FirewallMatchProto>,
+    #[serde(default)]
+    pub protocol_except: bool,
     #[serde(default)]
     pub extra_destination_ports: Vec<u16>,
     #[serde(default)]
     pub extra_source_ports: Vec<u16>,
     #[serde(default)]
+    pub destination_port_ranges: Vec<(u16, u16)>,
+    #[serde(default)]
+    pub source_port_ranges: Vec<(u16, u16)>,
+    #[serde(default)]
+    pub port_ranges: Vec<(u16, u16)>,
+    #[serde(default)]
     pub ports: Vec<u16>,
     #[serde(default)]
+    pub destination_port_except: bool,
+    #[serde(default)]
+    pub source_port_except: bool,
+    #[serde(default)]
+    pub port_except: bool,
+    #[serde(default)]
+    pub icmp_types: Vec<u8>,
+    #[serde(default)]
+    pub icmp_type_except: bool,
+    #[serde(default)]
+    pub tcp_established: bool,
+    #[serde(default)]
+    pub tcp_initial: bool,
+    #[serde(default)]
+    pub has_unrecognized_match: bool,
+    #[serde(default)]
     pub next_term: bool,
+    #[serde(default)]
+    pub policer: Option<String>,
+    #[serde(default)]
+    pub routing_instance: Option<String>,
+    #[serde(default)]
+    pub packet_mode: bool,
+    #[serde(default)]
+    pub log: bool,
+    #[serde(default)]
+    pub syslog: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -174,6 +406,8 @@ pub struct FirewallFilter {
     pub name: String,
     pub is_v6: bool,
     pub terms: Vec<FirewallTerm>,
+    #[serde(default)]
+    pub policers: BTreeMap<String, FirewallPolicer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -184,19 +418,65 @@ pub enum RouteFilterMatch {
     Longer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RouteFilterMatchExt {
+    Exact,
+    OrLonger,
+    Longer,
+    Upto(u8),
+    PrefixLengthRange(u8, u8),
+    Through(Ipv4Cidr),
+}
+
+impl From<RouteFilterMatch> for RouteFilterMatchExt {
+    fn from(m: RouteFilterMatch) -> Self {
+        match m {
+            RouteFilterMatch::Exact => Self::Exact,
+            RouteFilterMatch::OrLonger => Self::OrLonger,
+            RouteFilterMatch::Longer => Self::Longer,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PolicyTerm {
     pub name: String,
     pub from_protocol: Option<RoutingProtocol>,
     #[serde(default)]
+    pub from_protocols: Vec<RoutingProtocol>,
+    #[serde(default)]
+    pub from_protocol_names: Vec<String>,
+    #[serde(default)]
     pub from_interface: Option<String>,
+    #[serde(default)]
+    pub from_interfaces: Vec<String>,
     pub from_prefix_list: Option<String>,
+    #[serde(default)]
+    pub from_prefix_lists: Vec<String>,
+    #[serde(default)]
+    pub from_prefix_list_filters: Vec<(String, RouteFilterMatchExt)>,
     pub from_route_filters: Vec<(Ipv4Cidr, RouteFilterMatch)>,
+    #[serde(default)]
+    pub from_route_filters_ext: Vec<(Ipv4Cidr, RouteFilterMatchExt)>,
+    #[serde(default)]
+    pub from_as_paths: Vec<String>,
+    #[serde(default)]
+    pub from_communities: Vec<String>,
+    #[serde(default)]
+    pub has_unrecognized_match: bool,
     pub local_pref: Option<u32>,
     pub metric: Option<u32>,
     pub next_hop_self: bool,
     #[serde(default)]
     pub load_balance_per_packet: bool,
+    #[serde(default)]
+    pub next_term: bool,
+    #[serde(default)]
+    pub next_policy: bool,
+    #[serde(default)]
+    pub as_path_prepend: Vec<u32>,
+    #[serde(default)]
+    pub community_actions: Vec<CommunityAction>,
     pub accept: Option<bool>,
 }
 
@@ -209,6 +489,12 @@ pub struct PolicyStatement {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PolicyOptions {
     pub prefix_lists: BTreeMap<String, Vec<Ipv4Cidr>>,
+    #[serde(default)]
+    pub prefix_lists_v6: BTreeMap<String, Vec<Ipv6Cidr>>,
+    #[serde(default)]
+    pub as_paths: BTreeMap<String, String>,
+    #[serde(default)]
+    pub communities: BTreeMap<String, Vec<String>>,
     pub statements: BTreeMap<String, PolicyStatement>,
 }
 
@@ -233,13 +519,59 @@ pub enum NatKind {
     DestinationOff,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub enum NatMatchScope {
+    Interface,
+    #[default]
+    Zone,
+    RoutingInstance,
+    Any,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NatPool {
     pub name: String,
     pub kind: NatKind,
     pub address: Ipv4Cidr,
     #[serde(default)]
+    pub end_address: Option<Ipv4Addr>,
+    #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
+    pub port_no_translation: bool,
+}
+
+impl NatPool {
+    /// Returns true if `ip` lies within this pool's configured CIDR or `to <end>` range.
+    pub fn contains_ip(&self, ip: Ipv4Addr) -> bool {
+        if let Some(end) = self.end_address {
+            let v = u32::from(ip);
+            let lo = u32::from(self.address.addr).min(u32::from(end));
+            let hi = u32::from(self.address.addr).max(u32::from(end));
+            (lo..=hi).contains(&v)
+        } else {
+            self.address.contains(ip)
+        }
+    }
+
+    /// Deterministically selects a translated IP from the pool range for a given source IP.
+    pub fn translate_ip(&self, src_ip: Ipv4Addr) -> Ipv4Addr {
+        if let Some(end) = self.end_address {
+            let lo = u32::from(self.address.addr).min(u32::from(end));
+            let hi = u32::from(self.address.addr).max(u32::from(end));
+            let span = (hi - lo) as u64 + 1;
+            let offset = (u32::from(src_ip) as u64) % span;
+            Ipv4Addr::from(lo + offset as u32)
+        } else if self.address.prefix_len < 32 {
+            let net = self.address.network_u32();
+            let host_bits = 32 - self.address.prefix_len;
+            let span = 1u64 << host_bits;
+            let offset = (u32::from(src_ip) as u64) % span;
+            Ipv4Addr::from(net + offset as u32)
+        } else {
+            self.address.addr
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +585,24 @@ pub struct NatRule {
     pub from_zone: Option<String>,
     #[serde(default)]
     pub to_zone: Option<String>,
+    #[serde(default)]
+    pub from_zones: Vec<String>,
+    #[serde(default)]
+    pub to_zones: Vec<String>,
+    #[serde(default)]
+    pub from_scope: NatMatchScope,
+    #[serde(default)]
+    pub to_scope: NatMatchScope,
+    #[serde(default)]
+    pub from_routing_instance: Option<String>,
+    #[serde(default)]
+    pub to_routing_instance: Option<String>,
+    #[serde(default)]
+    pub translated_prefix_len: Option<u8>,
+    #[serde(default)]
+    pub pool_end_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub port_no_translation: bool,
     #[serde(default)]
     pub dst_port: Option<u16>,
     #[serde(default)]

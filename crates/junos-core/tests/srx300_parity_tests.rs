@@ -309,6 +309,7 @@ fn test_srx_screen_ike_ipsec_st0_and_alarms() {
             "set security screen ids-option untrust-screen icmp ping-death".into(),
             "set security screen ids-option untrust-screen tcp syn-flood".into(),
             "set security zones security-zone untrust interfaces ge-0/0/0.0".into(),
+            "set security zones security-zone untrust host-inbound-traffic system-services ike".into(),
             "set security zones security-zone untrust screen untrust-screen".into(),
             "set security zones security-zone vpn interfaces st0.0".into(),
             "set security ike proposal p1 authentication-method pre-shared-keys".into(),
@@ -899,6 +900,7 @@ fn test_p1_1_to_p1_6_commands_and_validation() {
             "set security zones security-zone trust interfaces ge-0/0/1.0",
             "set security zones security-zone trust host-inbound-traffic system-services ping",
             "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ike",
             "set security policies default-policy deny-all",
             "set security policies from-zone trust to-zone untrust policy p1 match source-address any destination-address any application any",
             "set security policies from-zone trust to-zone untrust policy p1 then permit",
@@ -938,9 +940,9 @@ fn test_p1_1_to_p1_6_commands_and_validation() {
     let sec_help = help_cli(&topo.devices[&srx], &CliSession::default(), "show security ");
     assert!(sec_help.iter().any(|(k, _)| k == "log"));
 
-    // P1-2: standalone ike gateway shows UP, clear security ike security-associations clears it, invalid subcommands error
-    let ike_up = op(&mut topo, &mut engine, srx, "show security ike security-associations");
-    assert!(ike_up.contains("UP") && ike_up.contains("192.0.2.2"), "{ike_up}");
+    // P1-2: unreachable peer IP in a multi-device topology stays DOWN (never fakes UP), and clear/invalid subcommands still work
+    let ike_sa = op(&mut topo, &mut engine, srx, "show security ike security-associations");
+    assert!(ike_sa.contains("DOWN") && ike_sa.contains("192.0.2.2"), "{ike_sa}");
     op(&mut topo, &mut engine, srx, "clear security ike security-associations");
     let ike_down = op(&mut topo, &mut engine, srx, "show security ike security-associations");
     assert!(!ike_down.contains("UP") && ike_down.contains("DOWN"), "{ike_down}");
@@ -1329,6 +1331,7 @@ fn test_deep_p0_3_and_p0_4_st0_static_route_forwarding_and_clear_request_ike() {
                 &format!("set routing-options static route {remote_lan} next-hop st0.0"),
                 "set security zones security-zone trust interfaces ge-0/0/1.0",
                 "set security zones security-zone untrust interfaces ge-0/0/0.0",
+                "set security zones security-zone untrust host-inbound-traffic system-services ike",
                 "set security zones security-zone vpn interfaces st0.0",
                 "set security policies from-zone trust to-zone vpn policy p1 match source-address any destination-address any application any",
                 "set security policies from-zone trust to-zone vpn policy p1 then permit",
@@ -1977,6 +1980,7 @@ fn test_round3_clean_sweep_r3_p0_1_p1_and_p2_fixes() {
             "set interfaces st0 unit 0 family inet address 169.254.50.1/30",
             "set security zones security-zone trust interfaces ge-0/0/1.0",
             "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ike",
             "set security zones security-zone vpn interfaces st0.0",
             "set security policies from-zone trust to-zone vpn policy p1 match source-address any destination-address any application any",
             "set security policies from-zone trust to-zone vpn policy p1 then permit",
