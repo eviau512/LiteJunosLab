@@ -1,12 +1,22 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use junos_core::{CliSession, DeviceId, DeviceKind, LinkId, SimEngine, SwitchOsMode, Topology};
+use junos_core::{
+    advance_commit_confirmed_timers, CliSession, ConfigNode, DeviceId, DeviceKind,
+    JunosConfigState, LinkId, SimEngine, SwitchOsMode, Topology,
+};
 
 use crate::icons::IconSet;
 use crate::theme::ThemeMode;
-use crate::windows::cli_window::CliWindowState;
+use crate::windows::cli_window::{
+    append_history_resync_notice, append_rollback_notice, CliWindowState,
+};
+use crate::windows::pc::terminal_apps::reset_cli_session_ephemeral_state;
 use crate::windows::pc::PcWindowState;
+
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_secs(2);
+const MAX_UNDO_ENTRIES: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaletteItem {
@@ -45,45 +55,139 @@ pub enum PendingDiscardAction {
     QuitApp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoCoalesceKey {
+    /// Continuous text-editing bursts in a PC Desktop app (e.g. Local Services HTTP/Email config).
+    PcEdit(DeviceId, u8),
+}
+
+#[derive(Debug, Clone)]
+pub struct UndoEntry {
+    pub topology: Topology,
+    pub label: String,
+    pub coalesce_key: Option<UndoCoalesceKey>,
+    pub timestamp: Instant,
+}
+
 #[derive(Debug, Default)]
 pub struct UndoHistory {
-    pub undo_stack: Vec<Topology>,
-    pub redo_stack: Vec<Topology>,
+    pub undo_stack: Vec<UndoEntry>,
+    pub redo_stack: Vec<UndoEntry>,
 }
 
 impl UndoHistory {
+    #[cfg(test)]
     pub fn push_snapshot(&mut self, topo: &Topology) {
-        self.undo_stack.push(topo.clone());
-        if self.undo_stack.len() > 40 {
+        self.push_snapshot_labeled(topo, "Topology change", None);
+    }
+
+    pub fn push_snapshot_labeled(
+        &mut self,
+        topo: &Topology,
+        label: impl Into<String>,
+        coalesce_key: Option<UndoCoalesceKey>,
+    ) {
+        self.push_snapshot_at(topo, label, coalesce_key, Instant::now());
+    }
+
+    pub fn push_snapshot_at(
+        &mut self,
+        topo: &Topology,
+        label: impl Into<String>,
+        coalesce_key: Option<UndoCoalesceKey>,
+        now: Instant,
+    ) {
+        let label = label.into();
+        if let Some(key) = coalesce_key {
+            if let Some(top) = self.undo_stack.last_mut() {
+                if top.coalesce_key == Some(key)
+                    && now.saturating_duration_since(top.timestamp) <= UNDO_COALESCE_WINDOW
+                {
+                    top.timestamp = now;
+                    top.label = label;
+                    self.redo_stack.clear();
+                    return;
+                }
+            }
+        }
+        self.undo_stack.push(UndoEntry {
+            topology: topo.clone(),
+            label,
+            coalesce_key,
+            timestamp: now,
+        });
+        if self.undo_stack.len() > MAX_UNDO_ENTRIES {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
     }
 
-    pub fn undo(&mut self, current: &mut Topology) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
-            return false;
-        };
-        self.redo_stack.push(current.clone());
-        *current = prev;
-        current.recompute_link_states();
-        true
+    pub fn next_undo_label(&self) -> Option<&str> {
+        self.undo_stack.last().map(|e| e.label.as_str())
     }
 
-    pub fn redo(&mut self, current: &mut Topology) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
-            return false;
-        };
-        self.undo_stack.push(current.clone());
-        *current = next;
+    pub fn next_redo_label(&self) -> Option<&str> {
+        self.redo_stack.last().map(|e| e.label.as_str())
+    }
+
+    #[cfg(test)]
+    pub fn undo(&mut self, current: &mut Topology) -> bool {
+        self.undo_with_label(current).is_some()
+    }
+
+    pub fn undo_with_label(&mut self, current: &mut Topology) -> Option<String> {
+        let prev = self.undo_stack.pop()?;
+        let label = prev.label.clone();
+        self.redo_stack.push(UndoEntry {
+            topology: current.clone(),
+            label: prev.label,
+            coalesce_key: None,
+            timestamp: Instant::now(),
+        });
+        *current = prev.topology;
         current.recompute_link_states();
-        true
+        Some(label)
+    }
+
+    #[cfg(test)]
+    pub fn redo(&mut self, current: &mut Topology) -> bool {
+        self.redo_with_label(current).is_some()
+    }
+
+    pub fn redo_with_label(&mut self, current: &mut Topology) -> Option<String> {
+        let next = self.redo_stack.pop()?;
+        let label = next.label.clone();
+        self.undo_stack.push(UndoEntry {
+            topology: current.clone(),
+            label: next.label,
+            coalesce_key: None,
+            timestamp: Instant::now(),
+        });
+        *current = next.topology;
+        current.recompute_link_states();
+        Some(label)
     }
 
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
+}
+
+fn migrate_config_node_os_mode(node: &ConfigNode, target: SwitchOsMode) -> ConfigNode {
+    let mut tmp = JunosConfigState {
+        active: node.clone(),
+        candidate: ConfigNode::new(),
+        rollbacks: Vec::new(),
+        active_commit: None,
+        rescue: None,
+        commit_confirmed_remaining: None,
+        saved_files: BTreeMap::new(),
+        exclusive_lock: None,
+        active_editors: Vec::new(),
+    };
+    tmp.migrate_switch_os_mode(target);
+    tmp.active
 }
 
 pub struct LabApp {
@@ -110,6 +214,7 @@ pub struct LabApp {
     pub sim_auto_play: bool,
     pub sim_step_accum: f32,
     pub commit_timer_accum: f32,
+    pub last_commit_timer_tick: Option<Instant>,
 
     // Ergonomics: Undo/Redo & Dirty Guard
     pub dirty: bool,
@@ -161,6 +266,7 @@ impl LabApp {
             sim_auto_play: false,
             sim_step_accum: 0.0,
             commit_timer_accum: 0.0,
+            last_commit_timer_tick: None,
             dirty: false,
             history: UndoHistory::default(),
             pending_confirm_action: None,
@@ -189,38 +295,239 @@ impl LabApp {
         app
     }
 
+    #[cfg(test)]
     pub fn push_undo_snapshot(&mut self) {
-        self.history.push_snapshot(&self.topology);
+        self.push_undo_snapshot_labeled("Topology change");
+    }
+
+    pub fn push_undo_snapshot_labeled(&mut self, label: impl Into<String>) {
+        self.history
+            .push_snapshot_labeled(&self.topology, label, None);
+        self.dirty = true;
+    }
+
+    pub fn record_before_snapshot(
+        &mut self,
+        before: Topology,
+        label: impl Into<String>,
+        coalesce_key: Option<UndoCoalesceKey>,
+    ) {
+        self.history
+            .push_snapshot_labeled(&before, label, coalesce_key);
         self.dirty = true;
     }
 
     pub fn undo(&mut self) {
-        if self.history.undo(&mut self.topology) {
+        if let Some(label) = self.history.undo_with_label(&mut self.topology) {
             self.dirty = true;
-            self.dragging_device = None;
-            self.pending_link = None;
-            self.port_picker = None;
-            self.cleanup_orphaned_ui_state();
-            self.status_banner = "Undo applied".into();
+            let banner = format!("Undid: {label} (Ctrl+Y to redo)");
+            self.resync_after_history_change(&format!("Undo: {label}"));
+            self.status_banner = banner;
         }
     }
 
     pub fn redo(&mut self) {
-        if self.history.redo(&mut self.topology) {
+        if let Some(label) = self.history.redo_with_label(&mut self.topology) {
             self.dirty = true;
-            self.dragging_device = None;
-            self.pending_link = None;
-            self.port_picker = None;
-            self.cleanup_orphaned_ui_state();
-            self.status_banner = "Redo applied".into();
+            let banner = format!("Redid: {label}");
+            self.resync_after_history_change(&format!("Redo: {label}"));
+            self.status_banner = banner;
+        }
+    }
+
+    /// Advances all active `commit confirmed` timers using real wall-clock `Instant` elapsed time,
+    /// appending auto-rollback notices to any open CLI / PC remote terminal windows.
+    pub fn tick_commit_confirmed_at(&mut self, now: Instant) -> Vec<String> {
+        let pending_before: Vec<(DeviceId, String)> = self
+            .topology
+            .devices
+            .iter()
+            .filter(|(_, d)| {
+                d.junos
+                    .as_ref()
+                    .is_some_and(|j| j.commit_confirmed_remaining.is_some())
+            })
+            .map(|(&id, d)| (id, d.name.clone()))
+            .collect();
+
+        if pending_before.is_empty() {
+            self.last_commit_timer_tick = None;
+            self.commit_timer_accum = 0.0;
+            return Vec::new();
+        }
+
+        let Some(prev) = self.last_commit_timer_tick else {
+            self.last_commit_timer_tick = Some(now);
+            return Vec::new();
+        };
+
+        let elapsed = now.saturating_duration_since(prev).as_secs_f32();
+        self.last_commit_timer_tick = Some(now);
+        self.commit_timer_accum += elapsed;
+
+        if self.commit_timer_accum < 1.0 {
+            return Vec::new();
+        }
+
+        let step = self.commit_timer_accum.floor();
+        self.commit_timer_accum -= step;
+        let notices = advance_commit_confirmed_timers(&mut self.topology, step);
+        if !notices.is_empty() {
+            for (did, dev_name) in &pending_before {
+                let expired = self
+                    .topology
+                    .devices
+                    .get(did)
+                    .and_then(|d| d.junos.as_ref())
+                    .is_some_and(|j| j.commit_confirmed_remaining.is_none());
+                if !expired {
+                    continue;
+                }
+                let prefix = format!("{dev_name}: ");
+                let notice = notices
+                    .iter()
+                    .find(|n| n.starts_with(&prefix))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{dev_name}: commit confirmed timer expired — automatically rolled back to previous config"
+                        )
+                    });
+                if let Some(win) = self.cli_windows.get_mut(did) {
+                    append_rollback_notice(win, &notice);
+                }
+                for pc_win in self.pc_windows.values_mut() {
+                    if pc_win
+                        .remote_target
+                        .as_ref()
+                        .is_some_and(|(tid, _, _)| tid == did)
+                    {
+                        pc_win.term_output.push(format!("*** {notice} ***"));
+                    }
+                    if pc_win.serial_connected && pc_win.serial_target_dev == Some(*did) {
+                        pc_win.serial_output.push(format!("*** {notice} ***"));
+                    }
+                }
+            }
+            self.status_banner = notices.join(" | ");
+            self.dirty = true;
+        }
+        if !self.has_active_commit_confirmed() {
+            self.last_commit_timer_tick = None;
+            self.commit_timer_accum = 0.0;
+        }
+        notices
+    }
+
+    pub fn has_active_commit_confirmed(&self) -> bool {
+        self.topology.devices.values().any(|d| {
+            d.junos
+                .as_ref()
+                .is_some_and(|j| j.commit_confirmed_remaining.is_some())
+        })
+    }
+
+    /// Toggles a switch between Modern ELS and Legacy Non-ELS, migrating active/candidate
+    /// AND rollback/active_commit/rescue/private configs cleanly and recomputing link states.
+    pub fn toggle_switch_os_mode(&mut self, did: DeviceId, mode: SwitchOsMode) {
+        let Some((dev_name, is_switch, cur_mode)) = self
+            .topology
+            .devices
+            .get(&did)
+            .map(|d| (d.name.clone(), d.kind.is_switch(), d.os_mode))
+        else {
+            return;
+        };
+        if !is_switch || cur_mode == mode {
+            return;
+        }
+        self.push_undo_snapshot_labeled(format!("Switch {dev_name} OS to {}", mode.label()));
+        if let Some(dmut) = self.topology.devices.get_mut(&did) {
+            dmut.set_switch_os_mode(mode);
+            if let Some(junos) = dmut.junos.as_mut() {
+                for rb in &mut junos.rollbacks {
+                    rb.config = migrate_config_node_os_mode(&rb.config, mode);
+                }
+                if let Some(ac) = junos.active_commit.as_mut() {
+                    ac.config = migrate_config_node_os_mode(&ac.config, mode);
+                }
+                if let Some(rescue) = junos.rescue.as_mut() {
+                    *rescue = migrate_config_node_os_mode(rescue, mode);
+                }
+            }
+        }
+        if let Some(sess) = self.cli_sessions.get_mut(&did) {
+            if let Some(priv_cand) = sess.private_candidate.as_mut() {
+                *priv_cand = migrate_config_node_os_mode(priv_cand, mode);
+            }
+        }
+        self.topology.recompute_link_states();
+        self.status_banner = format!("Switched {dev_name} to {}", mode.label());
+    }
+
+    fn resync_after_history_change(&mut self, action_desc: &str) {
+        self.engine.clear_traces();
+        self.sim_auto_play = false;
+        self.sim_step_accum = 0.0;
+        self.selected_trace_id = None;
+        self.lab_report = None;
+        self.last_commit_timer_tick = None;
+        self.commit_timer_accum = 0.0;
+        self.dragging_device = None;
+        self.pending_link = None;
+        self.port_picker = None;
+        self.cleanup_orphaned_ui_state();
+
+        let valid_ids: BTreeSet<DeviceId> = self.topology.devices.keys().copied().collect();
+
+        // Clear any stale exclusive/editor locks from restored snapshot
+        for dev in self.topology.devices.values_mut() {
+            if let Some(junos) = dev.junos.as_mut() {
+                junos.exclusive_lock = None;
+                junos.active_editors.clear();
+            }
+        }
+
+        // Resync open CLI sessions & windows
+        for (&did, sess) in self.cli_sessions.iter_mut() {
+            reset_cli_session_ephemeral_state(sess);
+            if let Some(win) = self.cli_windows.get_mut(&did) {
+                if let Some(dev) = self.topology.devices.get(&did) {
+                    let badge = if dev.kind.is_switch() {
+                        format!(" [{}]", dev.os_mode.label())
+                    } else {
+                        format!(" [{}]", dev.kind.sku_name())
+                    };
+                    win.title = format!("{}{badge}", dev.name);
+                }
+                if win.open {
+                    append_history_resync_notice(win, action_desc);
+                }
+            }
+        }
+
+        // Resync all open PC window buffers & remote sessions
+        for (&did, pc_win) in self.pc_windows.iter_mut() {
+            if let Some(dev) = self.topology.devices.get(&did) {
+                pc_win.sync_all_buffers_from_device(dev, &valid_ids);
+            }
         }
     }
 
     pub fn delete_device(&mut self, did: DeviceId) {
-        self.push_undo_snapshot();
+        let label = self
+            .topology
+            .devices
+            .get(&did)
+            .map(|d| format!("Delete {}", d.name))
+            .unwrap_or_else(|| "Delete device".to_string());
+        self.push_undo_snapshot_labeled(label);
+        if let Some(mut pc_win) = self.pc_windows.remove(&did) {
+            pc_win.release_all_remote_locks(&mut self.topology);
+        }
         self.topology.remove_device(did);
         self.cli_windows.remove(&did);
-        self.pc_windows.remove(&did);
+        self.cli_sessions.remove(&did);
         if self.selected_device == Some(did) {
             self.selected_device = None;
         }
@@ -267,6 +574,7 @@ impl LabApp {
         self.inspector_dev_id = None;
         self.inspector_msg = None;
         self.cli_windows.retain(|id, _| valid_ids.contains(id));
+        self.cli_sessions.retain(|id, _| valid_ids.contains(id));
         self.pc_windows.retain(|id, _| valid_ids.contains(id));
     }
 
@@ -283,6 +591,8 @@ impl LabApp {
         self.pdu_source = None;
         self.sim_auto_play = false;
         self.sim_step_accum = 0.0;
+        self.commit_timer_accum = 0.0;
+        self.last_commit_timer_tick = None;
         self.selected_trace_id = None;
         self.inspector_dev_id = None;
         self.inspector_msg = None;
@@ -570,5 +880,266 @@ mod tests {
         assert!(app.selected_trace_id.is_none());
         assert!(!app.sim_auto_play);
         assert!(app.lab_report.is_none());
+    }
+
+    #[test]
+    fn test_p0_22_wall_clock_commit_confirmed_timer_and_cli_rollback_notice() {
+        use junos_core::execute_cli_line;
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let mut app = super::LabApp::new(None, &ctx);
+        app.reset_topology("Timer Test".into(), Topology::new(), "Test".into());
+        let r1 = app.topology.add_device(DeviceKind::Router, [100.0, 100.0]);
+        app.open_device_console(r1);
+
+        // Initial baseline commit
+        let sess = app.cli_sessions.entry(r1).or_default();
+        for cmd in ["configure", "set system host-name R1-BASE", "commit"] {
+            let out = execute_cli_line(&mut app.topology, &mut app.engine, r1, sess, cmd);
+            assert!(!out.is_error, "{cmd}: {}", out.text);
+        }
+        assert_eq!(app.topology.devices[&r1].name, "R1-BASE");
+
+        // Perform `commit confirmed 1` (60s timer) with new hostname
+        for cmd in ["set system host-name R1-TEMP", "commit confirmed 1"] {
+            let out = execute_cli_line(&mut app.topology, &mut app.engine, r1, sess, cmd);
+            assert!(!out.is_error, "{cmd}: {}", out.text);
+        }
+        assert_eq!(app.topology.devices[&r1].name, "R1-TEMP");
+        assert_eq!(
+            app.topology.devices[&r1]
+                .junos
+                .as_ref()
+                .unwrap()
+                .commit_confirmed_remaining,
+            Some(60)
+        );
+
+        // Simulate idle 1-second wall-clock repaints (NOT clamped to 0.1s!)
+        let t0 = Instant::now();
+        assert!(app.tick_commit_confirmed_at(t0).is_empty());
+        for sec in 1..=10 {
+            assert!(app
+                .tick_commit_confirmed_at(t0 + Duration::from_secs(sec))
+                .is_empty());
+        }
+        assert_eq!(
+            app.topology.devices[&r1]
+                .junos
+                .as_ref()
+                .unwrap()
+                .commit_confirmed_remaining,
+            Some(50),
+            "10 wall-clock seconds must decrement timer by 10s (true 1x speed)"
+        );
+
+        // Advance remaining 50 wall-clock seconds -> auto-rollback fires and appends CLI notice
+        let notices = app.tick_commit_confirmed_at(t0 + Duration::from_secs(60));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(app.topology.devices[&r1].name, "R1-BASE");
+        assert_eq!(
+            app.topology.devices[&r1]
+                .junos
+                .as_ref()
+                .unwrap()
+                .commit_confirmed_remaining,
+            None
+        );
+        assert!(
+            app.status_banner.contains("automatically rolled back"),
+            "status_banner: {}",
+            app.status_banner
+        );
+        let cli_scroll = app.cli_windows[&r1]
+            .scrollback
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            cli_scroll.contains("commit confirmed timer expired"),
+            "CLI scrollback missing rollback notice: {cli_scroll}"
+        );
+    }
+
+    #[test]
+    fn test_p0_23_undo_redo_preserves_cli_and_pc_edits_coalesces_and_resyncs() {
+        use junos_core::{execute_cli_line, HostState};
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let mut app = super::LabApp::new(None, &ctx);
+        app.reset_topology("Undo Test".into(), Topology::new(), "Test".into());
+        let r1 = app.topology.add_device(DeviceKind::Router, [100.0, 100.0]);
+        let pc1 = app.topology.add_device(DeviceKind::Pc, [260.0, 100.0]);
+        app.open_device_console(r1);
+        app.open_device_console(pc1);
+
+        // Step 1: Canvas move on R1
+        app.push_undo_snapshot_labeled("Move R1");
+        app.topology.devices.get_mut(&r1).unwrap().pos = [140.0, 120.0];
+
+        // Step 2: CLI config edit + commit on R1 (with pre-mutation snapshot)
+        let before_cli = app.topology.clone();
+        let sess = app.cli_sessions.entry(r1).or_default();
+        for cmd in ["configure exclusive", "set system host-name CORE-R1", "commit"] {
+            let out = execute_cli_line(&mut app.topology, &mut app.engine, r1, sess, cmd);
+            assert!(!out.is_error, "{cmd}: {}", out.text);
+        }
+        app.record_before_snapshot(before_cli, "CLI CORE-R1: commit", None);
+        assert_eq!(app.topology.devices[&r1].name, "CORE-R1");
+
+        // Step 3: PC IP edit (with pre-mutation snapshot)
+        let before_pc = app.topology.clone();
+        if let Some(d) = app.topology.devices.get_mut(&pc1) {
+            d.host.as_mut().unwrap().eth0_ip = "10.50.0.10/24".parse().ok();
+            HostState::apply_to_device_interfaces(d);
+            app.pc_windows
+                .get_mut(&pc1)
+                .unwrap()
+                .sync_ip_buffers_from_device(d);
+        }
+        app.record_before_snapshot(before_pc, "PC1 (IP Configuration)", None);
+        assert_eq!(app.pc_windows[&pc1].eth0_ip_buf, "10.50.0.10");
+
+        // Step 4: Rapid coalesced edits in PC Local Services within 2s collapse to 1 undo entry
+        let t0 = Instant::now();
+        let key = Some(super::UndoCoalesceKey::PcEdit(pc1, 1));
+        let before_burst = app.topology.clone();
+        app.topology
+            .devices
+            .get_mut(&pc1)
+            .unwrap()
+            .host
+            .as_mut()
+            .unwrap()
+            .services
+            .http_title = "A".into();
+        app.history
+            .push_snapshot_at(&before_burst, "PC1 (Local Services)", key, t0);
+        let mid_burst = app.topology.clone();
+        app.topology
+            .devices
+            .get_mut(&pc1)
+            .unwrap()
+            .host
+            .as_mut()
+            .unwrap()
+            .services
+            .http_title = "AB".into();
+        app.history.push_snapshot_at(
+            &mid_burst,
+            "PC1 (Local Services)",
+            key,
+            t0 + Duration::from_millis(200),
+        );
+        // Should be 4 undo entries total (Move R1, CLI commit, PC IP, coalesced Services burst)
+        assert_eq!(app.history.undo_stack.len(), 4);
+
+        // Step 5: Another canvas move AFTER CLI/PC edits
+        app.push_undo_snapshot_labeled("Move PC1");
+        app.topology.devices.get_mut(&pc1).unwrap().pos = [320.0, 180.0];
+
+        // Undo #1: ONLY undoes "Move PC1" — CLI hostname & PC IP & HTTP title are 100% preserved!
+        app.undo();
+        assert!(app.status_banner.contains("Undid: Move PC1"));
+        assert_eq!(app.topology.devices[&pc1].pos, [260.0, 100.0]);
+        assert_eq!(app.topology.devices[&r1].name, "CORE-R1");
+        assert_eq!(
+            app.topology.devices[&pc1].host.as_ref().unwrap().eth0_ip,
+            "10.50.0.10/24".parse().ok()
+        );
+        assert_eq!(
+            app.topology.devices[&pc1]
+                .host
+                .as_ref()
+                .unwrap()
+                .services
+                .http_title,
+            "AB"
+        );
+        // Exclusive lock & CLI session must be cleanly resynced after undo
+        assert!(app.topology.devices[&r1]
+            .junos
+            .as_ref()
+            .unwrap()
+            .exclusive_lock
+            .is_none());
+
+        // Undo #2: Undoes coalesced HTTP title burst in 1 step
+        app.undo();
+        assert_eq!(
+            app.topology.devices[&pc1]
+                .host
+                .as_ref()
+                .unwrap()
+                .services
+                .http_title,
+            "LiteJunosLab Web Server"
+        );
+        // CLI hostname and PC IP are STILL intact!
+        assert_eq!(app.topology.devices[&r1].name, "CORE-R1");
+        assert_eq!(app.pc_windows[&pc1].eth0_ip_buf, "10.50.0.10");
+
+        // Undo #3: Undoes PC IP edit and resyncs open PC window buffer cleanly!
+        app.undo();
+        assert!(app.topology.devices[&pc1].host.as_ref().unwrap().eth0_ip.is_none());
+        assert_eq!(app.pc_windows[&pc1].eth0_ip_buf, "");
+        assert_eq!(app.topology.devices[&r1].name, "CORE-R1");
+
+        // Redo restores PC IP and resyncs PC window buffer back!
+        app.redo();
+        assert!(app.status_banner.contains("Redid: PC1 (IP Configuration)"));
+        assert_eq!(app.pc_windows[&pc1].eth0_ip_buf, "10.50.0.10");
+    }
+
+    #[test]
+    fn test_switch_os_mode_toggle_migrates_rollbacks_rescue_and_recomputes_links() {
+        use junos_core::{execute_cli_line, SwitchOsMode};
+
+        let ctx = egui::Context::default();
+        let mut app = super::LabApp::new(None, &ctx);
+        app.reset_topology("Switch OS Test".into(), Topology::new(), "Test".into());
+        let sw = app.topology.add_device(DeviceKind::L3Switch, [100.0, 100.0]);
+        let pc = app.topology.add_device(DeviceKind::Pc, [260.0, 100.0]);
+        app.topology.connect(sw, "ge-0/0/0", pc, "eth0").unwrap();
+
+        let sess = app.cli_sessions.entry(sw).or_default();
+        for cmd in [
+            "configure",
+            "set vlans CORP vlan-id 10",
+            "set vlans CORP l3-interface irb.10",
+            "set interfaces irb unit 10 family inet address 10.10.10.1/24",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members CORP",
+            "commit",
+            "run request system configuration rescue save",
+            "set system host-name SW-ELS",
+            "commit",
+        ] {
+            let out = execute_cli_line(&mut app.topology, &mut app.engine, sw, sess, cmd);
+            assert!(!out.is_error, "{cmd}: {}", out.text);
+        }
+
+        // Toggle ELS -> Legacy
+        app.toggle_switch_os_mode(sw, SwitchOsMode::Legacy);
+        let dev = &app.topology.devices[&sw];
+        assert_eq!(dev.os_mode, SwitchOsMode::Legacy);
+        // Connected physical port must still be UP after recompute_link_states()
+        assert!(
+            dev.interfaces["ge-0/0/0"].is_up(),
+            "recompute_link_states must keep connected ge-0/0/0 up"
+        );
+        let junos = dev.junos.as_ref().unwrap();
+        let active_set = junos.active.render_set(&[]).join("\n");
+        let rb_set = junos.rollbacks[0].config.render_set(&[]).join("\n");
+        let rescue_set = junos.rescue.as_ref().unwrap().render_set(&[]).join("\n");
+        assert!(active_set.contains("port-mode access"), "active: {active_set}");
+        assert!(active_set.contains("vlan.10"), "active: {active_set}");
+        assert!(rb_set.contains("port-mode access"), "rollback 1 not migrated: {rb_set}");
+        assert!(rb_set.contains("vlan.10"), "rollback 1 l3-interface not migrated: {rb_set}");
+        assert!(rescue_set.contains("port-mode access"), "rescue not migrated: {rescue_set}");
+        assert!(rescue_set.contains("vlan.10"), "rescue l3-interface not migrated: {rescue_set}");
     }
 }

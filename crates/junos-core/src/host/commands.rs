@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::engine::SimEngine;
 use crate::host::apps::{
     insert_dns_cache_v4, insert_dns_cache_v6, list_remote_files, query_dns_v6, resolve_hostname,
-    resolve_hostname_v6, transfer_file,
+    resolve_hostname_v6, transfer_file, validate_junos_remote_access,
 };
 use crate::host::state::{HostState, HostStaticRoute, Ipv4ConfigMode, Ipv6ConfigMode};
 use crate::model::{ArpEntry, Device, DeviceId, Ipv4Cidr, Ipv6Cidr, MacAddr, Topology};
@@ -1511,18 +1511,34 @@ fn cmd_ssh(
         &format!("SSH-2.0 user={user}"),
     ) {
         Ok((target_id, msg)) => {
-            let is_junos = topo.devices.get(&target_id).is_some_and(|d| d.kind.is_junos());
-            if is_junos {
-                PcCommandOutcome {
-                    output: format!(
-                        "Connected via SSH to {dst_ip} (type 'exit' to close SSH session)."
-                    ),
-                    clear_screen: false,
-                    remote_session: Some(RemoteSessionTarget {
-                        device_id: target_id,
-                        proto: ServiceProto::Ssh,
-                        username: user,
-                    }),
+            if let Some(target_dev) = topo.devices.get(&target_id) {
+                if target_dev.kind.is_junos() {
+                    match validate_junos_remote_access(target_dev, ServiceProto::Ssh, Some(&user)) {
+                        Ok(banner) => {
+                            let mut out = String::new();
+                            if let Some(b) = banner {
+                                out.push_str(&b);
+                                out.push('\n');
+                            }
+                            out.push_str(&format!(
+                                "Connected via SSH to {dst_ip} (type 'exit' to close SSH session)."
+                            ));
+                            PcCommandOutcome {
+                                output: out,
+                                clear_screen: false,
+                                remote_session: Some(RemoteSessionTarget {
+                                    device_id: target_id,
+                                    proto: ServiceProto::Ssh,
+                                    username: user,
+                                }),
+                            }
+                        }
+                        Err(err) => PcCommandOutcome::text(format!(
+                            "ssh: connect to host {dst_ip} port {port}: {err}"
+                        )),
+                    }
+                } else {
+                    PcCommandOutcome::text(msg)
                 }
             } else {
                 PcCommandOutcome::text(msg)
@@ -1538,12 +1554,31 @@ fn cmd_telnet(
     dev_id: DeviceId,
     args: &[&str],
 ) -> PcCommandOutcome {
-    let usage = "Usage: telnet <ip|hostname> [port]";
-    if args.is_empty() || args.len() > 2 || args[0] == "/?" || args[0].starts_with('-') {
+    let usage = "Usage: telnet [-l username] <ip|hostname> [port]";
+    if args.is_empty() || args.contains(&"/?") {
         return PcCommandOutcome::text(usage);
     }
-    let t = args[0];
-    let port = if let Some(&p_str) = args.get(1) {
+
+    let mut user = "lab".to_string();
+    let mut rest = args;
+    if rest[0] == "-l" {
+        let Some(&u) = rest.get(1) else {
+            return PcCommandOutcome::text(format!(
+                "telnet: option '-l' requires a username.\n{usage}"
+            ));
+        };
+        if u.is_empty() || u.starts_with('-') {
+            return PcCommandOutcome::text(format!("telnet: invalid username '{u}'.\n{usage}"));
+        }
+        user = u.to_string();
+        rest = &rest[2..];
+    }
+
+    if rest.is_empty() || rest.len() > 2 || rest[0].starts_with('-') {
+        return PcCommandOutcome::text(usage);
+    }
+    let t = rest[0];
+    let port = if let Some(&p_str) = rest.get(1) {
         let Ok(p) = p_str.parse::<u16>() else {
             return PcCommandOutcome::text(format!("telnet: invalid port '{p_str}'"));
         };
@@ -1567,18 +1602,35 @@ fn cmd_telnet(
         "TELNET OPEN",
     ) {
         Ok((target_id, msg)) => {
-            let is_junos = topo.devices.get(&target_id).is_some_and(|d| d.kind.is_junos());
-            if is_junos && port == 23 {
-                PcCommandOutcome {
-                    output: format!(
-                        "Connected via Telnet to {dst_ip} (type 'exit' to close session)."
-                    ),
-                    clear_screen: false,
-                    remote_session: Some(RemoteSessionTarget {
-                        device_id: target_id,
-                        proto: ServiceProto::Telnet,
-                        username: "lab".into(),
-                    }),
+            if let Some(target_dev) = topo.devices.get(&target_id) {
+                if target_dev.kind.is_junos() && port == 23 {
+                    match validate_junos_remote_access(target_dev, ServiceProto::Telnet, Some(&user))
+                    {
+                        Ok(banner) => {
+                            let mut out = String::new();
+                            if let Some(b) = banner {
+                                out.push_str(&b);
+                                out.push('\n');
+                            }
+                            out.push_str(&format!(
+                                "Connected via Telnet to {dst_ip} (type 'exit' to close session)."
+                            ));
+                            PcCommandOutcome {
+                                output: out,
+                                clear_screen: false,
+                                remote_session: Some(RemoteSessionTarget {
+                                    device_id: target_id,
+                                    proto: ServiceProto::Telnet,
+                                    username: user,
+                                }),
+                            }
+                        }
+                        Err(err) => PcCommandOutcome::text(format!(
+                            "Trying {dst_ip}...\n% Connection failed: {err}"
+                        )),
+                    }
+                } else {
+                    PcCommandOutcome::text(msg)
                 }
             } else {
                 PcCommandOutcome::text(msg)

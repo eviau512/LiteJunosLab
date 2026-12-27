@@ -2,11 +2,23 @@ pub mod network_apps;
 pub mod productivity_apps;
 pub mod terminal_apps;
 
+use std::collections::BTreeSet;
+
 use egui::{Color32, RichText, Stroke};
 use junos_core::{CliSession, Device, DeviceId, ServiceProto, SimEngine, Topology};
 
+use crate::app_state::UndoCoalesceKey;
 use crate::windows::ac_web_classic::ClassicWlcUiState;
 use crate::windows::ac_web_mist::MistAcUiState;
+use crate::windows::pc::terminal_apps::{
+    release_remote_session_lock, reset_cli_session_ephemeral_state,
+};
+
+pub struct PcWindowOutcome {
+    pub mutated: bool,
+    pub label: String,
+    pub coalesce_key: Option<UndoCoalesceKey>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PcApp {
@@ -171,6 +183,8 @@ pub struct PcWindowState {
     pub fw_proto_idx: usize,
     pub fw_remote_ip: String,
     pub fw_wildcard: String,
+    pub fw_v6_remote_ip: String,
+    pub fw_v6_prefix_len: String,
     pub fw_remote_port: String,
     pub fw_local_port: String,
 
@@ -308,6 +322,8 @@ impl PcWindowState {
             fw_proto_idx: 1, // ICMP
             fw_remote_ip: "any".into(),
             fw_wildcard: "0.0.0.0".into(),
+            fw_v6_remote_ip: "any".into(),
+            fw_v6_prefix_len: String::new(),
             fw_remote_port: String::new(),
             fw_local_port: String::new(),
             tg_proto: "ICMP".into(),
@@ -362,6 +378,89 @@ impl PcWindowState {
             self.ipv6_dns_buf = h.ipv6_dns.map(|d| d.to_string()).unwrap_or_default();
         }
     }
+
+    /// Resyncs all PC window UI buffers & active sessions from `dev` after Undo/Redo.
+    pub fn sync_all_buffers_from_device(&mut self, dev: &Device, valid_ids: &BTreeSet<DeviceId>) {
+        self.sync_ip_buffers_from_device(dev);
+        if let Some(h) = &dev.host {
+            self.dot1x_user_buf = h.dot1x_user.clone();
+            self.dot1x_pass_buf = h.dot1x_password.clone();
+            self.dhcp_start_buf = h.services.dhcp.start_ip.to_string();
+            self.dhcp_prefix_buf = h.services.dhcp.prefix_len.to_string();
+            self.dhcp_gw_buf = h
+                .services
+                .dhcp
+                .gateway
+                .map(|g| g.to_string())
+                .unwrap_or_default();
+            self.dhcp_dns_buf = h
+                .services
+                .dhcp
+                .dns
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            self.dhcp_max_buf = h.services.dhcp.max_users.to_string();
+
+            if let Some(content) = h.files.get(&self.editor_filename) {
+                self.editor_content = content.clone();
+            } else if let Some((fname, content)) = h.files.iter().next() {
+                self.editor_filename = fname.clone();
+                self.editor_content = content.clone();
+            } else {
+                self.editor_content.clear();
+            }
+            if self.selected_email_idx.is_some_and(|i| i >= h.inbox.len()) {
+                self.selected_email_idx = None;
+            }
+        }
+        if self
+            .remote_target
+            .as_ref()
+            .is_some_and(|(tid, _, _)| !valid_ids.contains(tid))
+        {
+            self.remote_target = None;
+        }
+        reset_cli_session_ephemeral_state(&mut self.remote_session);
+
+        if self
+            .serial_target_dev
+            .is_some_and(|tid| !valid_ids.contains(&tid))
+        {
+            self.serial_target_dev = None;
+            self.serial_connected = false;
+        }
+        reset_cli_session_ephemeral_state(&mut self.serial_session);
+
+        if matches!(self.browser_view, BrowserView::Ac { ac_id } if !valid_ids.contains(&ac_id)) {
+            self.browser_view = BrowserView::Home;
+        }
+    }
+
+    /// Releases any active remote SSH/Telnet and RS-232 Serial exclusive locks held by this PC.
+    pub fn release_all_remote_locks(&mut self, topo: &mut Topology) {
+        if let Some((tid, _, _)) = self.remote_target.take() {
+            release_remote_session_lock(topo, tid, &mut self.remote_session);
+            self.term_output.push("Connection closed.".into());
+        } else {
+            reset_cli_session_ephemeral_state(&mut self.remote_session);
+        }
+        if self.serial_connected {
+            if let Some(tid) = self.serial_target_dev {
+                release_remote_session_lock(topo, tid, &mut self.serial_session);
+            } else {
+                reset_cli_session_ephemeral_state(&mut self.serial_session);
+            }
+            self.serial_connected = false;
+        } else {
+            reset_cli_session_ephemeral_state(&mut self.serial_session);
+        }
+    }
+}
+
+fn pc_host_snapshot(topo: &Topology, dev_id: DeviceId) -> Option<Vec<u8>> {
+    topo.devices
+        .get(&dev_id)
+        .and_then(|d| serde_json::to_vec(&d.host).ok())
 }
 
 pub fn show_pc_window(
@@ -370,19 +469,25 @@ pub fn show_pc_window(
     win: &mut PcWindowState,
     topo: &mut Topology,
     engine: &mut SimEngine,
-) -> bool {
+) -> PcWindowOutcome {
     if !win.open {
-        return false;
+        return PcWindowOutcome {
+            mutated: false,
+            label: String::new(),
+            coalesce_key: None,
+        };
     }
     let Some(dev_name) = topo.devices.get(&dev_id).map(|d| d.name.clone()) else {
+        win.release_all_remote_locks(topo);
         win.open = false;
-        return false;
+        return PcWindowOutcome {
+            mutated: false,
+            label: String::new(),
+            coalesce_key: None,
+        };
     };
 
-    let before_dev = topo
-        .devices
-        .get(&dev_id)
-        .and_then(|d| serde_json::to_string(d).ok());
+    let before_host = pc_host_snapshot(topo, dev_id);
     let mut remote_mutated = false;
 
     let mut open = win.open;
@@ -460,12 +565,25 @@ pub fn show_pc_window(
                 }
             }
         });
+    if !open {
+        win.release_all_remote_locks(topo);
+    }
     win.open = open;
-    let after_dev = topo
-        .devices
-        .get(&dev_id)
-        .and_then(|d| serde_json::to_string(d).ok());
-    remote_mutated || after_dev != before_dev
+    let after_host = pc_host_snapshot(topo, dev_id);
+    let mutated = remote_mutated || after_host != before_host;
+    let coalesce_key = match win.active_app {
+        PcApp::LocalServices => Some(UndoCoalesceKey::PcEdit(dev_id, 1)),
+        PcApp::Email if win.email_tab == EmailTab::Configure => {
+            Some(UndoCoalesceKey::PcEdit(dev_id, 2))
+        }
+        _ => None,
+    };
+    let label = format!("{dev_name} ({})", win.active_app.title());
+    PcWindowOutcome {
+        mutated,
+        label,
+        coalesce_key,
+    }
 }
 
 fn draw_desktop_launcher(ui: &mut egui::Ui, win: &mut PcWindowState) {

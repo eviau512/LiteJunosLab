@@ -130,14 +130,68 @@ impl Default for DhcpServerConfig {
 }
 
 impl DhcpServerConfig {
+    /// Validates whether this DHCP pool matches the requesting client's subnet.
+    ///
+    /// - For relayed DHCP requests (`giaddr.is_some()`), the pool subnet must contain `giaddr`.
+    /// - For direct local-link broadcasts (`giaddr.is_none()`), when the server's ingress
+    ///   interface CIDR is known, the pool subnet and interface subnet must match.
+    pub fn matches_client_subnet(
+        &self,
+        client_subnet: Option<Ipv4Cidr>,
+        giaddr: Option<Ipv4Addr>,
+    ) -> bool {
+        let Ok(pool_subnet) = Ipv4Cidr::new(self.start_ip, self.prefix_len) else {
+            return false;
+        };
+        if let Some(gi) = giaddr {
+            return pool_subnet.contains(gi);
+        }
+        if let Some(sub) = client_subnet {
+            return pool_subnet.contains(sub.addr) && sub.contains(self.start_ip);
+        }
+        true
+    }
+
     pub fn allocate_for(&mut self, mac: MacAddr) -> Option<Ipv4Addr> {
-        let key = mac.to_string();
-        if let Some(&existing) = self.leases.get(&key) {
-            return Some(existing);
+        self.allocate_for_with_context(mac, None, None, None)
+    }
+
+    /// Allocates an IPv4 lease while validating client subnet / `giaddr` match
+    /// and excluding network/broadcast, the server's own IP, and the configured gateway IP.
+    pub fn allocate_for_with_context(
+        &mut self,
+        mac: MacAddr,
+        server_ip: Option<Ipv4Addr>,
+        client_subnet: Option<Ipv4Cidr>,
+        giaddr: Option<Ipv4Addr>,
+    ) -> Option<Ipv4Addr> {
+        if !self.matches_client_subnet(client_subnet, giaddr) {
+            return None;
         }
         let subnet = Ipv4Cidr::new(self.start_ip, self.prefix_len).ok()?;
         let network = subnet.network();
         let broadcast = subnet.broadcast();
+        let is_excluded = |ip: Ipv4Addr| -> bool {
+            if !subnet.contains(ip) || ip.is_unspecified() || ip.is_broadcast() {
+                return true;
+            }
+            if self.prefix_len < 31 && (ip == network || ip == broadcast) {
+                return true;
+            }
+            if self.gateway == Some(ip) || server_ip == Some(ip) || giaddr == Some(ip) {
+                return true;
+            }
+            false
+        };
+
+        let key = mac.to_string();
+        if let Some(&existing) = self.leases.get(&key) {
+            if !is_excluded(existing) {
+                return Some(existing);
+            }
+            self.leases.remove(&key);
+        }
+
         let start_u32 = u32::from(self.start_ip);
         for offset in 0..u32::from(self.max_users) {
             let cand_u32 = start_u32.checked_add(offset)?;
@@ -145,10 +199,7 @@ impl DhcpServerConfig {
             if !subnet.contains(candidate) {
                 break;
             }
-            if candidate.is_unspecified() || candidate.is_broadcast() {
-                continue;
-            }
-            if self.prefix_len < 31 && (candidate == network || candidate == broadcast) {
+            if is_excluded(candidate) {
                 continue;
             }
             if !self.leases.values().any(|&ip| ip == candidate) {
@@ -317,6 +368,36 @@ impl Default for HostState {
 }
 
 impl HostState {
+    /// Allocates a DHCP lease from this host's local DHCP service while enforcing
+    /// ingress-subnet / `giaddr` matching and excluding the host's own IP and gateway IP.
+    pub fn allocate_dhcp_for_device(
+        dev: &mut Device,
+        client_mac: MacAddr,
+        ingress_if: &str,
+        giaddr: Option<Ipv4Addr>,
+    ) -> Option<(Ipv4Addr, u8, Option<Ipv4Addr>, Option<Ipv4Addr>)> {
+        let iface_cidr = dev
+            .interfaces
+            .get(ingress_if)
+            .and_then(|i| i.ipv4.first().copied())
+            .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| *c));
+        let server_ip = iface_cidr.map(|c| c.addr);
+        let h = dev.host.as_mut()?;
+        if !h.services.dhcp.enabled {
+            return None;
+        }
+        let ip_addr = h
+            .services
+            .dhcp
+            .allocate_for_with_context(client_mac, server_ip, iface_cidr, giaddr)?;
+        Some((
+            ip_addr,
+            h.services.dhcp.prefix_len,
+            h.services.dhcp.gateway,
+            h.services.dhcp.dns,
+        ))
+    }
+
     pub fn apply_to_device_interfaces(dev: &mut Device) {
         let Some(host) = dev.host.clone() else {
             return;
@@ -402,36 +483,8 @@ pub fn evaluate_ipv6_firewall(
         if r.proto != FirewallProto::Any && r.proto != proto {
             continue;
         }
-        let remote_norm: String = r.remote_ip.split_whitespace().collect();
-        let wild_t = r.wildcard.trim();
-        if !remote_norm.is_empty() && !remote_norm.eq_ignore_ascii_case("any") {
-            if let Ok(cidr) = remote_norm.parse::<Ipv6Cidr>() {
-                if !wild_t.is_empty()
-                    && wild_t != "0.0.0.0"
-                    && wild_t != "::"
-                    && wild_t.parse::<Ipv6Addr>().is_err()
-                {
-                    continue;
-                }
-                if !cidr.contains(src_ip) {
-                    continue;
-                }
-            } else if let Ok(ip) = remote_norm.parse::<Ipv6Addr>() {
-                if wild_t.is_empty() || wild_t == "0.0.0.0" || wild_t == "::" {
-                    if ip != src_ip {
-                        continue;
-                    }
-                } else if let Ok(wild6) = wild_t.parse::<Ipv6Addr>() {
-                    let mask = !u128::from(wild6);
-                    if (u128::from(src_ip) & mask) != (u128::from(ip) & mask) {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-            } else {
-                continue;
-            }
+        if !ipv6_matches_rule(src_ip, &r.remote_ip, &r.wildcard) {
+            continue;
         }
         if let Some(rp) = r.remote_port {
             if src_port != Some(rp) {
@@ -446,6 +499,59 @@ pub fn evaluate_ipv6_firewall(
         return Some((r.id, r.action));
     }
     None
+}
+
+fn parse_ipv6_prefix_len_field(s: &str) -> Option<u8> {
+    let trimmed = s.trim();
+    let raw = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    if raw.is_empty() || !raw.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let plen = raw.parse::<u8>().ok()?;
+    (plen <= 128).then_some(plen)
+}
+
+/// Evaluates IPv6 remote address / prefix matching cleanly decoupled from IPv4 wildcard values.
+///
+/// Any leftover IPv4 dotted-quad wildcard (such as `"0.0.0.0"` or `"0.0.0.255"`) is ignored for
+/// IPv6 rules so IPv6 CIDR prefixes and exact host rules are never turned into silent dead rules.
+fn ipv6_matches_rule(src_ip: Ipv6Addr, remote: &str, wildcard: &str) -> bool {
+    let remote_norm: String = remote.split_whitespace().collect();
+    if remote_norm.is_empty() || remote_norm.eq_ignore_ascii_case("any") {
+        return true;
+    }
+
+    let wild_t = wildcard.trim();
+    let is_ipv4_leftover = wild_t.parse::<Ipv4Addr>().is_ok();
+
+    if let Ok(cidr) = remote_norm.parse::<Ipv6Cidr>() {
+        // IPv6 CIDR already carries its own prefix length; ignore empty, `::`, or leftover IPv4 wildcards.
+        if !wild_t.is_empty()
+            && wild_t != "::"
+            && !is_ipv4_leftover
+            && parse_ipv6_prefix_len_field(wild_t).is_none()
+            && wild_t.parse::<Ipv6Addr>().is_err()
+        {
+            return false;
+        }
+        return cidr.contains(src_ip);
+    }
+
+    let Ok(ip) = remote_norm.parse::<Ipv6Addr>() else {
+        return false;
+    };
+
+    if wild_t.is_empty() || wild_t == "::" || is_ipv4_leftover {
+        return ip == src_ip;
+    }
+    if let Some(plen) = parse_ipv6_prefix_len_field(wild_t) {
+        return Ipv6Cidr::new(ip, plen).is_ok_and(|c| c.contains(src_ip));
+    }
+    if let Ok(wild6) = wild_t.parse::<Ipv6Addr>() {
+        let mask = !u128::from(wild6);
+        return (u128::from(src_ip) & mask) == (u128::from(ip) & mask);
+    }
+    false
 }
 
 fn ipv4_matches_wildcard(ip: Ipv4Addr, remote: &str, wildcard: &str) -> bool {

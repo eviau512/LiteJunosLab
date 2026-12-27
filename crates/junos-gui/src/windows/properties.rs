@@ -1,10 +1,49 @@
 use egui::{Color32, Key, RichText};
 use junos_core::{
-    sync_ap_adoptions, DeviceKind, Ipv4Cidr, SwitchOsMode, SwitchPortMode,
+    sync_ap_adoptions, Device, DeviceKind, Ipv4Cidr, SwitchOsMode, SwitchPortMode,
 };
 use std::net::Ipv4Addr;
 
 use crate::app_state::LabApp;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrxSecuritySummary {
+    pub zone_count: usize,
+    pub zones_detail: Vec<(String, Vec<String>, Option<String>)>,
+    pub zone_policy_count: usize,
+    pub global_policy_count: usize,
+    pub default_policy_permit: bool,
+    pub active_flow_sessions: usize,
+    pub established_ike_sas: usize,
+    pub total_ike_gateways: usize,
+    pub established_ipsec_sas: usize,
+    pub total_ipsec_vpns: usize,
+    pub nat_rule_count: usize,
+}
+
+pub fn compute_srx_security_summary(dev: &Device) -> SrxSecuritySummary {
+    let sec = &dev.security;
+    let zones_detail = sec
+        .zones
+        .values()
+        .map(|z| (z.name.clone(), z.interfaces.clone(), z.screen.clone()))
+        .collect();
+    let established_ike_sas = sec.ike_gateways.values().filter(|g| g.established).count();
+    let established_ipsec_sas = sec.ipsec_vpns.values().filter(|v| v.established).count();
+    SrxSecuritySummary {
+        zone_count: sec.zones.len(),
+        zones_detail,
+        zone_policy_count: sec.policies.len(),
+        global_policy_count: sec.global_policies.len(),
+        default_policy_permit: sec.default_policy_permit,
+        active_flow_sessions: sec.flow_sessions.len(),
+        established_ike_sas,
+        total_ike_gateways: sec.ike_gateways.len(),
+        established_ipsec_sas,
+        total_ipsec_vpns: sec.ipsec_vpns.len(),
+        nat_rule_count: dev.nat_rules.len(),
+    }
+}
 
 pub fn draw_properties_panel(ui: &mut egui::Ui, app: &mut LabApp) {
     ui.heading("Inspector");
@@ -29,7 +68,7 @@ pub fn draw_properties_panel(ui: &mut egui::Ui, app: &mut LabApp) {
             ui.label(format!("Status: {}", if link.up { "UP" } else { "DOWN" }));
             ui.add_space(8.0);
             if ui.button("Disconnect Cable").clicked() {
-                app.push_undo_snapshot();
+                app.push_undo_snapshot_labeled(format!("Disconnect {a_name} <-> {b_name}"));
                 app.topology.disconnect(lid);
                 app.selected_link = None;
             }
@@ -105,10 +144,7 @@ pub fn draw_properties_panel(ui: &mut egui::Ui, app: &mut LabApp) {
                 .selectable_value(&mut mode, SwitchOsMode::Legacy, "Legacy Non-ELS")
                 .clicked();
             if (els_clicked || leg_clicked) && mode != dev.os_mode {
-                app.push_undo_snapshot();
-                if let Some(dmut) = app.topology.devices.get_mut(&did) {
-                    dmut.set_switch_os_mode(mode);
-                }
+                app.toggle_switch_os_mode(did, mode);
             }
         });
         ui.label(
@@ -162,7 +198,7 @@ pub fn draw_properties_panel(ui: &mut egui::Ui, app: &mut LabApp) {
             };
             match (ip_res, gw_res) {
                 (Ok(cidr), Ok(gw)) => {
-                    app.push_undo_snapshot();
+                    app.push_undo_snapshot_labeled(format!("Update {} AC network", dev.name));
                     if let Some(dmut) = app.topology.devices.get_mut(&did) {
                         if let Some(ac) = &mut dmut.ac {
                             ac.mgmt_ip = cidr;
@@ -245,7 +281,7 @@ pub fn draw_properties_panel(ui: &mut egui::Ui, app: &mut LabApp) {
             };
             match (ip_res, gw_res, ctrl_res) {
                 (Ok(cidr), Ok(gw), Ok(ctrl)) => {
-                    app.push_undo_snapshot();
+                    app.push_undo_snapshot_labeled(format!("Update {} AP settings", dev.name));
                     if let Some(dmut) = app.topology.devices.get_mut(&did) {
                         if let Some(ap) = &mut dmut.ap {
                             ap.mgmt_ip = cidr;
@@ -278,6 +314,93 @@ pub fn draw_properties_panel(ui: &mut egui::Ui, app: &mut LabApp) {
                 }
             }
         }
+    }
+
+    // SRX Security Summary (zones, policies, flow sessions, IKE/IPsec SAs, NAT)
+    if dev.kind == DeviceKind::Srx {
+        let sum = compute_srx_security_summary(&dev);
+        ui.add_space(8.0);
+        ui.label(RichText::new("SRX Security Summary").strong());
+        egui::Frame::new()
+            .fill(crate::theme::card_fill(ui.visuals().dark_mode))
+            .corner_radius(6)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                let total_policies = sum.zone_policy_count + sum.global_policy_count;
+                let default_lbl = if sum.default_policy_permit {
+                    "permit-all"
+                } else {
+                    "deny-all"
+                };
+                ui.label(
+                    RichText::new(format!("Zones: {}", sum.zone_count))
+                        .small()
+                        .strong(),
+                );
+                if sum.zones_detail.is_empty() {
+                    ui.label(
+                        RichText::new("  (no security zones configured)")
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                } else {
+                    for (zname, ifs, screen) in &sum.zones_detail {
+                        let if_list = if ifs.is_empty() {
+                            "no interfaces".to_string()
+                        } else {
+                            ifs.join(", ")
+                        };
+                        let scr = screen
+                            .as_deref()
+                            .map(|s| format!(" · screen:{s}"))
+                            .unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!("  • {zname}: {if_list}{scr}"))
+                                .monospace()
+                                .small()
+                                .color(Color32::GRAY),
+                        );
+                    }
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Policies: {total_policies} (zone: {}, global: {}, default: {default_lbl})",
+                        sum.zone_policy_count, sum.global_policy_count
+                    ))
+                    .small(),
+                );
+                ui.label(
+                    RichText::new(format!("Active Flow Sessions: {}", sum.active_flow_sessions))
+                        .small()
+                        .color(if sum.active_flow_sessions > 0 {
+                            Color32::from_rgb(52, 211, 153)
+                        } else {
+                            Color32::GRAY
+                        }),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "IKE SAs: {}/{} UP | IPsec SAs: {}/{} UP",
+                        sum.established_ike_sas,
+                        sum.total_ike_gateways,
+                        sum.established_ipsec_sas,
+                        sum.total_ipsec_vpns
+                    ))
+                    .small()
+                    .color(if sum.established_ipsec_sas > 0 {
+                        Color32::from_rgb(56, 189, 248)
+                    } else {
+                        Color32::GRAY
+                    }),
+                );
+                if sum.nat_rule_count > 0 {
+                    ui.label(
+                        RichText::new(format!("NAT Rules: {}", sum.nat_rule_count))
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                }
+            });
     }
 
     if let Some((msg, is_err)) = &app.inspector_msg {
@@ -327,4 +450,88 @@ pub fn draw_properties_panel(ui: &mut egui::Ui, app: &mut LabApp) {
                 );
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use junos_core::{execute_cli_line, CliSession, Topology};
+
+    #[test]
+    fn test_srx_properties_summary_reports_zones_policies_sessions_and_sas() {
+        let ctx = egui::Context::default();
+        let mut app = LabApp::new(None, &ctx);
+        app.reset_topology("SRX Props".into(), Topology::new(), "Test".into());
+        let srx = app.topology.add_device(DeviceKind::Srx, [100.0, 100.0]);
+        let mut sess = CliSession::default();
+        for cmd in [
+            "configure",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0",
+            "set security policies from-zone trust to-zone untrust policy p1 match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone untrust policy p1 then permit",
+            "set security policies global policy g1 match source-address any destination-address any application any",
+            "set security policies global policy g1 then deny",
+            "commit",
+        ] {
+            let out = execute_cli_line(&mut app.topology, &mut app.engine, srx, &mut sess, cmd);
+            assert!(!out.is_error, "{cmd}: {}", out.text);
+        }
+
+        // Seed 1 flow session and 1 established IKE/IPsec SA to verify summary counters
+        {
+            let sec = &mut app.topology.devices.get_mut(&srx).unwrap().security;
+            sec.record_flow_session(
+                "ge-0/0/0",
+                "ge-0/0/1",
+                "trust",
+                "untrust",
+                Ipv4Addr::new(10, 0, 1, 10),
+                Ipv4Addr::new(198, 51, 100, 10),
+                50000,
+                443,
+                None,
+                None,
+                None,
+                6,
+                "p1",
+            );
+            sec.ike_gateways.insert(
+                "gw1".into(),
+                junos_core::protocols::security::IkeGateway {
+                    name: "gw1".into(),
+                    established: true,
+                    ..Default::default()
+                },
+            );
+            sec.ipsec_vpns.insert(
+                "vpn1".into(),
+                junos_core::protocols::security::IpsecVpn {
+                    name: "vpn1".into(),
+                    established: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let summary = compute_srx_security_summary(&app.topology.devices[&srx]);
+        assert_eq!(summary.zone_count, 2);
+        assert_eq!(summary.zone_policy_count, 1);
+        assert_eq!(summary.global_policy_count, 1);
+        assert_eq!(summary.active_flow_sessions, 1);
+        assert_eq!(summary.established_ike_sas, 1);
+        assert_eq!(summary.total_ike_gateways, 1);
+        assert_eq!(summary.established_ipsec_sas, 1);
+        assert_eq!(summary.total_ipsec_vpns, 1);
+
+        // Headless egui draw renders SRX summary cleanly without panicking
+        app.selected_device = Some(srx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_properties_panel(ui, &mut app);
+            });
+        });
+    }
 }

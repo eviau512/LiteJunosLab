@@ -355,7 +355,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
         // Dragging in Select mode
         if app.tool == CanvasTool::Select {
             if dev_resp.drag_started_by(egui::PointerButton::Primary) {
-                app.push_undo_snapshot();
+                app.push_undo_snapshot_labeled(format!("Move {}", dev.name));
                 app.dragging_device = Some(did);
                 app.selected_device = Some(did);
                 app.selected_link = None;
@@ -430,10 +430,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
                     .button(format!("Switch OS to {}", next_mode.label()))
                     .clicked()
                 {
-                    app.push_undo_snapshot();
-                    if let Some(dmut) = app.topology.devices.get_mut(&did) {
-                        dmut.set_switch_os_mode(next_mode);
-                    }
+                    app.toggle_switch_os_mode(did, next_mode);
                     ui.close_menu();
                 }
             }
@@ -593,7 +590,11 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
                                         &port,
                                     ) {
                                         Ok(_) => {
-                                            app.history.push_snapshot(&snap);
+                                            app.history.push_snapshot_labeled(
+                                                &snap,
+                                                format!("Connect {} -> {}", start.if_name, port),
+                                                None,
+                                            );
                                             app.dirty = true;
                                             app.status_banner = format!(
                                                 "Connected {} -> {}",
@@ -628,7 +629,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
                 .input(|i| i.pointer.interact_pos())
                 .or_else(|| ui.ctx().pointer_latest_pos())
             {
-                app.push_undo_snapshot();
+                app.push_undo_snapshot_labeled(format!("Add {}", payload.kind.display_name()));
                 let world = to_world(pos);
                 let did = app
                     .topology

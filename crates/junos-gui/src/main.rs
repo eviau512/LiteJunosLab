@@ -8,10 +8,11 @@ mod theme;
 mod windows;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Color32, Key, Modifiers, RichText};
-use junos_core::{advance_commit_confirmed_timers, DeviceKind, SimMode, SwitchOsMode};
+use junos_core::{DeviceKind, SimMode, SwitchOsMode};
 
 use app_state::{CanvasTool, LabApp, PaletteItem, PendingDiscardAction};
 use theme::{apply_theme, ThemeMode};
@@ -50,25 +51,8 @@ impl eframe::App for LabApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let dt = ctx.input(|i| i.unstable_dt).min(0.1);
 
-        // Live `commit confirmed` countdown auto-rollback ticker
-        if self
-            .topology
-            .devices
-            .values()
-            .any(|d| d.junos.as_ref().is_some_and(|j| j.commit_confirmed_remaining.is_some()))
-        {
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        }
-        self.commit_timer_accum += dt;
-        if self.commit_timer_accum >= 1.0 {
-            let step = self.commit_timer_accum.floor();
-            self.commit_timer_accum -= step;
-            let notices = advance_commit_confirmed_timers(&mut self.topology, step);
-            if let Some(first) = notices.into_iter().next() {
-                self.status_banner = first;
-                self.dirty = true;
-            }
-        }
+        // Live `commit confirmed` countdown auto-rollback ticker (real wall-clock Instant)
+        self.tick_commit_confirmed_at(Instant::now());
 
         // Intercept OS window close if unsaved changes exist
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.confirmed_quit {
@@ -97,7 +81,7 @@ impl eframe::App for LabApp {
                 if let Some(did) = self.selected_device {
                     self.delete_device(did);
                 } else if let Some(lid) = self.selected_link.take() {
-                    self.push_undo_snapshot();
+                    self.push_undo_snapshot_labeled("Disconnect link");
                     self.topology.disconnect(lid);
                 }
             }
@@ -178,14 +162,26 @@ impl eframe::App for LabApp {
                     self.show_lab_browser = !self.show_lab_browser;
                 }
                 ui.separator();
+                let undo_tip = self
+                    .history
+                    .next_undo_label()
+                    .map(|l| format!("Undo: {l} (Ctrl+Z)"))
+                    .unwrap_or_else(|| "Nothing to undo".into());
                 if ui
                     .add_enabled(!self.history.undo_stack.is_empty(), egui::Button::new("Undo"))
+                    .on_hover_text(undo_tip)
                     .clicked()
                 {
                     self.undo();
                 }
+                let redo_tip = self
+                    .history
+                    .next_redo_label()
+                    .map(|l| format!("Redo: {l} (Ctrl+Y)"))
+                    .unwrap_or_else(|| "Nothing to redo".into());
                 if ui
                     .add_enabled(!self.history.redo_stack.is_empty(), egui::Button::new("Redo"))
+                    .on_hover_text(redo_tip)
                     .clicked()
                 {
                     self.redo();
@@ -297,9 +293,23 @@ impl eframe::App for LabApp {
         // Floating Junos CLI windows (persistent across close/reopen)
         let cli_ids: Vec<_> = self.cli_windows.keys().copied().collect();
         for did in cli_ids {
-            if let Some(win) = self.cli_windows.get_mut(&did) {
+            let outcome = if let Some(win) = self.cli_windows.get_mut(&did) {
                 let sess = self.cli_sessions.entry(did).or_default();
-                if show_cli_window(ctx, did, win, sess, &mut self.topology, &mut self.engine) {
+                Some(show_cli_window(
+                    ctx,
+                    did,
+                    win,
+                    sess,
+                    &mut self.topology,
+                    &mut self.engine,
+                ))
+            } else {
+                None
+            };
+            if let Some(out) = outcome {
+                if let Some((before, label)) = out.undo_before {
+                    self.record_before_snapshot(before, label, None);
+                } else if out.mutated {
                     self.dirty = true;
                 }
             }
@@ -308,11 +318,35 @@ impl eframe::App for LabApp {
         // Floating PC Desktop windows (persistent across close/reopen)
         let pc_ids: Vec<_> = self.pc_windows.keys().copied().collect();
         for did in pc_ids {
-            if let Some(win) = self.pc_windows.get_mut(&did) {
-                if show_pc_window(ctx, did, win, &mut self.topology, &mut self.engine) {
-                    self.dirty = true;
+            let is_open = self.pc_windows.get(&did).is_some_and(|w| w.open);
+            if !is_open {
+                continue;
+            }
+            let before_topo = self.topology.clone();
+            let outcome = if let Some(win) = self.pc_windows.get_mut(&did) {
+                Some(show_pc_window(
+                    ctx,
+                    did,
+                    win,
+                    &mut self.topology,
+                    &mut self.engine,
+                ))
+            } else {
+                None
+            };
+            if let Some(out) = outcome {
+                if out.mutated {
+                    self.record_before_snapshot(before_topo, out.label, out.coalesce_key);
                 }
             }
+        }
+
+        // Anchor wall-clock timer & schedule periodic repaint whenever `commit confirmed` is active
+        if self.has_active_commit_confirmed() {
+            if self.last_commit_timer_tick.is_none() {
+                self.last_commit_timer_tick = Some(Instant::now());
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
 
         // Curated Lab Browser modal
@@ -501,7 +535,7 @@ fn draw_sku_palette(ui: &mut egui::Ui, app: &mut LabApp) {
                 for &(title, subtitle, item) in items {
                     let resp = draw_palette_card(ui, app, title, subtitle, item);
                     if resp.clicked() {
-                        app.push_undo_snapshot();
+                        app.push_undo_snapshot_labeled(format!("Add {}", item.kind.display_name()));
                         let offset = (app.topology.devices.len() as f32) * 28.0;
                         let did = app.topology.add_device_with_mode(
                             item.kind,

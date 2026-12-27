@@ -1,7 +1,9 @@
 use egui::{Color32, FontId, Key, Modifiers, RichText, Stroke};
+use junos_core::host::validate_junos_remote_access;
+use junos_core::junos::cli::{CliMode, ConfigEditMode};
 use junos_core::{
     complete_cli_with_trigger, execute_cli_line, execute_pc_command_full, help_cli,
-    resolve_hostname, CompletionTrigger, DeviceId, ServiceProto, SimEngine, Topology,
+    resolve_hostname, CliSession, CompletionTrigger, DeviceId, ServiceProto, SimEngine, Topology,
 };
 
 use crate::windows::cli_shortcuts::{
@@ -9,7 +11,62 @@ use crate::windows::cli_shortcuts::{
     set_cursor_pos, should_trigger_space_completion, should_trigger_tab_completion,
     TerminalShortcutResult,
 };
+use crate::windows::cli_window::format_commit_confirmed_badge;
 use crate::windows::pc::{PcApp, PcWindowState};
+
+/// Releases any `exclusive_lock`, `active_editors` entry, and private/loading state held
+/// by a PC SSH/Telnet or RS-232 Serial session on `target_id`.
+pub fn release_remote_session_lock(
+    topo: &mut Topology,
+    target_id: DeviceId,
+    session: &mut CliSession,
+) {
+    if let Some(junos) = topo
+        .devices
+        .get_mut(&target_id)
+        .and_then(|d| d.junos.as_mut())
+    {
+        junos
+            .active_editors
+            .retain(|(sid, _, _)| *sid != session.session_id);
+        if junos
+            .exclusive_lock
+            .as_ref()
+            .is_some_and(|(sid, _)| *sid == session.session_id)
+        {
+            junos.exclusive_lock = None;
+            if session.config_mode == ConfigEditMode::Exclusive && junos.has_uncommitted_changes() {
+                junos.candidate = junos.active.clone();
+            }
+        }
+    }
+    reset_cli_session_ephemeral_state(session);
+}
+
+pub fn reset_cli_session_ephemeral_state(session: &mut CliSession) {
+    session.mode = CliMode::Operational;
+    session.config_mode = ConfigEditMode::Shared;
+    session.private_candidate = None;
+    session.loading_set = false;
+    session.loading_relative = false;
+    session.loading_override = false;
+    session.loading_hierarchical = false;
+    session.loading_buffer.clear();
+}
+
+fn junos_target_snapshot(topo: &Topology, target_id: DeviceId) -> Option<Vec<u8>> {
+    topo.devices
+        .get(&target_id)
+        .and_then(|d| serde_json::to_vec(&(&d.name, d.os_mode, &d.junos)).ok())
+}
+
+fn remote_hosts_snapshot(topo: &Topology, self_id: DeviceId) -> Vec<(DeviceId, Option<Vec<u8>>)> {
+    topo.devices
+        .iter()
+        .filter(|(&id, d)| id != self_id && d.host.is_some())
+        .map(|(&id, d)| (id, serde_json::to_vec(&d.host).ok()))
+        .collect()
+}
 
 pub fn draw_command_prompt(
     ctx: &egui::Context,
@@ -35,6 +92,11 @@ pub fn draw_command_prompt(
             .unwrap_or_else(|| "Remote".into());
         win.remote_session.user = user.clone();
 
+        let target_rem = topo
+            .devices
+            .get(&target_id)
+            .and_then(|d| d.junos.as_ref())
+            .and_then(|j| j.commit_confirmed_remaining);
         ui.horizontal(|ui| {
             ui.colored_label(
                 Color32::from_rgb(34, 211, 238),
@@ -44,8 +106,15 @@ pub fn draw_command_prompt(
                     win.remote_session.edit_banner().unwrap_or_else(|| "operational".into())
                 ),
             );
+            if let Some(rem) = target_rem {
+                ui.colored_label(
+                    Color32::from_rgb(251, 191, 36),
+                    format!("[{}]", format_commit_confirmed_badge(rem)),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Disconnect").clicked() {
+                    release_remote_session_lock(topo, target_id, &mut win.remote_session);
                     win.remote_target = None;
                     win.term_output.push("Connection closed by local host.".into());
                     win.term_needs_focus = true;
@@ -234,6 +303,7 @@ pub fn draw_command_prompt(
                                     {
                                         disconnect = true;
                                     } else {
+                                        let before_snap = junos_target_snapshot(topo, target_id);
                                         let was_config = !matches!(
                                             win.remote_session.mode,
                                             junos_core::junos::cli::CliMode::Operational
@@ -245,7 +315,8 @@ pub fn draw_command_prompt(
                                             &mut win.remote_session,
                                             &trimmed,
                                         );
-                                        if is_junos_cmd_mutating(was_config, &trimmed, out.is_error)
+                                        if junos_target_snapshot(topo, target_id) != before_snap
+                                            || is_junos_cmd_mutating(was_config, &trimmed, out.is_error)
                                         {
                                             remote_mutated = true;
                                         }
@@ -263,6 +334,7 @@ pub fn draw_command_prompt(
             });
 
         if disconnect {
+            release_remote_session_lock(topo, target_id, &mut win.remote_session);
             win.remote_target = None;
             win.term_output.push(format!("Connection to {target_name} closed."));
         }
@@ -352,7 +424,11 @@ pub fn draw_command_prompt(
                         if enter {
                             let cmd = std::mem::take(&mut win.term_input);
                             let trimmed = cmd.trim().to_string();
+                            let before_remotes = remote_hosts_snapshot(topo, dev_id);
                             let outcome = execute_pc_command_full(topo, engine, dev_id, &trimmed);
+                            if remote_hosts_snapshot(topo, dev_id) != before_remotes {
+                                remote_mutated = true;
+                            }
                             if outcome.clear_screen {
                                 win.term_output.clear();
                             } else {
@@ -365,6 +441,13 @@ pub fn draw_command_prompt(
                                     win.term_output.push(outcome.output);
                                 }
                                 if let Some(target) = outcome.remote_session {
+                                    if let Some((old_tid, _, _)) = win.remote_target.take() {
+                                        release_remote_session_lock(
+                                            topo,
+                                            old_tid,
+                                            &mut win.remote_session,
+                                        );
+                                    }
                                     win.remote_session = junos_core::CliSession {
                                         user: target.username.clone(),
                                         ..Default::default()
@@ -444,21 +527,35 @@ pub fn draw_serial_terminal(
     }
 
     let Some(target_id) = win.serial_target_dev else {
+        reset_cli_session_ephemeral_state(&mut win.serial_session);
         win.serial_connected = false;
         return false;
     };
     let Some(target_name) = topo.devices.get(&target_id).map(|d| d.name.clone()) else {
+        reset_cli_session_ephemeral_state(&mut win.serial_session);
         win.serial_connected = false;
         return false;
     };
+    let target_rem = topo
+        .devices
+        .get(&target_id)
+        .and_then(|d| d.junos.as_ref())
+        .and_then(|j| j.commit_confirmed_remaining);
 
     ui.horizontal(|ui| {
         ui.colored_label(
             Color32::from_rgb(245, 158, 11),
             format!("RS-232 Console -> {target_name} ({})", win.serial_baud),
         );
+        if let Some(rem) = target_rem {
+            ui.colored_label(
+                Color32::from_rgb(251, 191, 36),
+                format!("[{}]", format_commit_confirmed_badge(rem)),
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("Disconnect").clicked() {
+                release_remote_session_lock(topo, target_id, &mut win.serial_session);
                 win.serial_connected = false;
             }
         });
@@ -629,6 +726,7 @@ pub fn draw_serial_terminal(
                             if !trimmed.is_empty() {
                                 win.serial_history.push(trimmed.clone());
                                 win.serial_history_idx = None;
+                                let before_snap = junos_target_snapshot(topo, target_id);
                                 let was_config = !matches!(
                                     win.serial_session.mode,
                                     junos_core::junos::cli::CliMode::Operational
@@ -640,7 +738,9 @@ pub fn draw_serial_terminal(
                                     &mut win.serial_session,
                                     &trimmed,
                                 );
-                                if is_junos_cmd_mutating(was_config, &trimmed, out.is_error) {
+                                if junos_target_snapshot(topo, target_id) != before_snap
+                                    || is_junos_cmd_mutating(was_config, &trimmed, out.is_error)
+                                {
                                     remote_mutated = true;
                                 }
                                 if !out.text.is_empty() {
@@ -704,23 +804,43 @@ pub fn draw_telnet_ssh_client(
                     &format!("GUI {} connect", win.client_proto.label()),
                 ) {
                     Ok((target_id, _)) => {
-                        win.remote_session = junos_core::CliSession {
-                            user: win.client_user_buf.trim().to_string(),
-                            ..Default::default()
-                        };
-                        win.remote_target = Some((
-                            target_id,
-                            win.client_proto,
-                            win.client_user_buf.trim().to_string(),
-                        ));
-                        win.term_output.push(format!(
-                            "Connected via {} to {ip} as {}.",
-                            win.client_proto.label(),
-                            win.client_user_buf.trim()
-                        ));
-                        win.active_app = PcApp::CommandPrompt;
-                        win.term_needs_focus = true;
-                        win.client_status.clear();
+                        let user_trimmed = win.client_user_buf.trim().to_string();
+                        let auth_res = topo.devices.get(&target_id).map_or(Ok(None), |tdev| {
+                            validate_junos_remote_access(
+                                tdev,
+                                win.client_proto,
+                                Some(&user_trimmed),
+                            )
+                        });
+                        match auth_res {
+                            Ok(banner) => {
+                                if let Some((old_tid, _, _)) = win.remote_target.take() {
+                                    release_remote_session_lock(
+                                        topo,
+                                        old_tid,
+                                        &mut win.remote_session,
+                                    );
+                                }
+                                win.remote_session = junos_core::CliSession {
+                                    user: user_trimmed.clone(),
+                                    ..Default::default()
+                                };
+                                win.remote_target =
+                                    Some((target_id, win.client_proto, user_trimmed.clone()));
+                                if let Some(b) = banner {
+                                    win.term_output.push(b);
+                                }
+                                win.term_output.push(format!(
+                                    "Connected via {} to {ip} as {}.",
+                                    win.client_proto.label(),
+                                    user_trimmed
+                                ));
+                                win.active_app = PcApp::CommandPrompt;
+                                win.term_needs_focus = true;
+                                win.client_status.clear();
+                            }
+                            Err(e) => win.client_status = e,
+                        }
                     }
                     Err(e) => win.client_status = e,
                 }
@@ -834,5 +954,60 @@ mod tests {
         assert!(!session.loading_override);
         assert!(!session.loading_hierarchical);
         assert!(session.loading_buffer.is_empty());
+    }
+
+    #[test]
+    fn test_disconnect_and_window_close_release_exclusive_lock_and_private_state() {
+        let mut topo = Topology::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let pc1 = topo.add_device(DeviceKind::Pc, [120.0, 0.0]);
+        let mut engine = SimEngine::new();
+
+        // 1. SSH session acquires `configure exclusive` + makes uncommitted change
+        let mut pc_win = PcWindowState::new_for_device(&topo.devices[&pc1]);
+        pc_win.remote_target = Some((r1, ServiceProto::Ssh, "admin".into()));
+        pc_win.remote_session.user = "admin".into();
+        for cmd in ["configure exclusive", "set system host-name UNCOMMITTED"] {
+            let out = execute_cli_line(&mut topo, &mut engine, r1, &mut pc_win.remote_session, cmd);
+            assert!(!out.is_error, "{cmd}: {}", out.text);
+        }
+        assert!(topo.devices[&r1].junos.as_ref().unwrap().exclusive_lock.is_some());
+
+        // Second session is blocked while lock is held
+        let mut other_sess = CliSession::default();
+        let blocked = execute_cli_line(&mut topo, &mut engine, r1, &mut other_sess, "configure");
+        assert!(blocked.is_error, "second session must be blocked by exclusive lock");
+
+        // Disconnecting SSH releases lock, removes active editor, and discards uncommitted candidate
+        release_remote_session_lock(&mut topo, r1, &mut pc_win.remote_session);
+        let junos = topo.devices[&r1].junos.as_ref().unwrap();
+        assert!(junos.exclusive_lock.is_none());
+        assert!(junos.active_editors.is_empty());
+        assert!(!junos.has_uncommitted_changes());
+        assert!(pc_win.remote_session.private_candidate.is_none());
+
+        // Second session can now enter `configure exclusive`
+        let ok = execute_cli_line(&mut topo, &mut engine, r1, &mut other_sess, "configure exclusive");
+        assert!(!ok.is_error, "second session should succeed after lock release: {}", ok.text);
+        release_remote_session_lock(&mut topo, r1, &mut other_sess);
+
+        // 2. RS-232 Serial session in `configure private` + window close releases editor & private candidate
+        pc_win.serial_target_dev = Some(r1);
+        pc_win.serial_connected = true;
+        let p_out = execute_cli_line(
+            &mut topo,
+            &mut engine,
+            r1,
+            &mut pc_win.serial_session,
+            "configure private",
+        );
+        assert!(!p_out.is_error);
+        assert!(pc_win.serial_session.private_candidate.is_some());
+        assert!(!topo.devices[&r1].junos.as_ref().unwrap().active_editors.is_empty());
+
+        pc_win.release_all_remote_locks(&mut topo);
+        assert!(!pc_win.serial_connected);
+        assert!(pc_win.serial_session.private_candidate.is_none());
+        assert!(topo.devices[&r1].junos.as_ref().unwrap().active_editors.is_empty());
     }
 }

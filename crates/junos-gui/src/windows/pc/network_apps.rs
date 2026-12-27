@@ -626,11 +626,16 @@ pub fn draw_firewall(
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Remote IP:");
-        ui.add(egui::TextEdit::singleline(&mut win.fw_remote_ip).desired_width(120.0));
         if win.fw_tab == FirewallTab::Ipv4 {
+            ui.label("Remote IP:");
+            ui.add(egui::TextEdit::singleline(&mut win.fw_remote_ip).desired_width(120.0));
             ui.label("Wildcard:");
             ui.add(egui::TextEdit::singleline(&mut win.fw_wildcard).desired_width(100.0));
+        } else {
+            ui.label("Remote IPv6:");
+            ui.add(egui::TextEdit::singleline(&mut win.fw_v6_remote_ip).desired_width(150.0));
+            ui.label("Prefix Len:");
+            ui.add(egui::TextEdit::singleline(&mut win.fw_v6_prefix_len).desired_width(42.0));
         }
         ui.label("Remote Port:");
         ui.add(egui::TextEdit::singleline(&mut win.fw_remote_port).desired_width(50.0));
@@ -638,26 +643,7 @@ pub fn draw_firewall(
         ui.add(egui::TextEdit::singleline(&mut win.fw_local_port).desired_width(50.0));
         if ui.button("Add").clicked() {
             let next_id = rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
-            let proto = match win.fw_proto_idx {
-                1 => FirewallProto::Icmp,
-                2 => FirewallProto::Tcp,
-                3 => FirewallProto::Udp,
-                _ => FirewallProto::Any,
-            };
-            rules.push(FirewallRule {
-                id: next_id,
-                action: if win.fw_action_deny {
-                    FirewallAction::Deny
-                } else {
-                    FirewallAction::Allow
-                },
-                proto,
-                remote_ip: win.fw_remote_ip.trim().to_string(),
-                wildcard: win.fw_wildcard.trim().to_string(),
-                remote_port: win.fw_remote_port.trim().parse::<u16>().ok(),
-                local_port: win.fw_local_port.trim().parse::<u16>().ok(),
-                enabled: true,
-            });
+            rules.push(build_firewall_rule_from_ui(win, next_id));
         }
     });
 
@@ -670,8 +656,16 @@ pub fn draw_firewall(
             ui.strong("#");
             ui.strong("Action");
             ui.strong("Protocol");
-            ui.strong("Remote IP");
-            ui.strong("Wildcard");
+            ui.strong(if win.fw_tab == FirewallTab::Ipv4 {
+                "Remote IP"
+            } else {
+                "Remote IPv6 / Prefix"
+            });
+            ui.strong(if win.fw_tab == FirewallTab::Ipv4 {
+                "Wildcard"
+            } else {
+                "Mask"
+            });
             ui.strong("Ports");
             ui.strong("On");
             ui.strong("Delete");
@@ -688,7 +682,11 @@ pub fn draw_firewall(
                 );
                 ui.label(r.proto.label());
                 ui.label(&r.remote_ip);
-                ui.label(&r.wildcard);
+                ui.label(if r.wildcard.trim().is_empty() {
+                    "-"
+                } else {
+                    &r.wildcard
+                });
                 ui.label(format!(
                     "{}/{}",
                     r.remote_port.map(|p| p.to_string()).unwrap_or("*".into()),
@@ -703,6 +701,49 @@ pub fn draw_firewall(
         });
     if let Some(id) = del_id {
         rules.retain(|r| r.id != id);
+    }
+}
+
+pub(crate) fn build_firewall_rule_from_ui(win: &PcWindowState, next_id: u32) -> FirewallRule {
+    let proto = match win.fw_proto_idx {
+        1 => FirewallProto::Icmp,
+        2 => FirewallProto::Tcp,
+        3 => FirewallProto::Udp,
+        _ => FirewallProto::Any,
+    };
+    let (remote_ip, wildcard) = if win.fw_tab == FirewallTab::Ipv4 {
+        (
+            win.fw_remote_ip.trim().to_string(),
+            win.fw_wildcard.trim().to_string(),
+        )
+    } else {
+        let raw_v6 = win.fw_v6_remote_ip.trim();
+        let pfx = win.fw_v6_prefix_len.trim().trim_start_matches('/');
+        let normalized_v6 = if !raw_v6.is_empty()
+            && !raw_v6.eq_ignore_ascii_case("any")
+            && !raw_v6.contains('/')
+            && !pfx.is_empty()
+        {
+            format!("{raw_v6}/{pfx}")
+        } else {
+            raw_v6.to_string()
+        };
+        // Never copy IPv4 wildcard into IPv6 firewall rules
+        (normalized_v6, String::new())
+    };
+    FirewallRule {
+        id: next_id,
+        action: if win.fw_action_deny {
+            FirewallAction::Deny
+        } else {
+            FirewallAction::Allow
+        },
+        proto,
+        remote_ip,
+        wildcard,
+        remote_port: win.fw_remote_port.trim().parse::<u16>().ok(),
+        local_port: win.fw_local_port.trim().parse::<u16>().ok(),
+        enabled: true,
     }
 }
 
@@ -791,5 +832,50 @@ mod tests {
         assert!(parse_ip_and_mask("10.0.10.10", "not-a-mask").is_err());
         assert!(parse_ip_and_mask("10.0.10.999", "255.255.255.0").is_err());
         assert_eq!(parse_ip_and_mask("   ", "255.255.255.0").unwrap(), None);
+    }
+
+    #[test]
+    fn test_ipv6_firewall_ui_never_copies_ipv4_wildcard() {
+        use super::{draw_firewall, FirewallTab, PcWindowState};
+        use junos_core::{evaluate_ipv6_firewall, DeviceKind, FirewallAction, FirewallProto, Topology};
+
+        let ctx = egui::Context::default();
+        let mut topo = Topology::new();
+        let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+        let mut win = PcWindowState::new_for_device(&topo.devices[&pc]);
+        // Simulate leftover IPv4 wildcard from IPv4 tab
+        win.fw_wildcard = "0.0.0.255".into();
+        win.fw_tab = FirewallTab::Ipv6;
+        win.fw_action_deny = true;
+        win.fw_proto_idx = 2; // TCP
+        win.fw_v6_remote_ip = "2001:db8:1::".into();
+        win.fw_v6_prefix_len = "64".into();
+        win.fw_local_port = "80".into();
+
+        // Render once to verify headless IPv6 firewall UI layout
+        let mut add_rect = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_firewall(ui, pc, &mut win, &mut topo);
+            });
+            // Locate Add button via text check? Easier: click via direct frame with pointer if needed,
+            // or verify no panic and test rule evaluation directly:
+            add_rect = Some(ctx.screen_rect());
+        });
+        assert!(add_rect.is_some());
+        // Verify production builder produces normalized IPv6 CIDR with empty wildcard (never copies IPv4 wildcard)
+        let rule = super::build_firewall_rule_from_ui(&win, 1);
+        assert_eq!(rule.remote_ip, "2001:db8:1::/64");
+        assert_eq!(rule.wildcard, "");
+        assert_eq!(
+            evaluate_ipv6_firewall(
+                &[rule],
+                "2001:db8:1::42".parse().unwrap(),
+                FirewallProto::Tcp,
+                Some(50000),
+                Some(80),
+            ),
+            Some((1, FirewallAction::Deny))
+        );
     }
 }

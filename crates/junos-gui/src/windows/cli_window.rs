@@ -14,6 +14,31 @@ const MAX_SCROLLBACK_LINES: usize = 2000;
 const MAX_HISTORY_ENTRIES: usize = 500;
 const MAX_MULTI_LINE_HISTORY: usize = 10;
 
+pub struct CliWindowOutcome {
+    pub mutated: bool,
+    pub undo_before: Option<(Topology, String)>,
+}
+
+pub fn format_commit_confirmed_badge(remaining_secs: u32) -> String {
+    let mins = remaining_secs / 60;
+    let secs = remaining_secs % 60;
+    format!("COMMIT CONFIRMED: auto-rollback in {mins:02}:{secs:02}")
+}
+
+pub fn append_rollback_notice(win: &mut CliWindowState, notice: &str) {
+    push_scrollback(win, format!("*** {notice} ***"), true);
+    win.scroll_to_bottom = true;
+}
+
+pub fn append_history_resync_notice(win: &mut CliWindowState, action_desc: &str) {
+    push_scrollback(
+        win,
+        format!("--- [{action_desc}] Configuration state resynced ---"),
+        false,
+    );
+    win.scroll_to_bottom = true;
+}
+
 pub struct CliWindowState {
     pub title: String,
     pub input: String,
@@ -77,10 +102,20 @@ fn reset_loading_state(session: &mut CliSession) {
     session.loading_buffer.clear();
 }
 
-fn device_snapshot(topo: &Topology, dev_id: DeviceId) -> Option<Vec<u8>> {
+fn junos_config_snapshot(topo: &Topology, dev_id: DeviceId) -> Option<Vec<u8>> {
     topo.devices
         .get(&dev_id)
-        .and_then(|d| serde_json::to_vec(d).ok())
+        .and_then(|d| serde_json::to_vec(&(&d.name, d.os_mode, &d.junos)).ok())
+}
+
+fn summarize_cli_cmd(cmd: &str) -> String {
+    let first_line = cmd.lines().next().unwrap_or(cmd).trim();
+    if first_line.chars().count() > 36 {
+        let short: String = first_line.chars().take(36).collect();
+        format!("{short}...")
+    } else {
+        first_line.to_string()
+    }
 }
 
 fn loading_banner_text(session: &CliSession) -> String {
@@ -104,24 +139,32 @@ pub fn show_cli_window(
     session: &mut CliSession,
     topo: &mut Topology,
     engine: &mut SimEngine,
-) -> bool {
+) -> CliWindowOutcome {
     if !win.open {
-        return false;
+        return CliWindowOutcome {
+            mutated: false,
+            undo_before: None,
+        };
     }
-    let Some((dev_name, os_badge)) = topo.devices.get(&dev_id).map(|d| {
+    let Some((dev_name, os_badge, commit_confirmed_rem)) = topo.devices.get(&dev_id).map(|d| {
         let badge = if d.kind.is_switch() {
             format!(" [{}]", d.os_mode.label())
         } else {
             format!(" [{}]", d.kind.sku_name())
         };
-        (d.name.clone(), badge)
+        let rem = d.junos.as_ref().and_then(|j| j.commit_confirmed_remaining);
+        (d.name.clone(), badge, rem)
     }) else {
         win.open = false;
-        return false;
+        return CliWindowOutcome {
+            mutated: false,
+            undo_before: None,
+        };
     };
     win.title = format!("{dev_name}{os_badge}");
 
     let mut mutated = false;
+    let mut undo_before: Option<(Topology, String)> = None;
     let mut open = win.open;
     egui::Window::new(format!("CLI — {}", win.title))
         .id(egui::Id::new(("cli_win", dev_id.0)))
@@ -149,6 +192,23 @@ pub fn show_cli_window(
                             .monospace()
                             .color(Color32::from_rgb(45, 212, 191)),
                     );
+                }
+                if let Some(rem) = commit_confirmed_rem {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 40))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format_commit_confirmed_badge(rem))
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                            )
+                            .on_hover_text("Run 'commit' to confirm before auto-rollback fires");
+                        });
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Clear").clicked() {
@@ -268,14 +328,21 @@ pub fn show_cli_window(
                                     win.scroll_to_bottom = true;
                                 }
                                 if sc.submit_eof {
-                                    let before_snap = device_snapshot(topo, dev_id);
+                                    let before_topo = topo.clone();
+                                    let before_snap = junos_config_snapshot(topo, dev_id);
                                     push_scrollback(win, format!("{prompt}^D"), false);
                                     let out = execute_cli_line(topo, engine, dev_id, session, "^D");
                                     if !out.text.is_empty() {
                                         push_scrollback(win, out.text, out.is_error);
                                     }
-                                    if device_snapshot(topo, dev_id) != before_snap {
+                                    if junos_config_snapshot(topo, dev_id) != before_snap {
                                         mutated = true;
+                                        if undo_before.is_none() {
+                                            undo_before = Some((
+                                                before_topo,
+                                                format!("CLI load on {dev_name}"),
+                                            ));
+                                        }
                                     }
                                     clear_text_edit_undoer(ctx, input_id);
                                     win.scroll_to_bottom = true;
@@ -472,15 +539,25 @@ pub fn show_cli_window(
                                             push_history(win, cmd.clone());
                                         }
 
-                                        let before_snap = device_snapshot(topo, dev_id);
+                                        let before_topo = topo.clone();
+                                        let before_snap = junos_config_snapshot(topo, dev_id);
                                         let out = execute_cli_line(
                                             topo, engine, dev_id, session, &cmd,
                                         );
                                         if !out.text.is_empty() {
                                             push_scrollback(win, out.text, out.is_error);
                                         }
-                                        if device_snapshot(topo, dev_id) != before_snap {
+                                        if junos_config_snapshot(topo, dev_id) != before_snap {
                                             mutated = true;
+                                            if undo_before.is_none() {
+                                                undo_before = Some((
+                                                    before_topo,
+                                                    format!(
+                                                        "CLI {dev_name}: {}",
+                                                        summarize_cli_cmd(&cmd)
+                                                    ),
+                                                ));
+                                            }
                                         }
                                     }
                                     clear_text_edit_undoer(ctx, input_id);
@@ -510,7 +587,10 @@ pub fn show_cli_window(
                 });
         });
     win.open = open;
-    mutated
+    CliWindowOutcome {
+        mutated,
+        undo_before,
+    }
 }
 
 fn format_completions(items: &[(String, String)]) -> String {
@@ -519,4 +599,48 @@ fn format_completions(items: &[(String, String)]) -> String {
         .map(|(k, d)| format!("  {k:<22} {d}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use junos_core::{DeviceKind, SimEngine, Topology};
+
+    #[test]
+    fn test_cli_window_commit_confirmed_badge_and_headless_render() {
+        assert_eq!(
+            format_commit_confirmed_badge(65),
+            "COMMIT CONFIRMED: auto-rollback in 01:05"
+        );
+        assert_eq!(
+            format_commit_confirmed_badge(5),
+            "COMMIT CONFIRMED: auto-rollback in 00:05"
+        );
+
+        let ctx = egui::Context::default();
+        let mut topo = Topology::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let mut engine = SimEngine::new();
+        let mut sess = CliSession::default();
+        for cmd in [
+            "configure",
+            "set system host-name R1-CC",
+            "commit confirmed 2",
+        ] {
+            execute_cli_line(&mut topo, &mut engine, r1, &mut sess, cmd);
+        }
+        let mut win = CliWindowState::new("R1-CC".into());
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let out = show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            assert!(!out.mutated);
+            assert!(out.undo_before.is_none());
+        });
+
+        append_rollback_notice(&mut win, "R1-CC: commit confirmed timer expired");
+        assert!(win
+            .scrollback
+            .last()
+            .is_some_and(|(line, is_err)| *is_err && line.contains("timer expired")));
+    }
 }
