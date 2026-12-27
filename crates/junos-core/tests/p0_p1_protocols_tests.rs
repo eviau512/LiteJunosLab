@@ -338,7 +338,7 @@ fn test_p1_capwap_routed_ap_adoption() {
 #[test]
 fn test_p1_all_curated_labs_build_and_verify() {
     let specs = all_labs();
-    assert_eq!(specs.len(), 7, "Expected 7 curated labs");
+    assert_eq!(specs.len(), 10, "Expected 10 curated labs");
     for spec in specs {
         let mut topo = build_lab(spec.id).expect("lab must build");
         let mut engine = SimEngine::new();

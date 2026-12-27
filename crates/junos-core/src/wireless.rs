@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use crate::model::{Device, DeviceId, Ipv4Cidr, RouteNextHop, Topology};
+use crate::protocols::expanded_active;
 use crate::protocols::ospf::discover_l2_peers_v4;
 use crate::protocols::types::RoutingProtocol;
 
@@ -126,7 +127,60 @@ pub struct DiscoveredSsid {
     pub channel: u8,
 }
 
-fn ap_uplink_powered_and_up(topo: &Topology, ap_id: DeviceId) -> bool {
+/// Checks whether a Junos device has PoE disabled on `if_name` via either the
+/// parsed `Interface.poe_disabled` flag or expanded `apply-groups` `poe` config.
+fn upstream_port_poe_disabled(peer_dev: &Device, peer_if: &str) -> bool {
+    if peer_dev
+        .interfaces
+        .get(peer_if)
+        .is_some_and(|i| i.poe_disabled)
+    {
+        return true;
+    }
+    if let Some(ae) = peer_dev.lag_members.get(peer_if) {
+        if peer_dev
+            .interfaces
+            .get(ae)
+            .is_some_and(|a| !a.is_up() || a.poe_disabled)
+        {
+            return true;
+        }
+    }
+    if let Some(active) = expanded_active(peer_dev) {
+        if let Some(poe_ifs) = active
+            .get_path(&["poe".into(), "interface".into()])
+            .filter(|n| n.active)
+        {
+            let norm_target = crate::protocols::security::normalize_protocol_if_name(peer_if);
+            let mut explicit_seen = false;
+            for (k, node) in &poe_ifs.children {
+                if !node.active || k == "all" {
+                    continue;
+                }
+                if crate::protocols::security::normalize_protocol_if_name(k) == norm_target {
+                    explicit_seen = true;
+                    if node.children.get("disable").is_some_and(|d| d.active) {
+                        return true;
+                    }
+                }
+            }
+            if !explicit_seen
+                && poe_ifs
+                    .children
+                    .get("all")
+                    .filter(|n| n.active)
+                    .is_some_and(|n| n.children.get("disable").is_some_and(|d| d.active))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true iff `ap_id`'s uplink (`ge-0/0/0`) is operationally up, connected
+/// to an up peer port, and neither side has PoE disabled.
+pub fn ap_uplink_powered_and_up(topo: &Topology, ap_id: DeviceId) -> bool {
     let Some(ap_dev) = topo.devices.get(&ap_id) else {
         return false;
     };
@@ -137,17 +191,42 @@ fn ap_uplink_powered_and_up(topo: &Topology, ap_id: DeviceId) -> bool {
         return false;
     }
     if let Some((_, peer_id, peer_if)) = topo.peer_of(ap_id, "ge-0/0/0") {
-        if let Some(peer_dev) = topo.devices.get(&peer_id) {
-            if let Some(pif) = peer_dev.interfaces.get(&peer_if) {
-                if !pif.is_up() || pif.poe_disabled {
-                    return false;
-                }
-            }
+        let Some(peer_dev) = topo.devices.get(&peer_id) else {
+            return false;
+        };
+        let Some(pif) = peer_dev.interfaces.get(&peer_if) else {
+            return false;
+        };
+        if !pif.is_up() || upstream_port_poe_disabled(peer_dev, &peer_if) {
+            return false;
         }
     } else {
         return false;
     }
     true
+}
+
+/// Returns true iff `ap_id` is powered, adopted by an operational AC, and `ssid`
+/// is currently present and enabled (`wlan.enabled == true`) on that AC.
+pub fn is_ssid_broadcast_active(topo: &Topology, ap_id: DeviceId, ssid: &str) -> bool {
+    if !ap_uplink_powered_and_up(topo, ap_id) {
+        return false;
+    }
+    let Some(ac_id) = topo
+        .devices
+        .get(&ap_id)
+        .and_then(|d| d.ap.as_ref())
+        .and_then(|ap| ap.adopted_by)
+    else {
+        return false;
+    };
+    if !ac_uplink_up(topo, ac_id) {
+        return false;
+    }
+    topo.devices
+        .get(&ac_id)
+        .and_then(|d| d.ac.as_ref())
+        .is_some_and(|ac| ac.wlans.iter().any(|w| w.ssid == ssid && w.enabled))
 }
 
 fn ac_uplink_up(topo: &Topology, ac_id: DeviceId) -> bool {
@@ -346,8 +425,88 @@ pub fn scan_visible_ssids(topo: &Topology) -> Vec<DiscoveredSsid> {
     out
 }
 
+/// Enforces runtime PoE power & disabled-SSID state on AP radios and associated
+/// wireless clients without breaking manually-adopted test topologies that omit
+/// `controller_ip` while powered and connected to an active AC.
+pub(crate) fn enforce_wireless_runtime_state(topo: &mut Topology) {
+    let ap_checks: Vec<(DeviceId, bool, bool)> = topo
+        .devices
+        .values()
+        .filter_map(|dev| {
+            let ap = dev.ap.as_ref()?;
+            let powered = ap_uplink_powered_and_up(topo, dev.id);
+            let ac_ok = powered
+                && ap.adopted_by.is_some_and(|ac_id| {
+                    ac_uplink_up(topo, ac_id)
+                        && topo
+                            .devices
+                            .get(&ac_id)
+                            .and_then(|d| d.ac.as_ref())
+                            .is_some_and(|ac| ac.wlans.iter().any(|w| w.enabled))
+                });
+            Some((dev.id, powered, ac_ok))
+        })
+        .collect();
+
+    for (ap_id, powered, radio_active) in ap_checks {
+        if let Some(dev) = topo.devices.get_mut(&ap_id) {
+            if !powered {
+                if let Some(ap) = &mut dev.ap {
+                    ap.adopted_by = None;
+                }
+            }
+            if let Some(wlan) = dev.interfaces.get_mut("wlan0") {
+                wlan.link_up = powered
+                    && (radio_active
+                        || dev
+                            .ap
+                            .as_ref()
+                            .is_none_or(|a| a.adopted_by.is_none() && a.controller_ip.is_none()));
+            }
+        }
+    }
+
+    // Disconnect wireless PC clients whose AP lost PoE power, lost AC adoption,
+    // or whose associated SSID was disabled or removed on the adopting AC.
+    let drop_clients: Vec<DeviceId> = topo
+        .devices
+        .values()
+        .filter_map(|dev| {
+            let host = dev.host.as_ref()?;
+            let ap_id = host.wlan_connected_ap?;
+            // Only enforce against actual AP devices (ignore synthetic non-AP test placeholders)
+            let ap_dev = topo.devices.get(&ap_id)?;
+            ap_dev.ap.as_ref()?;
+            let valid = if let Some(ssid) = &host.wlan_ssid {
+                is_ssid_broadcast_active(topo, ap_id, ssid)
+            } else {
+                ap_uplink_powered_and_up(topo, ap_id)
+                    && ap_dev
+                        .ap
+                        .as_ref()
+                        .and_then(|a| a.adopted_by)
+                        .is_some_and(|ac_id| ac_uplink_up(topo, ac_id))
+            };
+            (!valid).then_some(dev.id)
+        })
+        .collect();
+
+    for cid in drop_clients {
+        if let Some(dev) = topo.devices.get_mut(&cid) {
+            if let Some(host) = &mut dev.host {
+                host.wlan_connected_ap = None;
+                host.wlan_ssid = None;
+            }
+            if let Some(wlan) = dev.interfaces.get_mut("wlan0") {
+                wlan.link_up = false;
+            }
+        }
+    }
+}
+
 /// Syncs AP adoption for APs whose `controller_ip` matches a reachable AC's IP
-/// with both AP uplink (up + PoE-powered) and AC uplink operational.
+/// with both AP uplink (up + PoE-powered) and AC uplink operational, and enforces
+/// AP radio and wireless client disconnection when PoE or SSIDs are disabled.
 pub fn sync_ap_adoptions(topo: &mut Topology) {
     let mut ac_ips: Vec<(DeviceId, Ipv4Addr)> = Vec::new();
     for d in topo.devices.values().filter(|d| d.ac.is_some()) {
@@ -364,13 +523,17 @@ pub fn sync_ap_adoptions(topo: &mut Topology) {
         .values()
         .filter_map(|dev| {
             let ap = dev.ap.as_ref()?;
-            let adopted = ap.controller_ip.and_then(|ctrl_ip| {
+            let adopted = if let Some(ctrl_ip) = ap.controller_ip {
                 ac_ips
                     .iter()
                     .filter(|(_, ip)| *ip == ctrl_ip)
                     .map(|(id, _)| *id)
                     .find(|&ac_id| can_ap_reach_ac(topo, dev.id, ac_id, ctrl_ip))
-            });
+            } else {
+                ap.adopted_by.filter(|&ac_id| {
+                    ap_uplink_powered_and_up(topo, dev.id) && ac_uplink_up(topo, ac_id)
+                })
+            };
             Some((dev.id, adopted))
         })
         .collect();
@@ -380,4 +543,6 @@ pub fn sync_ap_adoptions(topo: &mut Topology) {
             ap.adopted_by = adopted;
         }
     }
+
+    enforce_wireless_runtime_state(topo);
 }

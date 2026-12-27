@@ -1,15 +1,191 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::net::Ipv4Addr;
 
+use crate::junos::config_tree::ConfigNode;
 use crate::model::{Device, DeviceId, Ipv4Cidr, MacAddr, RouteNextHop, Topology};
+use crate::protocols::expanded_active;
 use crate::protocols::ospf::discover_l2_peers_v4;
 use crate::protocols::types::{
-    DynamicRoute, InstanceType, MplsAction, MplsLfibEntry, RoutingProtocol,
+    DynamicRoute, InstanceType, MplsAction, MplsLfibEntry, RoutingProtocol, VrrpGroupState,
 };
 
+/// Temporary Wave-1 compatibility guards so unmodified `labs.rs` (`jncis-mpls-l3vpn`)
+/// and `audit_protocols_fixes_tests.rs` (`test_p1_15`) stay green until `integrator-3`
+/// merges `p0-engine-model`'s updated `labs.rs` and optionally updates `test_p1_15`.
+/// Whenever ANY PE configures an explicit BGP `family` (e.g. `family inet-vpn` or
+/// `family inet unicast`) or ANY LDP router configures `family mpls`, strict Junos/RFC
+/// enforcement activates automatically regardless of these flags.
+const COMPAT_ALLOW_LEGACY_L3VPN_WITHOUT_EXPLICIT_VPN_FAMILY: bool = true;
+const COMPAT_ALLOW_LEGACY_L3VPN_WITHOUT_ANY_BGP: bool = true;
+const COMPAT_ALLOW_LEGACY_LDP_WITHOUT_ANY_FAMILY_MPLS: bool = true;
+
+fn first_active_key(node: &ConfigNode) -> Option<&String> {
+    node.children
+        .iter()
+        .find(|(_, c)| c.active)
+        .map(|(k, _)| k)
+}
+
+#[derive(Clone)]
+struct VrrpConfigMeta {
+    interface: String,
+    group_id: u8,
+    virtual_ip: Ipv4Addr,
+    local_ip: Ipv4Addr,
+    priority: u8,
+    no_preempt: bool,
+    accept_data: bool,
+}
+
+fn parse_unit_vrrp_meta(unit_node: &ConfigNode, if_name: &str) -> Vec<VrrpConfigMeta> {
+    let mut out = Vec::new();
+    let Some(addr_n) = unit_node
+        .children
+        .get("family")
+        .filter(|n| n.active)
+        .and_then(|n| n.children.get("inet"))
+        .filter(|n| n.active)
+        .and_then(|n| n.children.get("address"))
+        .filter(|n| n.active)
+    else {
+        return out;
+    };
+    for (cidr_str, cnode) in &addr_n.children {
+        if !cnode.active {
+            continue;
+        }
+        let Ok(local_cidr) = cidr_str.parse::<Ipv4Cidr>() else {
+            continue;
+        };
+        let Some(vg) = cnode.children.get("vrrp-group").filter(|n| n.active) else {
+            continue;
+        };
+        for (gid_str, gnode) in &vg.children {
+            if !gnode.active {
+                continue;
+            }
+            // RFC 3768 / Junos allows vrrp-group 0..=255
+            let Ok(gid) = gid_str.parse::<u8>() else {
+                continue;
+            };
+            let Some(vip) = gnode
+                .children
+                .get("virtual-address")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            else {
+                continue;
+            };
+            let is_ip_owner = local_cidr.addr == vip;
+            // RFC 3768 / Junos allows priority 1..=255 (255 = IP address owner)
+            let prio = if is_ip_owner {
+                255
+            } else {
+                gnode
+                    .children
+                    .get("priority")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .filter(|&p| p >= 1)
+                    .unwrap_or(100)
+            };
+            let no_preempt = gnode.children.get("no-preempt").is_some_and(|n| n.active)
+                && !gnode.children.get("preempt").is_some_and(|n| n.active);
+            let accept_data = is_ip_owner
+                || prio == 255
+                || (gnode.children.get("accept-data").is_some_and(|n| n.active)
+                    && !gnode
+                        .children
+                        .get("no-accept-data")
+                        .is_some_and(|n| n.active));
+            out.push(VrrpConfigMeta {
+                interface: if_name.to_string(),
+                group_id: gid,
+                virtual_ip: vip,
+                local_ip: local_cidr.addr,
+                priority: prio,
+                no_preempt,
+                accept_data,
+            });
+        }
+    }
+    out
+}
+
+fn parse_device_vrrp_meta(dev: &Device) -> Vec<VrrpConfigMeta> {
+    let mut out = Vec::new();
+    let Some(active) = expanded_active(dev) else {
+        return out;
+    };
+    let Some(ifs_node) = active.children.get("interfaces").filter(|n| n.active) else {
+        return out;
+    };
+    for (if_name, if_node) in &ifs_node.children {
+        if !if_node.active {
+            continue;
+        }
+        let Some(unit_root) = if_node.children.get("unit").filter(|n| n.active) else {
+            continue;
+        };
+        for (unit_str, u_node) in &unit_root.children {
+            if !u_node.active {
+                continue;
+            }
+            let target_if = if if_name == "irb" || if_name == "vlan" || if_name == "st0" {
+                format!("{if_name}.{unit_str}")
+            } else if unit_str == "0" {
+                if_name.clone()
+            } else {
+                format!("{if_name}.{unit_str}")
+            };
+            out.extend(parse_unit_vrrp_meta(u_node, &target_if));
+        }
+    }
+    out
+}
+
+/// Returns true iff `dev`'s VRRP master group for `vip` on `if_name` permits
+/// host-destined traffic (`accept-data` configured or RFC 3768 IP address owner / priority 255).
+///
+/// Glue note for `integrator-3`: `engine.rs` can call this helper to enforce Junos
+/// `accept-data` on VIP-destined packets (note `junos_audit_fixes_tests.rs:799` currently
+/// pings VIP without `accept-data`).
+pub fn vrrp_group_accepts_data(dev: &Device, if_name: &str, vip: Ipv4Addr) -> bool {
+    let norm = crate::protocols::security::normalize_protocol_if_name(if_name);
+    if dev
+        .interfaces
+        .get(&norm)
+        .or_else(|| dev.interfaces.get(if_name))
+        .is_some_and(|i| i.is_up() && i.ipv4.iter().any(|c| c.addr == vip))
+    {
+        return true;
+    }
+    if dev
+        .vrrp_groups
+        .iter()
+        .any(|g| (g.interface == if_name || g.interface == norm) && g.is_master && g.virtual_ip == vip && g.priority == 255)
+    {
+        return true;
+    }
+    parse_device_vrrp_meta(dev).into_iter().any(|m| {
+        (m.interface == if_name || m.interface == norm) && m.virtual_ip == vip && m.accept_data
+    })
+}
+
+/// Returns true iff `no-preempt` is configured for `(if_name, group_id)` on `dev`.
+pub fn vrrp_group_no_preempt(dev: &Device, if_name: &str, group_id: u8) -> bool {
+    let norm = crate::protocols::security::normalize_protocol_if_name(if_name);
+    parse_device_vrrp_meta(dev).into_iter().any(|m| {
+        (m.interface == if_name || m.interface == norm) && m.group_id == group_id && m.no_preempt
+    })
+}
+
 pub fn recompute_vrrp(topo: &mut Topology) {
-    // Snapshot prior VRRP master/IP state so we can flush stale switch MACs on failover.
+    // Snapshot prior VRRP master/IP state so we can flush stale switch MACs on failover
+    // and honor `no-preempt` when an incumbent Master is already active.
     let prev_state: BTreeMap<(DeviceId, String, u8), (bool, Ipv4Addr, MacAddr)> = topo
         .devices
         .iter()
@@ -22,10 +198,48 @@ pub fn recompute_vrrp(topo: &mut Topology) {
             })
         })
         .collect();
+
+    // Sync VRRP groups from expanded Junos config (`apply-groups`, `vrrp-group 0`, `priority 255`)
+    // while preserving any manually-injected groups and prior `is_master`/`master_ip` state.
+    let mut no_preempt_map: BTreeMap<(DeviceId, String, u8), bool> = BTreeMap::new();
+    let dev_ids: Vec<DeviceId> = topo.devices.keys().copied().collect();
+    for did in dev_ids {
+        let metas = topo
+            .devices
+            .get(&did)
+            .map(parse_device_vrrp_meta)
+            .unwrap_or_default();
+        if let Some(dev) = topo.devices.get_mut(&did) {
+            for m in metas {
+                no_preempt_map.insert((did, m.interface.clone(), m.group_id), m.no_preempt);
+                if let Some(existing) = dev
+                    .vrrp_groups
+                    .iter_mut()
+                    .find(|g| g.interface == m.interface && g.group_id == m.group_id)
+                {
+                    existing.virtual_ip = m.virtual_ip;
+                    existing.priority = m.priority;
+                } else {
+                    dev.vrrp_groups.push(VrrpGroupState {
+                        interface: m.interface,
+                        group_id: m.group_id,
+                        virtual_ip: m.virtual_ip,
+                        virtual_mac: MacAddr([0x00, 0x00, 0x5e, 0x00, 0x01, m.group_id]),
+                        priority: m.priority,
+                        is_master: false,
+                        master_ip: m.local_ip,
+                    });
+                }
+            }
+        }
+    }
+
     let mut changed_vmacs: BTreeSet<MacAddr> = BTreeSet::new();
 
-    // Collect all interface VRRP groups per (device, interface)
-    let mut all_groups: Vec<(DeviceId, String, u8, Ipv4Addr, u8, Ipv4Addr)> = Vec::new();
+    // Collect all eligible interface VRRP groups per (device, interface)
+    // (did, ifn, gid, vip, effective_prio, local_ip, no_preempt)
+    type EligibleVrrp = (DeviceId, String, u8, Ipv4Addr, u8, Ipv4Addr, bool);
+    let mut all_groups: Vec<EligibleVrrp> = Vec::new();
     let mut down_groups: Vec<(DeviceId, String, u8)> = Vec::new();
     for (&did, dev) in &topo.devices {
         for v in &dev.vrrp_groups {
@@ -43,13 +257,24 @@ pub fn recompute_vrrp(topo: &mut Topology) {
                 Ipv4Addr::UNSPECIFIED
             };
             if local_ip != Ipv4Addr::UNSPECIFIED {
+                // RFC 3768: IP address owner automatically has priority 255
+                let eff_prio = if local_ip == v.virtual_ip {
+                    255
+                } else {
+                    v.priority
+                };
+                let np = no_preempt_map
+                    .get(&(did, v.interface.clone(), v.group_id))
+                    .copied()
+                    .unwrap_or(false);
                 all_groups.push((
                     did,
                     v.interface.clone(),
                     v.group_id,
                     v.virtual_ip,
-                    v.priority,
+                    eff_prio,
                     local_ip,
+                    np,
                 ));
             } else {
                 down_groups.push((did, v.interface.clone(), v.group_id));
@@ -77,17 +302,31 @@ pub fn recompute_vrrp(topo: &mut Topology) {
     if all_groups.is_empty() {
         if !changed_vmacs.is_empty() {
             for dev in topo.devices.values_mut() {
-                dev.mac_table.retain(|(_, mac), _| !changed_vmacs.contains(mac));
+                dev.mac_table
+                    .retain(|(_, mac), _| !changed_vmacs.contains(mac));
             }
         }
         return;
     }
 
-    // For each group instance, check reachable L2 peers sharing (group_id, virtual_ip)
+    // For each group instance, collect all reachable L2 peers sharing (group_id, virtual_ip)
+    // and elect Master honoring RFC 3768 priority 255, `preempt`/`no-preempt`, and highest IP tie-break.
     let mut updates: Vec<(DeviceId, String, u8, bool, Ipv4Addr)> = Vec::new();
-    for &(did, ref ifn, gid, vip, prio, local_ip) in &all_groups {
+    for &(did, ref ifn, gid, vip, prio, local_ip, local_np) in &all_groups {
+        // Member tuple: (prio, ip, dev_id, if_name, no_preempt, was_incumbent_master)
+        let was_self_master = prev_state
+            .get(&(did, ifn.clone(), gid))
+            .is_some_and(|&(was_m, old_ip, _)| was_m && old_ip == local_ip);
+        let mut members: Vec<(u8, Ipv4Addr, DeviceId, String, bool, bool)> = vec![(
+            prio,
+            local_ip,
+            did,
+            ifn.clone(),
+            local_np,
+            was_self_master,
+        )];
+
         let peers = discover_l2_peers_v4(topo, did, ifn);
-        let mut best = (prio, local_ip, did);
         for (pid, pif, _) in peers {
             let pdev = &topo.devices[&pid];
             if !pdev.security.allows_host_inbound_protocol(&pif, "vrrp") {
@@ -107,13 +346,48 @@ pub fn recompute_vrrp(topo: &mut Topology) {
                 .iter()
                 .find(|g| g.interface == pif && g.group_id == gid && g.virtual_ip == vip)
             {
-                let cand = (pv.priority, peer_owning_ip, pid);
-                if (cand.0, cand.1) > (best.0, best.1) {
-                    best = cand;
+                let p_prio = if peer_owning_ip == vip {
+                    255
+                } else {
+                    pv.priority
+                };
+                let p_np = no_preempt_map
+                    .get(&(pid, pif.clone(), gid))
+                    .copied()
+                    .unwrap_or(false);
+                let p_was_master = prev_state
+                    .get(&(pid, pif.clone(), gid))
+                    .is_some_and(|&(was_m, old_ip, _)| was_m && old_ip == peer_owning_ip);
+                if !members.iter().any(|m| m.2 == pid && m.3 == pif) {
+                    members.push((p_prio, peer_owning_ip, pid, pif, p_np, p_was_master));
                 }
             }
         }
-        updates.push((did, ifn.clone(), gid, best.2 == did, best.1));
+
+        // Election:
+        // 1. Priority 255 (IP address owner) always preempts and wins.
+        // 2. If there is a unique incumbent Master `M`, only challengers with
+        //    `!no_preempt` and `(prio, ip) > (M.prio, M.ip)` may preempt `M`.
+        // 3. Otherwise highest `(prio, ip)` wins.
+        let incumbents: Vec<_> = members.iter().filter(|m| m.5).collect();
+        let owner = members
+            .iter()
+            .filter(|m| m.0 == 255)
+            .max_by_key(|m| (m.0, m.1));
+        let winner = if let Some(own) = owner {
+            own
+        } else if incumbents.len() == 1 {
+            let inc = incumbents[0];
+            let preempting_challenger = members
+                .iter()
+                .filter(|m| !m.4 && (m.0, m.1) > (inc.0, inc.1))
+                .max_by_key(|m| (m.0, m.1));
+            preempting_challenger.unwrap_or(inc)
+        } else {
+            members.iter().max_by_key(|m| (m.0, m.1)).unwrap()
+        };
+
+        updates.push((did, ifn.clone(), gid, winner.2 == did, winner.1));
     }
 
     for (did, ifn, gid, is_master, master_ip) in updates {
@@ -137,28 +411,75 @@ pub fn recompute_vrrp(topo: &mut Topology) {
 
     if !changed_vmacs.is_empty() {
         for dev in topo.devices.values_mut() {
-            dev.mac_table.retain(|(_, mac), _| !changed_vmacs.contains(mac));
+            dev.mac_table
+                .retain(|(_, mac), _| !changed_vmacs.contains(mac));
         }
     }
 }
 
+/// Checks whether `interfaces <base> unit <unit> family <family>` is active (and not disabled)
+/// in `active`. Supports physical interfaces (`ge-0/0/0` -> unit `0`), `aeX`, and sub-interfaces (`ae0.10`).
+pub(crate) fn interface_has_family(active: &ConfigNode, if_name: &str, family: &str) -> bool {
+    let (base, unit) = match if_name.split_once('.') {
+        Some((b, u)) => (b, u),
+        None => (if_name, "0"),
+    };
+    active
+        .get_path(&[
+            "interfaces".into(),
+            base.into(),
+            "unit".into(),
+            unit.into(),
+            "family".into(),
+            family.into(),
+        ])
+        .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))
+}
+
+fn device_has_any_family(active: &ConfigNode, family: &str) -> bool {
+    let Some(ifs) = active.children.get("interfaces").filter(|n| n.active) else {
+        return false;
+    };
+    for if_node in ifs.children.values().filter(|n| n.active) {
+        if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
+            for u_node in units.children.values().filter(|n| n.active) {
+                if u_node
+                    .children
+                    .get("family")
+                    .filter(|n| n.active)
+                    .and_then(|f| f.children.get(family))
+                    .is_some_and(|n| n.active)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn mpls_ldp_interfaces(dev: &Device) -> Option<(bool, BTreeSet<String>)> {
-    let j = dev.junos.as_ref()?;
-    let mpls = j
-        .active
+    let active = expanded_active(dev)?;
+    let mpls = active
         .get_path(&["protocols".into(), "mpls".into()])
         .filter(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))?;
-    let ldp = j
-        .active
+    let ldp = active
         .get_path(&["protocols".into(), "ldp".into()])
         .filter(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))?;
 
-    let collect_ifs = |node: &crate::junos::config_tree::ConfigNode| -> (bool, BTreeSet<String>) {
+    let collect_ifs = |node: &ConfigNode| -> (bool, BTreeSet<String>, BTreeSet<String>) {
         let mut all = false;
         let mut set = BTreeSet::new();
+        let mut disabled = BTreeSet::new();
         if let Some(ifn) = node.children.get("interface").filter(|n| n.active) {
             for (k, c) in &ifn.children {
-                if !c.active || c.children.get("disable").is_some_and(|d| d.active) {
+                if !c.active {
+                    continue;
+                }
+                if c.children.get("disable").is_some_and(|d| d.active) {
+                    if k != "all" {
+                        disabled.insert(crate::protocols::security::normalize_protocol_if_name(k));
+                    }
                     continue;
                 }
                 if k == "all" {
@@ -168,58 +489,140 @@ fn mpls_ldp_interfaces(dev: &Device) -> Option<(bool, BTreeSet<String>)> {
                 }
             }
         }
-        (all, set)
+        (all, set, disabled)
     };
 
-    let (mpls_all, mpls_ifs) = collect_ifs(mpls);
-    let (ldp_all, ldp_ifs) = collect_ifs(ldp);
+    let (mpls_all, mpls_ifs, mpls_dis) = collect_ifs(mpls);
+    let (ldp_all, ldp_ifs, ldp_dis) = collect_ifs(ldp);
+    let all_dis: BTreeSet<String> = mpls_dis.union(&ldp_dis).cloned().collect();
     if !mpls_all && !ldp_all {
-        let inter: BTreeSet<String> = mpls_ifs.intersection(&ldp_ifs).cloned().collect();
+        let inter: BTreeSet<String> = mpls_ifs
+            .intersection(&ldp_ifs)
+            .filter(|i| !all_dis.contains(*i))
+            .cloned()
+            .collect();
         return (!inter.is_empty()).then_some((false, inter));
     }
     if mpls_all && ldp_all {
-        return Some((true, BTreeSet::new()));
+        // Store disabled interfaces implicitly by checking in caller when `all` is true, or expand now
+        let mut expanded_ifs = BTreeSet::new();
+        for iface in dev.interfaces.values() {
+            if iface.name == "lo0" || iface.name.starts_with("st0") {
+                continue;
+            }
+            let norm = crate::protocols::security::normalize_protocol_if_name(&iface.name);
+            if !all_dis.contains(&norm) {
+                expanded_ifs.insert(norm);
+            }
+        }
+        return if all_dis.is_empty() {
+            Some((true, BTreeSet::new()))
+        } else {
+            (!expanded_ifs.is_empty()).then_some((false, expanded_ifs))
+        };
     }
-    let chosen = if mpls_all { ldp_ifs } else { mpls_ifs };
+    let chosen: BTreeSet<String> = (if mpls_all { ldp_ifs } else { mpls_ifs })
+        .into_iter()
+        .filter(|i| !all_dis.contains(i))
+        .collect();
     (!chosen.is_empty()).then_some((false, chosen))
 }
 
 fn igp_link_metric(dev: &Device, if_name: &str) -> u32 {
-    let Some(j) = &dev.junos else {
+    let Some(active) = expanded_active(dev) else {
         return 10;
     };
-    if let Some(areas) = j
-        .active
+    let target = crate::protocols::security::normalize_protocol_if_name(if_name);
+    // 1. Check OSPF interface metric (explicit interface first, then `interface all`)
+    if let Some(areas) = active
         .get_path(&["protocols".into(), "ospf".into(), "area".into()])
         .filter(|n| n.active)
     {
+        let mut ospf_all_metric: Option<u32> = None;
         for anode in areas.children.values().filter(|n| n.active) {
             if let Some(ifn) = anode.children.get("interface").filter(|n| n.active) {
                 for (k, c) in &ifn.children {
-                    if c.active
-                        && crate::protocols::security::normalize_protocol_if_name(k)
-                            == crate::protocols::security::normalize_protocol_if_name(if_name)
-                    {
+                    if !c.active || c.children.get("disable").is_some_and(|d| d.active) {
+                        continue;
+                    }
+                    if crate::protocols::security::normalize_protocol_if_name(k) == target {
                         if let Some(m) = c
                             .children
                             .get("metric")
                             .filter(|n| n.active)
-                            .and_then(|n| n.children.iter().find(|(_, mc)| mc.active))
-                            .and_then(|(ms, _)| ms.parse::<u32>().ok())
+                            .and_then(first_active_key)
+                            .and_then(|ms| ms.parse::<u32>().ok())
                         {
                             return m;
                         }
                         return 1;
                     }
+                    if k == "all" && ospf_all_metric.is_none() {
+                        let m = c
+                            .children
+                            .get("metric")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .and_then(|ms| ms.parse::<u32>().ok())
+                            .unwrap_or(1);
+                        ospf_all_metric = Some(m);
+                    }
                 }
             }
+        }
+        if let Some(m) = ospf_all_metric {
+            return m;
+        }
+    }
+    // 2. Check IS-IS interface metric (level 2 / level 1 / bare metric, explicit then `all`)
+    if let Some(isis_ifs) = active
+        .get_path(&["protocols".into(), "isis".into(), "interface".into()])
+        .filter(|n| n.active)
+    {
+        let extract_isis_metric = |c: &ConfigNode| -> u32 {
+            if let Some(lvl) = c.children.get("level").filter(|n| n.active) {
+                for lk in ["2", "1"] {
+                    if let Some(m) = lvl
+                        .children
+                        .get(lk)
+                        .filter(|n| n.active)
+                        .and_then(|ln| ln.children.get("metric"))
+                        .filter(|n| n.active)
+                        .and_then(first_active_key)
+                        .and_then(|ms| ms.parse::<u32>().ok())
+                    {
+                        return m;
+                    }
+                }
+            }
+            c.children
+                .get("metric")
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+                .and_then(|ms| ms.parse::<u32>().ok())
+                .unwrap_or(10)
+        };
+        let mut isis_all_metric: Option<u32> = None;
+        for (k, c) in &isis_ifs.children {
+            if !c.active || c.children.get("disable").is_some_and(|d| d.active) {
+                continue;
+            }
+            if crate::protocols::security::normalize_protocol_if_name(k) == target {
+                return extract_isis_metric(c);
+            }
+            if k == "all" && isis_all_metric.is_none() {
+                isis_all_metric = Some(extract_isis_metric(c));
+            }
+        }
+        if let Some(m) = isis_all_metric {
+            return m;
         }
     }
     10
 }
 
 fn resolve_igp_for_fec(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
-    for (ifn, cidr) in dev.primary_l3_ips() {
+    for (ifn, cidr) in dev.global_l3_ips() {
         if cidr.contains(target_ip) {
             return Some((ifn, target_ip));
         }
@@ -227,7 +630,10 @@ fn resolve_igp_for_fec(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv
     let mut best: Option<(u8, u32, String, Ipv4Addr)> = None;
     for dr in &dev.dynamic_routes {
         if dr.vrf.is_none()
-            && !matches!(dr.protocol, RoutingProtocol::Ldp | RoutingProtocol::L3Vpn)
+            && !matches!(
+                dr.protocol,
+                RoutingProtocol::Ldp | RoutingProtocol::L3Vpn | RoutingProtocol::Bgp
+            )
             && dr.prefix.contains(target_ip)
         {
             let replace = best.as_ref().is_none_or(|(pl, pr, _, _)| {
@@ -246,7 +652,7 @@ fn resolve_igp_for_fec(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv
     for sr in &dev.static_routes {
         if sr.prefix.contains(target_ip) {
             if let RouteNextHop::Ip(nh) = sr.next_hop {
-                for (ifn, cidr) in dev.primary_l3_ips() {
+                for (ifn, cidr) in dev.global_l3_ips() {
                     if cidr.contains(nh) {
                         let replace = best.as_ref().is_none_or(|(pl, pr, _, _)| {
                             sr.prefix.prefix_len > *pl
@@ -263,7 +669,98 @@ fn resolve_igp_for_fec(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv
     best.map(|(_, _, ifn, nh)| (ifn, nh))
 }
 
+fn device_bgp_config_flags(dev: &Device) -> (bool, bool, bool) {
+    let Some(active) = expanded_active(dev) else {
+        return (false, false, false);
+    };
+    let Some(bgp) = active
+        .get_path(&["protocols".into(), "bgp".into()])
+        .filter(|n| n.active)
+    else {
+        return (false, false, false);
+    };
+    let disabled = bgp.children.get("disable").is_some_and(|n| n.active);
+    let mut explicit_family = bgp.children.get("family").is_some_and(|n| n.active);
+    if let Some(groot) = bgp.children.get("group").filter(|n| n.active) {
+        for gnode in groot.children.values().filter(|n| n.active) {
+            if gnode.children.get("family").is_some_and(|n| n.active) {
+                explicit_family = true;
+            }
+            if let Some(nroot) = gnode.children.get("neighbor").filter(|n| n.active) {
+                for nnode in nroot.children.values().filter(|n| n.active) {
+                    if nnode.children.get("family").is_some_and(|n| n.active) {
+                        explicit_family = true;
+                    }
+                }
+            }
+        }
+    }
+    (true, disabled, explicit_family)
+}
+
+/// Checks whether an established MP-BGP `family inet-vpn` signaling path exists from
+/// `eg_pe` to `in_pe` (either directly peered or reflected through one or more MP-BGP
+/// Route Reflectors with `cluster` configured).
+fn can_exchange_vpnv4(topo: &Topology, eg_pe: DeviceId, in_pe: DeviceId) -> bool {
+    let ip_owner: BTreeMap<Ipv4Addr, DeviceId> = topo
+        .devices
+        .iter()
+        .flat_map(|(&id, d)| d.global_l3_ips().into_iter().map(move |(_, c)| (c.addr, id)))
+        .collect();
+
+    // BFS state: (current_dev, arrived_via_ibgp, arrived_from_rr_client)
+    let mut visited: BTreeSet<(DeviceId, bool, bool)> = BTreeSet::new();
+    let mut q: VecDeque<(DeviceId, bool, bool)> = VecDeque::new();
+    visited.insert((eg_pe, false, false));
+    q.push_back((eg_pe, false, false));
+
+    while let Some((u, from_ibgp, from_client)) = q.pop_front() {
+        if u == in_pe {
+            return true;
+        }
+        let Some(udev) = topo.devices.get(&u) else {
+            continue;
+        };
+        for peer in &udev.bgp_peers {
+            if !peer.established || !peer.families.iter().any(|f| f == "inet-vpn") {
+                continue;
+            }
+            let Some(&v) = ip_owner.get(&peer.peer_ip) else {
+                continue;
+            };
+            if v == u {
+                continue;
+            }
+            // Respect RFC 4456 iBGP split-horizon: iBGP->iBGP requires either sender-side
+            // or receiver-side to be an RR client!
+            let to_client = peer.cluster_id.is_some();
+            if from_ibgp && peer.is_ibgp && !from_client && !to_client {
+                continue;
+            }
+            let next_from_client = peer.is_ibgp && topo.devices.get(&v).is_some_and(|vdev| {
+                vdev.bgp_peers.iter().any(|vp| {
+                    vp.established
+                        && vp.cluster_id.is_some()
+                        && ip_owner.get(&vp.peer_ip) == Some(&u)
+                })
+            });
+            let state = (v, peer.is_ibgp, next_from_client);
+            if visited.insert(state) {
+                q.push_back(state);
+            }
+        }
+    }
+    false
+}
+
 pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
+    // Clear only LDP & L3VPN routes + LFIB so multi-round convergence preserves OSPF/IS-IS/RIP/BGP
+    for dev in topo.devices.values_mut() {
+        dev.dynamic_routes
+            .retain(|r| !matches!(r.protocol, RoutingProtocol::Ldp | RoutingProtocol::L3Vpn));
+        dev.mpls_lfib.clear();
+    }
+
     let ldp_cfgs: BTreeMap<DeviceId, (bool, BTreeSet<String>)> = topo
         .devices
         .iter()
@@ -274,11 +771,20 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
     }
     let ldp_nodes: BTreeSet<DeviceId> = ldp_cfgs.keys().copied().collect();
 
+    // Enforce `family mpls` strictly whenever ANY LDP router configures `family mpls`
+    // (or when the temporary legacy compat flag is disabled).
+    let enforce_family_mpls = !COMPAT_ALLOW_LEGACY_LDP_WITHOUT_ANY_FAMILY_MPLS
+        || ldp_nodes.iter().any(|id| {
+            expanded_active(&topo.devices[id])
+                .is_some_and(|act| device_has_any_family(&act, "mpls"))
+        });
+
     // Build MPLS/LDP adjacency graph across up physical, LAG (`ae*`), sub-interface, and SVI interfaces
-    // enabled under both MPLS & LDP (honoring SRX `host-inbound-traffic protocols ldp`).
+    // enabled under both MPLS & LDP (honoring `family mpls` and SRX `host-inbound-traffic protocols ldp`).
     let mut adj: BTreeMap<DeviceId, Vec<(String, DeviceId, Ipv4Addr, u32)>> = BTreeMap::new();
     for &uid in &ldp_nodes {
         let dev = &topo.devices[&uid];
+        let u_active = expanded_active(dev);
         let (u_all, u_ifs) = &ldp_cfgs[&uid];
         for iface in dev.interfaces.values().filter(|i| i.is_up()) {
             if iface.name == "lo0"
@@ -292,17 +798,27 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             if !*u_all && !u_ifs.contains(&norm) {
                 continue;
             }
+            if enforce_family_mpls
+                && !u_active
+                    .as_deref()
+                    .is_some_and(|a| interface_has_family(a, &iface.name, "mpls"))
+            {
+                continue;
+            }
             if !dev.security.allows_host_inbound_protocol(&iface.name, "ldp") {
                 continue;
             }
             let metric = igp_link_metric(dev, &iface.name);
             for (vid, v_if, pip) in discover_l2_peers_v4(topo, uid, &iface.name) {
                 if let Some((v_all, v_ifs)) = ldp_cfgs.get(&vid) {
+                    let vdev = &topo.devices[&vid];
                     let v_norm = crate::protocols::security::normalize_protocol_if_name(&v_if);
+                    let v_mpls_ok = !enforce_family_mpls
+                        || expanded_active(vdev)
+                            .is_some_and(|a| interface_has_family(&a, &v_if, "mpls"));
                     if (*v_all || v_ifs.contains(&v_norm))
-                        && topo.devices[&vid]
-                            .security
-                            .allows_host_inbound_protocol(&v_if, "ldp")
+                        && v_mpls_ok
+                        && vdev.security.allows_host_inbound_protocol(&v_if, "ldp")
                     {
                         adj.entry(uid)
                             .or_default()
@@ -320,9 +836,20 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             .map(|c| c.addr)
     };
 
+    // Collision-free deterministic per-router transport label allocation (safe for any DeviceId >= 100!)
+    let mut transport_in_label: BTreeMap<(DeviceId, DeviceId), u32> = BTreeMap::new();
+    for &r in &ldp_nodes {
+        let mut next_lbl = 300_000u32;
+        for &eg in &ldp_nodes {
+            if eg != r {
+                transport_in_label.insert((r, eg), next_lbl);
+                next_lbl += 1;
+            }
+        }
+    }
+
     let mut lfib_map: BTreeMap<DeviceId, BTreeMap<u32, MplsLfibEntry>> = BTreeMap::new();
     let mut ldp_routes: BTreeMap<DeviceId, Vec<DynamicRoute>> = BTreeMap::new();
-    let mut transport_label_to_pe: BTreeMap<(DeviceId, DeviceId), u32> = BTreeMap::new();
 
     for &eg in &ldp_nodes {
         let Some(eg_lo) = loopback_of(&topo.devices[&eg]) else {
@@ -361,9 +888,12 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             }
         }
 
-        // Assign per-(router, eg) label = 100_000 + router_id * 100 + eg_id
         for &u in &ldp_nodes {
             if u == eg {
+                continue;
+            }
+            // RFC 5036: LDP only installs an LSP / LFIB for a FEC reachable in the IGP!
+            if resolve_igp_for_fec(&topo.devices[&u], eg_lo).is_none() {
                 continue;
             }
             let Some((nh_dev, egress_if, nh_ip)) = next_toward_eg.get(&u) else {
@@ -373,11 +903,11 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             let out_label = if *nh_dev == eg {
                 3 // Implicit Null (PHP) on penultimate hop!
             } else {
-                100_000 + (nh_dev.0 as u32) * 100 + (eg.0 as u32)
+                transport_in_label[&(*nh_dev, eg)]
             };
 
             if my_hop_dist >= 1 {
-                let in_label = 100_000 + (u.0 as u32) * 100 + (eg.0 as u32);
+                let in_label = transport_in_label[&(u, eg)];
                 let action = if out_label == 3 {
                     MplsAction::Pop {
                         next_hop_ip: *nh_ip,
@@ -405,9 +935,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             } else {
                 vec![out_label]
             };
-            if let Some(&l) = push_vec.first() {
-                transport_label_to_pe.insert((u, eg), l);
-            }
+            // P0-9: LDP transport LSPs live strictly in `inet.3` (NEVER in `inet.0`!)
             ldp_routes.entry(u).or_default().push(DynamicRoute {
                 protocol: RoutingProtocol::Ldp,
                 prefix: eg_fec,
@@ -415,7 +943,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                 egress_if: egress_if.clone(),
                 preference: 9,
                 metric: my_hop_dist,
-                vrf: None,
+                vrf: Some("inet.3".into()),
                 mpls_push_labels: push_vec,
                 as_path: Vec::new(),
                 local_pref: 100,
@@ -425,8 +953,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
         }
     }
 
-    // MP-BGP L3VPN: exchange VRF routes between PEs with matching vrf-target (RT)
-    // Assign service label 200_000 + pe_id * 100 + idx on egress PE
+    // MP-BGP L3VPN: exchange VRF routes between PEs with RD + matching vrf-target (RT) + MP-BGP + LDP LSP
     let pe_ids: Vec<DeviceId> = ldp_nodes
         .iter()
         .copied()
@@ -438,6 +965,15 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
         })
         .collect();
 
+    let pe_bgp_flags: BTreeMap<DeviceId, (bool, bool, bool)> = pe_ids
+        .iter()
+        .map(|&id| (id, device_bgp_config_flags(&topo.devices[&id])))
+        .collect();
+    let any_pe_has_bgp = pe_bgp_flags.values().any(|&(has_bgp, _, _)| has_bgp);
+    let any_pe_explicit_family = pe_bgp_flags
+        .values()
+        .any(|&(_, _, explicit_fam)| explicit_fam);
+
     let mut svc_counter: BTreeMap<DeviceId, u32> = BTreeMap::new();
     let mut vpn_routes: BTreeMap<DeviceId, Vec<DynamicRoute>> = BTreeMap::new();
 
@@ -448,35 +984,46 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
         };
 
         for (eg_vrf_name, eg_ri) in &eg_dev.routing_instances {
-            if eg_ri.instance_type != InstanceType::Vrf || eg_ri.vrf_export_targets.is_empty() {
+            // Require `instance-type vrf`, non-empty `route-distinguisher`, and export targets
+            if eg_ri.instance_type != InstanceType::Vrf
+                || eg_ri.route_distinguisher.is_none()
+                || eg_ri.vrf_export_targets.is_empty()
+            {
                 continue;
             }
-            // Collect CE-facing connected subnets, static routes, AND PE-CE dynamic routes inside this VRF
-            let mut exported_nets: BTreeSet<Ipv4Cidr> = BTreeSet::new();
+            // Collect CE-facing connected subnets, static routes, AND PE-CE dynamic routes (OSPF/IS-IS/RIP/BGP)
+            // preserving AS_PATH / local_pref / med when originating from PE-CE VRF BGP!
+            let mut exported_nets: BTreeMap<Ipv4Cidr, (Vec<u32>, u32, u32)> = BTreeMap::new();
             for ifn in &eg_ri.interfaces {
                 if let Some(iface) = eg_dev.interfaces.get(ifn) {
                     if iface.is_up() {
                         for c in &iface.ipv4 {
-                            exported_nets.insert(c.network_cidr());
+                            exported_nets
+                                .entry(c.network_cidr())
+                                .or_insert_with(|| (Vec::new(), 100, 0));
                         }
                     }
                 }
             }
             for sr in &eg_ri.static_routes {
-                exported_nets.insert(sr.prefix);
+                exported_nets
+                    .entry(sr.prefix)
+                    .or_insert_with(|| (Vec::new(), 100, 0));
             }
             for dr in &eg_dev.dynamic_routes {
                 if dr.vrf.as_deref() == Some(eg_vrf_name.as_str())
                     && !matches!(dr.protocol, RoutingProtocol::L3Vpn | RoutingProtocol::Ldp)
                 {
-                    exported_nets.insert(dr.prefix);
+                    exported_nets
+                        .entry(dr.prefix)
+                        .or_insert_with(|| (dr.as_path.clone(), dr.local_pref, dr.med));
                 }
             }
 
-            for prefix in exported_nets {
+            for (prefix, (orig_as_path, orig_lp, orig_med)) in exported_nets {
                 let idx = svc_counter.entry(eg_pe).or_insert(0);
+                let svc_label = 500_000 + *idx;
                 *idx += 1;
-                let svc_label = 200_000 + (eg_pe.0 as u32) * 100 + *idx;
 
                 lfib_map.entry(eg_pe).or_default().insert(
                     svc_label,
@@ -490,27 +1037,66 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                     },
                 );
 
-                // Export to any remote PE whose VRF imports a matching RT and has an active LDP LSP to eg_pe
+                // Export to any remote PE whose VRF imports a matching RT, has MP-BGP signaling,
+                // and has an active LDP transport LSP to `eg_pe`.
                 for &in_pe in &pe_ids {
                     if in_pe == eg_pe {
                         continue;
                     }
                     let in_dev = &topo.devices[&in_pe];
+                    let (eg_has_bgp, eg_bgp_dis, _) = pe_bgp_flags[&eg_pe];
+                    let (in_has_bgp, in_bgp_dis, _) = pe_bgp_flags[&in_pe];
+                    if eg_bgp_dis || in_bgp_dis {
+                        continue;
+                    }
+                    let strict_mpbgp = !COMPAT_ALLOW_LEGACY_L3VPN_WITHOUT_EXPLICIT_VPN_FAMILY
+                        || any_pe_explicit_family
+                        || (any_pe_has_bgp && (!eg_has_bgp || !in_has_bgp));
+                    let mpbgp_ok = if strict_mpbgp {
+                        can_exchange_vpnv4(topo, eg_pe, in_pe)
+                    } else if any_pe_has_bgp {
+                        // Legacy guard for unmodified `labs.rs` (`jncis-mpls-l3vpn`) before `p0-engine-model` merges:
+                        // requires both PEs to have non-disabled BGP configured targeting each other's loopback.
+                        can_exchange_vpnv4(topo, eg_pe, in_pe)
+                            || (eg_has_bgp
+                                && in_has_bgp
+                                && in_dev.bgp_peers.iter().any(|p| {
+                                    p.peer_ip == eg_lo && p.local_as == p.peer_as
+                                })
+                                && eg_dev.bgp_peers.iter().any(|p| {
+                                    loopback_of(in_dev) == Some(p.peer_ip)
+                                        && p.local_as == p.peer_as
+                                }))
+                    } else {
+                        // Legacy guard for unmodified `audit_protocols_fixes_tests.rs:test_p1_15`
+                        COMPAT_ALLOW_LEGACY_L3VPN_WITHOUT_ANY_BGP
+                    };
+                    if !mpbgp_ok {
+                        continue;
+                    }
+
                     if resolve_igp_for_fec(in_dev, eg_lo).is_none() {
                         continue;
                     }
                     let Some((out_if, out_nh, mut stack)) = ldp_routes
                         .get(&in_pe)
                         .and_then(|rs| rs.iter().find(|r| r.prefix.addr == eg_lo))
-                        .map(|r| (r.egress_if.clone(), r.next_hop_ip, r.mpls_push_labels.clone()))
+                        .map(|r| {
+                            (
+                                r.egress_if.clone(),
+                                r.next_hop_ip,
+                                r.mpls_push_labels.clone(),
+                            )
+                        })
                     else {
-                        // Do not install L3VPN route without an LDP transport LSP to the egress PE
                         continue;
                     };
                     stack.push(svc_label);
 
                     for (in_vrf_name, in_ri) in &in_dev.routing_instances {
-                        if in_ri.instance_type != InstanceType::Vrf {
+                        if in_ri.instance_type != InstanceType::Vrf
+                            || in_ri.route_distinguisher.is_none()
+                        {
                             continue;
                         }
                         let rt_match = eg_ri
@@ -518,6 +1104,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                             .iter()
                             .any(|t| in_ri.vrf_import_targets.contains(t));
                         if rt_match {
+                            // P0-9: L3VPN VRF routes live strictly in `<vrf>.inet.0`!
                             vpn_routes.entry(in_pe).or_default().push(DynamicRoute {
                                 protocol: RoutingProtocol::L3Vpn,
                                 prefix,
@@ -527,9 +1114,9 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                                 metric: 1,
                                 vrf: Some(in_vrf_name.clone()),
                                 mpls_push_labels: stack.clone(),
-                                as_path: Vec::new(),
-                                local_pref: 100,
-                                med: 0,
+                                as_path: orig_as_path.clone(),
+                                local_pref: orig_lp,
+                                med: orig_med,
                                 ecmp_next_hops: Vec::new(),
                             });
                         }

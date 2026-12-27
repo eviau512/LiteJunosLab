@@ -1084,6 +1084,11 @@ fn test_p1_14_rip_disable_host_inbound_export_policy_and_long_chain() {
         if i == 10 {
             cmds.push("set interfaces lo0 unit 0 family inet address 192.168.99.1/24".to_string());
         }
+        cmds.push("set policy-options policy-statement RIP-EXP term direct from protocol direct".to_string());
+        cmds.push("set policy-options policy-statement RIP-EXP term direct then accept".to_string());
+        cmds.push("set policy-options policy-statement RIP-EXP term rip from protocol rip".to_string());
+        cmds.push("set policy-options policy-statement RIP-EXP term rip then accept".to_string());
+        cmds.push("set protocols rip group g1 export RIP-EXP".to_string());
         let refs: Vec<&str> = cmds.iter().map(String::as_str).collect();
         cfg_commit(&mut topo, &mut engine, r, &refs);
     }

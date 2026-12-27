@@ -462,10 +462,10 @@ fn test_validate_active_semantics_comprehensive() {
         ("routing-options static route 10.0.0.0/24 preference 300", false),
         ("routing-options static route 10.0.0.0/24 qualified-next-hop 1.1.1.1 preference 300", false),
         ("routing-options rib inet6.0 static route 2001:db8::/32 qualified-next-hop bogus_v6", false),
-        // VRRP gid / priority / virtual-address
-        ("interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 vrrp-group 0 virtual-address 10.0.0.254", false),
+        // VRRP gid / priority / virtual-address (Junos allows vrrp-group 0..=255, priority 1..=255)
+        ("interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 vrrp-group 256 virtual-address 10.0.0.254", false),
         ("interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 vrrp-group 1 priority 0", false),
-        ("interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 vrrp-group 1 priority 255", false),
+        ("interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 vrrp-group 1 priority 256", false),
         ("interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 vrrp-group 1 virtual-address not_an_ip", false),
         // device-count & ae bounds & 802.3ad
         ("chassis aggregated-devices ethernet device-count 0", true),
@@ -494,9 +494,15 @@ fn test_validate_active_semantics_comprehensive() {
         );
     }
 
-    // Valid MTU boundary values
+    // Valid MTU and VRRP boundary values (vrrp-group 0, priority 255)
     let mut ok = ConfigNode::new();
     ok.set(&toks("interfaces ge-0/0/0 mtu 256"));
     ok.set(&toks("interfaces ge-0/0/1 mtu 9216"));
+    ok.set(&toks(
+        "interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 vrrp-group 0 virtual-address 10.0.0.254",
+    ));
+    ok.set(&toks(
+        "interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 vrrp-group 0 priority 255",
+    ));
     assert!(JunosConfigState::validate_node(&ok, SwitchOsMode::Els, false).is_ok());
 }

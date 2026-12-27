@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Instant;
 
 use crate::host::{
     evaluate_ipv4_firewall, evaluate_ipv6_firewall, DnsRecord, FirewallAction, FirewallProto,
@@ -11,21 +12,26 @@ use crate::model::{
     StaticRoute, SwitchPortMode, Topology,
 };
 use crate::packet::{
-    ArpOp, ArpPacket, DhcpOp, DhcpPacket, DnsOp, DnsPacket, Dot1QTag, EthernetFrame, IcmpPacket,
-    Ipv4Packet, Ipv6Packet, L2Payload, L3Payload, MplsLabel, ServiceProto, ETHERTYPE_ARP,
-    ETHERTYPE_EAPOL, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_LLDP, ETHERTYPE_MPLS,
+    ArpOp, ArpPacket, DhcpOp, DhcpPacket, DnsOp, DnsPacket, Dot1QTag, EmbeddedFlowV4,
+    EmbeddedFlowV6, EspHeader, EthernetFrame, IcmpPacket, Ipv4Packet, Ipv6Packet, L2Payload,
+    L3Payload, MplsLabel, ServiceProto, TcpFlags, ETHERTYPE_ARP, ETHERTYPE_EAPOL, ETHERTYPE_IPV4,
+    ETHERTYPE_IPV6, ETHERTYPE_LLDP, ETHERTYPE_MPLS,
 };
-use crate::protocols::firewall_policy::{evaluate_junos_firewall_v4, evaluate_junos_firewall_v6};
-use crate::protocols::security::{
-    protocol_label, zone_if_matches, SecurityPolicyAction,
+use crate::protocols::firewall_policy::{
+    evaluate_junos_firewall_v4_detailed, evaluate_junos_firewall_v6_detailed, FirewallEvalContext,
+    FirewallEvalResult,
 };
+use crate::protocols::security::{protocol_label, zone_if_matches, SecurityPolicyAction};
 use crate::protocols::services::{
-    apply_destination_nat, apply_destination_static_nat, apply_source_nat_with_zones,
+    apply_destination_static_nat_in_ri, evaluate_destination_nat_detailed,
+    evaluate_source_nat_detailed, NatLookupResult,
 };
 use crate::protocols::types::{
-    FirewallActionKind, FirewallMatchProto, JunosDhcpLease, LldpNeighbor, MplsAction, NatKind,
-    RouteNextHopV6, RoutingProtocol, StpState,
+    FirewallActionKind, FirewallFilter, FirewallMatchProto, JunosDhcpLease, LldpNeighbor,
+    MplsAction, NatKind, RouteNextHopV6, RoutingProtocol, StaticRouteV6, StpState,
 };
+
+pub const MAX_TRACE_LOG_ENTRIES: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SimMode {
@@ -71,6 +77,16 @@ struct PendingIpPacket {
     mpls_labels: Vec<MplsLabel>,
     ip_packet: Ipv4Packet,
     l3_data_bytes: Option<u16>,
+    icmp_embedded: Option<EmbeddedFlowV4>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingIpv6Packet {
+    egress_if: String,
+    egress_vlan: Option<u16>,
+    ip_packet: Ipv6Packet,
+    l3_data_bytes: Option<u16>,
+    icmp_embedded: Option<EmbeddedFlowV6>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,12 +183,22 @@ pub struct SimEngine {
     next_frame_id: u64,
     next_trace_id: u64,
     queue: VecDeque<QueuedDelivery>,
-    pending_arp: BTreeMap<(DeviceId, Ipv4Addr), Vec<PendingIpPacket>>,
+    pending_arp: BTreeMap<(DeviceId, String, Ipv4Addr), Vec<PendingIpPacket>>,
+    pending_ndp: BTreeMap<(DeviceId, String, Ipv6Addr), Vec<PendingIpv6Packet>>,
     local_originated_flows: BTreeMap<(DeviceId, Ipv4Addr, Ipv4Addr, u8, u16, u16), usize>,
+    /// Tracks PAT source port / ICMP ID mapping per SRX flow session:
+    /// `(dev_id, session_id) -> (orig_nat_src_port, translated_nat_src_port)`.
+    /// Integrator glue: once `p0-security-nat` adds `SecurityFlowSession.nat_src_port`,
+    /// this can be mirrored directly onto `SecurityFlowSession.nat_src_port`.
+    session_pat_ports: BTreeMap<(DeviceId, u64), (u16, u16)>,
+    screen_window_start: BTreeMap<(DeviceId, String), Instant>,
+    screen_window_elapsed: BTreeMap<(DeviceId, String), f32>,
+    policer_usage: BTreeMap<(DeviceId, String), (Instant, u64)>,
+    esp_seq_counter: u32,
     pub trace_log: Vec<PacketTraceRecord>,
     pub active_animations: Vec<InFlightPacket>,
-    captured_icmp_replies: Vec<(DeviceId, u16, u16, Ipv4Addr, IcmpPacket)>,
-    captured_icmpv6_replies: Vec<(DeviceId, Ipv6Addr, IcmpPacket)>,
+    captured_icmp_replies: Vec<(DeviceId, u16, u16, Ipv4Addr, u8, IcmpPacket)>,
+    captured_icmpv6_replies: Vec<(DeviceId, Ipv6Addr, u8, IcmpPacket)>,
     captured_http_replies: Vec<(DeviceId, Ipv4Addr, u16)>,
     captured_dhcp_replies: Vec<(DeviceId, Ipv4Addr, DhcpPacket)>,
     captured_dns_replies: Vec<(DeviceId, DnsPacket)>,
@@ -197,7 +223,13 @@ impl SimEngine {
             next_trace_id: 1,
             queue: VecDeque::new(),
             pending_arp: BTreeMap::new(),
+            pending_ndp: BTreeMap::new(),
             local_originated_flows: BTreeMap::new(),
+            session_pat_ports: BTreeMap::new(),
+            screen_window_start: BTreeMap::new(),
+            screen_window_elapsed: BTreeMap::new(),
+            policer_usage: BTreeMap::new(),
+            esp_seq_counter: 0,
             trace_log: Vec::new(),
             active_animations: Vec::new(),
             captured_icmp_replies: Vec::new(),
@@ -217,7 +249,11 @@ impl SimEngine {
         self.active_animations.clear();
         self.queue.clear();
         self.pending_arp.clear();
+        self.pending_ndp.clear();
         self.local_originated_flows.clear();
+        self.screen_window_start.clear();
+        self.screen_window_elapsed.clear();
+        self.policer_usage.clear();
         self.captured_icmp_replies.clear();
         self.captured_icmpv6_replies.clear();
         self.captured_http_replies.clear();
@@ -227,6 +263,33 @@ impl SimEngine {
         self.captured_ndp_ra.clear();
         self.captured_capwap.clear();
         self.captured_eapol.clear();
+    }
+
+    /// Advances SRX Screen per-second flood rate windows by `elapsed_secs`,
+    /// resetting zone flood counters whenever a 1-second window rolls over.
+    pub fn tick_screen_counters(&mut self, topo: &mut Topology, elapsed_secs: f32) {
+        if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+            return;
+        }
+        let now = Instant::now();
+        for (&dev_id, dev) in topo.devices.iter_mut() {
+            if dev.security.zones.is_empty() {
+                continue;
+            }
+            let zone_names: Vec<String> = dev.security.zones.keys().cloned().collect();
+            for zname in zone_names {
+                let key = (dev_id, zname.clone());
+                let acc = self.screen_window_elapsed.entry(key.clone()).or_insert(0.0);
+                *acc += elapsed_secs;
+                if *acc >= 1.0 {
+                    *acc = 0.0;
+                    self.screen_window_start.insert(key, now);
+                    dev.security.screen_icmp_hits.remove(&zname);
+                    dev.security.screen_udp_hits.remove(&zname);
+                    dev.security.screen_syn_hits.remove(&zname);
+                }
+            }
+        }
     }
 
     pub fn has_pending_events(&self) -> bool {
@@ -266,16 +329,16 @@ impl SimEngine {
             .get(&dst_dev)
             .and_then(|d| d.primary_l3_ips().into_iter().next().map(|(_, c)| c.addr))
             .ok_or_else(|| "Destination device has no active IPv4 address".to_string())?;
-        let pkt = Ipv4Packet {
-            src_ip: Ipv4Addr::UNSPECIFIED,
+        let pkt = Ipv4Packet::new(
+            Ipv4Addr::UNSPECIFIED,
             dst_ip,
-            ttl: 64,
-            protocol: 1,
-            payload: L3Payload::Icmp(IcmpPacket::EchoRequest {
+            64,
+            1,
+            L3Payload::Icmp(IcmpPacket::EchoRequest {
                 id: 0x4444,
                 seq: 0,
             }),
-        };
+        );
         self.originate_ip_packet(topo, src_dev, pkt)?;
         if self.mode == SimMode::Realtime {
             self.drain_queue(topo, 256);
@@ -361,8 +424,14 @@ impl SimEngine {
     ) -> PingResult {
         if let Some(sip) = source_ip {
             let owns = topo.devices.get(&src_dev).is_some_and(|d| {
-                d.primary_l3_ips().iter().any(|(_, c)| c.addr == sip)
-                    || d.vrrp_groups.iter().any(|v| v.is_master && v.virtual_ip == sip)
+                d.l3_ips_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip)
+                    || d.vrrp_groups.iter().any(|v| {
+                        v.is_master
+                            && v.virtual_ip == sip
+                            && d.interfaces
+                                .get(&v.interface)
+                                .is_some_and(|i| i.routing_instance.as_deref() == vrf)
+                    })
             });
             if !owns {
                 return PingResult {
@@ -374,18 +443,22 @@ impl SimEngine {
             }
         }
         let pkt_src = source_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let payload_size = data_bytes.unwrap_or(56);
+        let reply_bytes = payload_size.saturating_add(8);
 
         if self.mode == SimMode::Simulation {
-            let pkt = Ipv4Packet {
-                src_ip: pkt_src,
+            let pkt = Ipv4Packet::new(
+                pkt_src,
                 dst_ip,
-                ttl: ttl.max(1),
-                protocol: 1,
-                payload: L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x1000, seq: 0 }),
-            };
-            let lines = match self.originate_ip_packet_in_vrf_with_size(topo, src_dev, vrf, pkt, data_bytes) {
+                ttl.max(1),
+                1,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x1000, seq: 0 }),
+            );
+            let lines = match self.originate_ip_packet_in_vrf_with_size(
+                topo, src_dev, vrf, pkt, data_bytes,
+            ) {
                 Ok(()) => vec![
-                    format!("PING {dst_ip}: 56 data bytes"),
+                    format!("PING {dst_ip}: {payload_size} data bytes"),
                     format!(
                         "[Simulation Mode] Queued initial packet to {dst_ip} ({} event(s) pending).",
                         self.queue.len()
@@ -402,42 +475,48 @@ impl SimEngine {
             };
         }
 
-        let mut lines = vec![format!("PING {dst_ip}: 56 data bytes")];
+        let mut lines = vec![format!("PING {dst_ip}: {payload_size} data bytes")];
         let mut received = 0u16;
 
         for seq in 0..count {
             self.captured_icmp_replies.clear();
             let icmp_id = 0x1000;
-            let pkt = Ipv4Packet {
-                src_ip: pkt_src,
+            let pkt = Ipv4Packet::new(
+                pkt_src,
                 dst_ip,
-                ttl: ttl.max(1),
-                protocol: 1,
-                payload: L3Payload::Icmp(IcmpPacket::EchoRequest { id: icmp_id, seq }),
-            };
-            if let Err(err) = self.originate_ip_packet_in_vrf_with_size(topo, src_dev, vrf, pkt, data_bytes) {
+                ttl.max(1),
+                1,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: icmp_id, seq }),
+            );
+            if let Err(err) =
+                self.originate_ip_packet_in_vrf_with_size(topo, src_dev, vrf, pkt, data_bytes)
+            {
                 lines.push(format!("ping: sendto: {err}"));
                 continue;
             }
             self.drain_queue(topo, 256);
 
-            let got_reply = self.captured_icmp_replies.iter().find(|(d, _, _, _, p)| {
-                *d == src_dev
-                    && matches!(
-                        p,
-                        IcmpPacket::EchoReply {
-                            id,
-                            seq: s
-                        } if *id == icmp_id && *s == seq
-                    )
-            });
-            if got_reply.is_some() {
+            let got_reply = self
+                .captured_icmp_replies
+                .iter()
+                .find(|(d, _, _, _, _, p)| {
+                    *d == src_dev
+                        && matches!(
+                            p,
+                            IcmpPacket::EchoReply {
+                                id,
+                                seq: s
+                            } if *id == icmp_id && *s == seq
+                        )
+                })
+                .map(|(_, _, _, _, r_ttl, _)| *r_ttl);
+            if let Some(reply_ttl) = got_reply {
                 received += 1;
                 lines.push(format!(
-                    "64 bytes from {dst_ip}: icmp_seq={seq} ttl=64 time=1.2 ms"
+                    "{reply_bytes} bytes from {dst_ip}: icmp_seq={seq} ttl={reply_ttl} time=1.2 ms"
                 ));
-            } else if let Some((_, _, _, responder, err_icmp)) =
-                self.captured_icmp_replies.iter().find(|(d, _, _, _, p)| {
+            } else if let Some((_, _, _, responder, _, err_icmp)) =
+                self.captured_icmp_replies.iter().find(|(d, _, _, _, _, p)| {
                     *d == src_dev
                         && matches!(
                             p,
@@ -509,11 +588,28 @@ impl SimEngine {
         source_ip: Option<Ipv6Addr>,
         data_bytes: Option<u16>,
     ) -> PingResultV6 {
+        self.run_ping_v6_in_vrf_with_all_options(
+            topo, src_dev, dst_ip, count, hop_limit, None, source_ip, data_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ping_v6_in_vrf_with_all_options(
+        &mut self,
+        topo: &mut Topology,
+        src_dev: DeviceId,
+        dst_ip: Ipv6Addr,
+        count: u16,
+        hop_limit: u8,
+        vrf: Option<&str>,
+        source_ip: Option<Ipv6Addr>,
+        data_bytes: Option<u16>,
+    ) -> PingResultV6 {
         if let Some(sip) = source_ip {
             let owns = topo
                 .devices
                 .get(&src_dev)
-                .is_some_and(|d| d.primary_l3_ipv6s().iter().any(|(_, c)| c.addr == sip));
+                .is_some_and(|d| d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip));
             if !owns {
                 return PingResultV6 {
                     target: dst_ip,
@@ -524,18 +620,22 @@ impl SimEngine {
             }
         }
         let pkt_src = source_ip.unwrap_or(Ipv6Addr::UNSPECIFIED);
+        let payload_size = data_bytes.unwrap_or(32);
+        let reply_bytes = data_bytes.map(|s| s.saturating_add(8)).unwrap_or(64);
 
         if self.mode == SimMode::Simulation {
-            let pkt = Ipv6Packet {
-                src_ip: pkt_src,
+            let pkt = Ipv6Packet::new(
+                pkt_src,
                 dst_ip,
-                hop_limit: hop_limit.max(1),
-                next_header: 58,
-                payload: L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x1600, seq: 0 }),
-            };
-            let lines = match self.originate_ipv6_packet_with_size(topo, src_dev, pkt, data_bytes) {
+                hop_limit.max(1),
+                58,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x1600, seq: 0 }),
+            );
+            let lines = match self.originate_ipv6_packet_in_vrf_with_size(
+                topo, src_dev, vrf, pkt, data_bytes,
+            ) {
                 Ok(()) => vec![
-                    format!("Pinging {dst_ip} with 32 bytes of data:"),
+                    format!("Pinging {dst_ip} with {payload_size} bytes of data:"),
                     format!(
                         "[Simulation Mode] Queued IPv6 Echo Request to {dst_ip} ({} event(s) pending).",
                         self.queue.len()
@@ -552,33 +652,39 @@ impl SimEngine {
             };
         }
 
-        let mut lines = vec![format!("Pinging {dst_ip} with 32 bytes of data:")];
+        let mut lines = vec![format!("Pinging {dst_ip} with {payload_size} bytes of data:")];
         let mut received = 0u16;
-        self.captured_icmpv6_replies.clear();
 
         for seq in 0..count {
+            self.captured_icmpv6_replies.clear();
             let icmp_id = 0x1600;
-            let pkt = Ipv6Packet {
-                src_ip: pkt_src,
+            let pkt = Ipv6Packet::new(
+                pkt_src,
                 dst_ip,
-                hop_limit: hop_limit.max(1),
-                next_header: 58,
-                payload: L3Payload::Icmp(IcmpPacket::EchoRequest { id: icmp_id, seq }),
-            };
-            if let Err(err) = self.originate_ipv6_packet_with_size(topo, src_dev, pkt, data_bytes) {
+                hop_limit.max(1),
+                58,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: icmp_id, seq }),
+            );
+            if let Err(err) =
+                self.originate_ipv6_packet_in_vrf_with_size(topo, src_dev, vrf, pkt, data_bytes)
+            {
                 lines.push(format!("PING: transmit failed: {err}"));
                 continue;
             }
             self.drain_queue(topo, 256);
 
-            let got_reply = self.captured_icmpv6_replies.iter().find(|(d, _, p)| {
-                *d == src_dev
-                    && matches!(p, IcmpPacket::EchoReply { id, seq: s } if *id == icmp_id && *s == seq)
-            });
-            if got_reply.is_some() {
+            let got_reply = self
+                .captured_icmpv6_replies
+                .iter()
+                .find(|(d, _, _, p)| {
+                    *d == src_dev
+                        && matches!(p, IcmpPacket::EchoReply { id, seq: s } if *id == icmp_id && *s == seq)
+                })
+                .map(|(_, _, hlim, _)| *hlim);
+            if let Some(reply_hlim) = got_reply {
                 received += 1;
                 lines.push(format!(
-                    "64 bytes from {dst_ip}: icmp_seq={seq} hlim=64 time=1.2 ms"
+                    "{reply_bytes} bytes from {dst_ip}: icmp_seq={seq} hlim={reply_hlim} time=1.2 ms"
                 ));
             } else {
                 lines.push("Request timed out.".into());
@@ -623,13 +729,13 @@ impl SimEngine {
     ) -> TracerouteResultV6 {
         let pkt_src = source_ip.unwrap_or(Ipv6Addr::UNSPECIFIED);
         if self.mode == SimMode::Simulation {
-            let pkt = Ipv6Packet {
-                src_ip: pkt_src,
+            let pkt = Ipv6Packet::new(
+                pkt_src,
                 dst_ip,
-                hop_limit: 1,
-                next_header: 58,
-                payload: L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x2600, seq: 1 }),
-            };
+                1,
+                58,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x2600, seq: 1 }),
+            );
             let _ = self.originate_ipv6_packet(topo, src_dev, pkt);
             return TracerouteResultV6 {
                 target: dst_ip,
@@ -643,16 +749,16 @@ impl SimEngine {
 
         for ttl in 1..=max_hops {
             self.captured_icmpv6_replies.clear();
-            let pkt = Ipv6Packet {
-                src_ip: pkt_src,
+            let pkt = Ipv6Packet::new(
+                pkt_src,
                 dst_ip,
-                hop_limit: ttl,
-                next_header: 58,
-                payload: L3Payload::Icmp(IcmpPacket::EchoRequest {
+                ttl,
+                58,
+                L3Payload::Icmp(IcmpPacket::EchoRequest {
                     id: 0x2600,
                     seq: ttl as u16,
                 }),
-            };
+            );
             if self.originate_ipv6_packet(topo, src_dev, pkt).is_err() {
                 hops.push(TracerouteHopV6 {
                     ttl,
@@ -662,10 +768,10 @@ impl SimEngine {
                 break;
             }
             self.drain_queue(topo, 256);
-            if let Some((_, responder, icmp)) = self
+            if let Some((_, responder, _, icmp)) = self
                 .captured_icmpv6_replies
                 .iter()
-                .find(|(d, _, _)| *d == src_dev)
+                .find(|(d, _, _, _)| *d == src_dev)
             {
                 let rtt_ms = 1.0 + (ttl as f32) * 0.6;
                 hops.push(TracerouteHopV6 {
@@ -675,6 +781,9 @@ impl SimEngine {
                 });
                 if matches!(icmp, IcmpPacket::EchoReply { .. }) {
                     reached = true;
+                    break;
+                }
+                if matches!(icmp, IcmpPacket::DestUnreachable) {
                     break;
                 }
             } else {
@@ -724,13 +833,13 @@ impl SimEngine {
     ) -> TracerouteResult {
         let pkt_src = source_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
         if self.mode == SimMode::Simulation {
-            let pkt = Ipv4Packet {
-                src_ip: pkt_src,
+            let pkt = Ipv4Packet::new(
+                pkt_src,
                 dst_ip,
-                ttl: 1,
-                protocol: 1,
-                payload: L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x2000, seq: 1 }),
-            };
+                1,
+                1,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x2000, seq: 1 }),
+            );
             let _ = self.originate_ip_packet_in_vrf(topo, src_dev, vrf, pkt);
             return TracerouteResult {
                 target: dst_ip,
@@ -744,16 +853,16 @@ impl SimEngine {
 
         for ttl in 1..=max_hops {
             self.captured_icmp_replies.clear();
-            let pkt = Ipv4Packet {
-                src_ip: pkt_src,
+            let pkt = Ipv4Packet::new(
+                pkt_src,
                 dst_ip,
                 ttl,
-                protocol: 1,
-                payload: L3Payload::Icmp(IcmpPacket::EchoRequest {
+                1,
+                L3Payload::Icmp(IcmpPacket::EchoRequest {
                     id: 0x2000,
                     seq: ttl as u16,
                 }),
-            };
+            );
             if self.originate_ip_packet_in_vrf(topo, src_dev, vrf, pkt).is_err() {
                 hops.push(TracerouteHop {
                     ttl,
@@ -764,8 +873,10 @@ impl SimEngine {
             }
             self.drain_queue(topo, 256);
 
-            if let Some((_, _, _, responder, icmp)) =
-                self.captured_icmp_replies.iter().find(|(d, _, _, _, _)| *d == src_dev)
+            if let Some((_, _, _, responder, _, icmp)) = self
+                .captured_icmp_replies
+                .iter()
+                .find(|(d, _, _, _, _, _)| *d == src_dev)
             {
                 let rtt_ms = 1.0 + (ttl as f32) * 0.6;
                 hops.push(TracerouteHop {
@@ -775,6 +886,9 @@ impl SimEngine {
                 });
                 if matches!(icmp, IcmpPacket::EchoReply { .. }) {
                     reached = true;
+                    break;
+                }
+                if matches!(icmp, IcmpPacket::DestUnreachable) {
                     break;
                 }
             } else {
@@ -803,19 +917,19 @@ impl SimEngine {
     ) -> HttpProbeResult {
         self.captured_http_replies.clear();
 
-        let pkt = Ipv4Packet {
-            src_ip: Ipv4Addr::UNSPECIFIED,
+        let pkt = Ipv4Packet::new(
+            Ipv4Addr::UNSPECIFIED,
             dst_ip,
-            ttl: 64,
-            protocol: 6,
-            payload: L3Payload::HttpProbe {
+            64,
+            6,
+            L3Payload::HttpProbe {
                 src_port: 54321,
                 dst_port: port,
                 is_reply: false,
                 path: path.to_string(),
                 status_code: 0,
             },
-        };
+        );
 
         if let Err(reason) = self.originate_ip_packet(topo, src_dev, pkt) {
             return HttpProbeResult::Unreachable { reason };
@@ -894,12 +1008,12 @@ impl SimEngine {
             MacAddr::BROADCAST,
             None,
             ETHERTYPE_IPV4,
-            L2Payload::Ipv4(Ipv4Packet {
-                src_ip: Ipv4Addr::UNSPECIFIED,
-                dst_ip: Ipv4Addr::BROADCAST,
-                ttl: 64,
-                protocol: 17,
-                payload: L3Payload::Dhcp(DhcpPacket {
+            L2Payload::Ipv4(Ipv4Packet::new(
+                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::BROADCAST,
+                64,
+                17,
+                L3Payload::Dhcp(DhcpPacket {
                     op: DhcpOp::Discover,
                     client_mac,
                     offered_ip: None,
@@ -908,7 +1022,7 @@ impl SimEngine {
                     dns: None,
                     server_ip: None,
                 }),
-            }),
+            )),
         );
         self.enqueue_egress(topo, client_dev, if_name, discover);
         if self.mode == SimMode::Simulation {
@@ -932,7 +1046,7 @@ impl SimEngine {
             .offered_ip
             .ok_or_else(|| "DHCP Offer missing IP".to_string())?;
 
-        // Send DHCP Request -> Ack
+        // Send DHCP Request -> verify DhcpOp::Ack before committing lease
         self.captured_dhcp_replies.clear();
         let req = EthernetFrame::new(
             self.alloc_frame_id(),
@@ -940,12 +1054,12 @@ impl SimEngine {
             MacAddr::BROADCAST,
             None,
             ETHERTYPE_IPV4,
-            L2Payload::Ipv4(Ipv4Packet {
-                src_ip: Ipv4Addr::UNSPECIFIED,
-                dst_ip: Ipv4Addr::BROADCAST,
-                ttl: 64,
-                protocol: 17,
-                payload: L3Payload::Dhcp(DhcpPacket {
+            L2Payload::Ipv4(Ipv4Packet::new(
+                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::BROADCAST,
+                64,
+                17,
+                L3Payload::Dhcp(DhcpPacket {
                     op: DhcpOp::Request,
                     client_mac,
                     offered_ip: Some(offered_ip),
@@ -954,12 +1068,26 @@ impl SimEngine {
                     dns: offer_pkt.dns,
                     server_ip: Some(srv_ip),
                 }),
-            }),
+            )),
         );
         self.enqueue_egress(topo, client_dev, if_name, req);
         self.drain_queue(topo, 256);
 
-        let cidr = Ipv4Cidr::new(offered_ip, offer_pkt.prefix_len)?;
+        let ack = self
+            .captured_dhcp_replies
+            .iter()
+            .find(|(d, _, p)| *d == client_dev && p.op == DhcpOp::Ack)
+            .map(|(_, ack_srv, p)| (*ack_srv, p.clone()));
+        let Some((ack_srv, ack_pkt)) = ack else {
+            return Err("DHCP Request failed: no DHCP ACK received from server.".into());
+        };
+        let assigned_ip = ack_pkt.offered_ip.unwrap_or(offered_ip);
+        let assigned_plen = if ack_pkt.prefix_len > 0 {
+            ack_pkt.prefix_len
+        } else {
+            offer_pkt.prefix_len
+        };
+        let cidr = Ipv4Cidr::new(assigned_ip, assigned_plen)?;
         if let Some(dev) = topo.devices.get_mut(&client_dev) {
             if let Some(h) = &mut dev.host {
                 if if_name == "wlan0" {
@@ -967,13 +1095,15 @@ impl SimEngine {
                 } else {
                     h.eth0_ip = Some(cidr);
                 }
-                if offer_pkt.gateway.is_some() {
-                    h.gateway = offer_pkt.gateway;
+                let gw = ack_pkt.gateway.or(offer_pkt.gateway);
+                if gw.is_some() {
+                    h.gateway = gw;
                 }
-                if offer_pkt.dns.is_some() {
-                    h.dns = offer_pkt.dns;
+                let dns = ack_pkt.dns.or(offer_pkt.dns);
+                if dns.is_some() {
+                    h.dns = dns;
                 }
-                h.dhcp_server_ip = Some(srv_ip);
+                h.dhcp_server_ip = Some(ack_srv);
             }
             HostState::apply_to_device_interfaces(dev);
         }
@@ -1000,12 +1130,12 @@ impl SimEngine {
         };
 
         if let Some(server_ip) = srv_ip {
-            let pkt = Ipv4Packet {
-                src_ip: Ipv4Addr::UNSPECIFIED,
-                dst_ip: server_ip,
-                ttl: 64,
-                protocol: 17,
-                payload: L3Payload::Dhcp(DhcpPacket {
+            let pkt = Ipv4Packet::new(
+                Ipv4Addr::UNSPECIFIED,
+                server_ip,
+                64,
+                17,
+                L3Payload::Dhcp(DhcpPacket {
                     op: DhcpOp::Release,
                     client_mac,
                     offered_ip: None,
@@ -1014,7 +1144,7 @@ impl SimEngine {
                     dns: None,
                     server_ip: Some(server_ip),
                 }),
-            };
+            );
             let _ = self.originate_ip_packet(topo, client_dev, pkt);
             if self.mode == SimMode::Realtime {
                 self.drain_queue(topo, 128);
@@ -1045,18 +1175,18 @@ impl SimEngine {
     ) -> Result<(Option<Ipv4Addr>, Option<Ipv6Addr>), String> {
         self.captured_dns_replies.clear();
 
-        let pkt = Ipv4Packet {
-            src_ip: Ipv4Addr::UNSPECIFIED,
-            dst_ip: dns_ip,
-            ttl: 64,
-            protocol: 17,
-            payload: L3Payload::Dns(DnsPacket {
+        let pkt = Ipv4Packet::new(
+            Ipv4Addr::UNSPECIFIED,
+            dns_ip,
+            64,
+            17,
+            L3Payload::Dns(DnsPacket {
                 op: DnsOp::Query,
                 hostname: hostname.to_string(),
                 ipv4: None,
                 ipv6: None,
             }),
-        };
+        );
         self.originate_ip_packet(topo, src_dev, pkt)?;
         if self.mode == SimMode::Simulation {
             return Err(format!(
@@ -1085,18 +1215,18 @@ impl SimEngine {
         ipv4: Option<Ipv4Addr>,
         ipv6: Option<Ipv6Addr>,
     ) -> Result<String, String> {
-        let pkt = Ipv4Packet {
-            src_ip: Ipv4Addr::UNSPECIFIED,
-            dst_ip: dns_ip,
-            ttl: 64,
-            protocol: 17,
-            payload: L3Payload::Dns(DnsPacket {
+        let pkt = Ipv4Packet::new(
+            Ipv4Addr::UNSPECIFIED,
+            dns_ip,
+            64,
+            17,
+            L3Payload::Dns(DnsPacket {
                 op: DnsOp::Register,
                 hostname: hostname.to_string(),
                 ipv4,
                 ipv6,
             }),
-        };
+        );
         self.originate_ip_packet(topo, src_dev, pkt)?;
         if self.mode == SimMode::Realtime {
             self.drain_queue(topo, 256);
@@ -1116,12 +1246,12 @@ impl SimEngine {
         self.captured_service_replies.clear();
 
         let ip_proto = if proto.is_udp() { 17 } else { 6 };
-        let pkt = Ipv4Packet {
-            src_ip: Ipv4Addr::UNSPECIFIED,
+        let pkt = Ipv4Packet::new(
+            Ipv4Addr::UNSPECIFIED,
             dst_ip,
-            ttl: 64,
-            protocol: ip_proto,
-            payload: L3Payload::ServiceProbe {
+            64,
+            ip_proto,
+            L3Payload::ServiceProbe {
                 proto,
                 src_port: 51000,
                 dst_port,
@@ -1129,7 +1259,7 @@ impl SimEngine {
                 detail: detail.to_string(),
                 ok: false,
             },
-        };
+        );
         self.originate_ip_packet(topo, src_dev, pkt)?;
         if self.mode == SimMode::Simulation {
             return Err(format!(
@@ -1282,19 +1412,19 @@ impl SimEngine {
                     sent += 1;
                 }
                 "HTTP" => {
-                    let pkt = Ipv4Packet {
-                        src_ip: Ipv4Addr::UNSPECIFIED,
+                    let pkt = Ipv4Packet::new(
+                        Ipv4Addr::UNSPECIFIED,
                         dst_ip,
-                        ttl: ttl.max(1),
-                        protocol: 6,
-                        payload: L3Payload::HttpProbe {
+                        ttl.max(1),
+                        6,
+                        L3Payload::HttpProbe {
                             src_port,
                             dst_port,
                             is_reply: false,
                             path: "/".into(),
                             status_code: 0,
                         },
-                    };
+                    );
                     self.originate_ip_packet(topo, src_dev, pkt)?;
                     sent += 1;
                 }
@@ -1304,12 +1434,12 @@ impl SimEngine {
                     } else {
                         ServiceProto::Udp
                     };
-                    let pkt = Ipv4Packet {
-                        src_ip: Ipv4Addr::UNSPECIFIED,
+                    let pkt = Ipv4Packet::new(
+                        Ipv4Addr::UNSPECIFIED,
                         dst_ip,
-                        ttl: ttl.max(1),
-                        protocol: if sp.is_udp() { 17 } else { 6 },
-                        payload: L3Payload::ServiceProbe {
+                        ttl.max(1),
+                        if sp.is_udp() { 17 } else { 6 },
+                        L3Payload::ServiceProbe {
                             proto: sp,
                             src_port,
                             dst_port,
@@ -1317,18 +1447,18 @@ impl SimEngine {
                             detail: format!("Custom {proto_name} seq={seq}"),
                             ok: false,
                         },
-                    };
+                    );
                     self.originate_ip_packet(topo, src_dev, pkt)?;
                     sent += 1;
                 }
                 _ => {
-                    let pkt = Ipv4Packet {
-                        src_ip: Ipv4Addr::UNSPECIFIED,
+                    let pkt = Ipv4Packet::new(
+                        Ipv4Addr::UNSPECIFIED,
                         dst_ip,
-                        ttl: ttl.max(1),
-                        protocol: 1,
-                        payload: L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x3333, seq }),
-                    };
+                        ttl.max(1),
+                        1,
+                        L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x3333, seq }),
+                    );
                     self.originate_ip_packet(topo, src_dev, pkt)?;
                     sent += 1;
                 }
@@ -1403,15 +1533,15 @@ impl SimEngine {
         let rs_frame = EthernetFrame::new(
             self.alloc_frame_id(),
             client_mac,
-            MacAddr::BROADCAST,
+            MacAddr([0x33, 0x33, 0x00, 0x00, 0x00, 0x02]),
             None,
             ETHERTYPE_IPV6,
-            L2Payload::Ipv6(Ipv6Packet {
-                src_ip: src_ll,
-                dst_ip: Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2),
-                hop_limit: 255,
-                next_header: 58,
-                payload: L3Payload::Ndp {
+            L2Payload::Ipv6(Ipv6Packet::new(
+                src_ll,
+                Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2),
+                255,
+                58,
+                L3Payload::Ndp {
                     is_ra: false,
                     is_rs: true,
                     is_ns: false,
@@ -1420,7 +1550,7 @@ impl SimEngine {
                     prefix: None,
                     mac: Some(client_mac),
                 },
-            }),
+            )),
         );
         self.enqueue_egress(topo, client_dev, if_name, rs_frame);
         if self.mode == SimMode::Simulation {
@@ -1483,17 +1613,17 @@ impl SimEngine {
             (cip, ap.name.clone())
         };
         self.captured_capwap.clear();
-        let pkt = Ipv4Packet {
-            src_ip: Ipv4Addr::UNSPECIFIED,
-            dst_ip: ctrl_ip,
-            ttl: 64,
-            protocol: 17,
-            payload: L3Payload::Capwap {
+        let pkt = Ipv4Packet::new(
+            Ipv4Addr::UNSPECIFIED,
+            ctrl_ip,
+            64,
+            17,
+            L3Payload::Capwap {
                 op: "Join-Request".into(),
                 ap_name,
                 ok: false,
             },
-        };
+        );
         self.originate_ip_packet(topo, ap_id, pkt)?;
         if self.mode == SimMode::Simulation {
             return Err(format!(
@@ -1622,17 +1752,17 @@ impl SimEngine {
         let dev = topo
             .devices
             .get(&src_dev)
-            .ok_or_else(|| "Source device not found".to_string())?;
+            .ok_or_else(|| "Source device not found".to_string())?
+            .clone();
 
         // Check if destination is local on this device -> respond locally unless lo0 filter drops it
-        if dev
-            .primary_l3_ips()
-            .iter()
-            .any(|(ifn, c)| {
-                c.addr == pkt.dst_ip
+        if dev.l3_ips_in_vrf(vrf).iter().any(|(_, c)| c.addr == pkt.dst_ip)
+            || dev.vrrp_groups.iter().any(|v| {
+                v.is_master
+                    && v.virtual_ip == pkt.dst_ip
                     && dev
                         .interfaces
-                        .get(ifn)
+                        .get(&v.interface)
                         .is_some_and(|i| i.routing_instance.as_deref() == vrf)
             })
         {
@@ -1640,36 +1770,40 @@ impl SimEngine {
                 .interfaces
                 .get("lo0")
                 .and_then(|i| i.filter_input.as_ref())
-                .and_then(|fname| dev.firewall_filters.get(fname).map(|flt| (fname.clone(), flt.clone())));
+                .and_then(|fname| {
+                    dev.firewall_filters
+                        .get(fname)
+                        .map(|flt| (fname.clone(), flt.clone()))
+                });
             if let Some((fname, filter)) = lo0_action {
-                let (fp, sp, dp) = classify_l3_for_firewall_proto(&pkt.payload);
                 let src = if pkt.src_ip.is_unspecified() {
                     pkt.dst_ip
                 } else {
                     pkt.src_ip
                 };
-                if let Some(mdev) = topo.devices.get_mut(&src_dev) {
-                    let act = evaluate_junos_firewall_v4(
-                        &filter,
-                        &mut mdev.firewall_counters,
-                        src,
-                        pkt.dst_ip,
-                        fp,
-                        sp,
-                        dp,
-                    );
-                    if act != FirewallActionKind::Accept {
-                        if act == FirewallActionKind::Reject {
-                            self.captured_icmp_replies.push((
-                                src_dev,
-                                0,
-                                0,
-                                pkt.dst_ip,
-                                IcmpPacket::DestUnreachable,
-                            ));
-                        }
-                        return Err(format!("Local traffic blocked by lo0 filter '{fname}'"));
+                let pkt_bytes = u64::from(data_bytes.unwrap_or(56)) + 28;
+                let eval = self.eval_firewall_v4(
+                    topo,
+                    &dev,
+                    &filter,
+                    src,
+                    pkt.dst_ip,
+                    &pkt.payload,
+                    None,
+                    pkt_bytes,
+                );
+                if eval.action != FirewallActionKind::Accept {
+                    if eval.action == FirewallActionKind::Reject {
+                        self.captured_icmp_replies.push((
+                            src_dev,
+                            0,
+                            0,
+                            pkt.dst_ip,
+                            64,
+                            IcmpPacket::DestUnreachable,
+                        ));
                     }
+                    return Err(format!("Local traffic blocked by lo0 filter '{fname}'"));
                 }
             }
             if let L3Payload::Icmp(IcmpPacket::EchoRequest { id, seq }) = &pkt.payload {
@@ -1678,6 +1812,7 @@ impl SimEngine {
                     *id,
                     *seq,
                     pkt.dst_ip,
+                    pkt.ttl.max(1),
                     IcmpPacket::EchoReply { id: *id, seq: *seq },
                 ));
                 return Ok(());
@@ -1685,7 +1820,7 @@ impl SimEngine {
             return Err("Destination is a local interface on this host".into());
         }
 
-        let route = match resolve_route_with_hash(dev, vrf, pkt.dst_ip, compute_flow_hash(&pkt)) {
+        let route = match resolve_route_with_hash(&dev, vrf, pkt.dst_ip, compute_flow_hash(&pkt)) {
             Some(RouteResolution::Forward(r)) => r,
             Some(RouteResolution::Discard) => {
                 return Err("Packet discarded by static discard route".into());
@@ -1703,50 +1838,67 @@ impl SimEngine {
             pkt.src_ip = route.src_ip;
         }
 
+        // Enforce explicit egress interface MTU when configured
+        if let Some(mtu_err) = check_interface_mtu_v4(
+            &dev,
+            &route.egress_if,
+            data_bytes,
+            route.mpls_push_labels.len(),
+        ) {
+            return Err(mtu_err);
+        }
+
+        // Evaluate Junos lo0 RE output filter on locally originated IPv4 packets
+        if let Some(reason) = self.evaluate_lo0_output_filter_v4(topo, src_dev, &pkt, data_bytes) {
+            return Err(reason);
+        }
+
         // Evaluate Junos egress interface firewall filter on locally originated IPv4 packets
-        let egress_flt = dev
-            .interfaces
-            .get(&route.egress_if)
-            .and_then(|i| i.filter_output.as_ref())
-            .and_then(|fname| {
-                dev.firewall_filters
-                    .get(fname)
-                    .map(|flt| (fname.clone(), flt.clone()))
+        let egress_flt = topo
+            .devices
+            .get(&src_dev)
+            .and_then(|d| {
+                d.interfaces
+                    .get(&route.egress_if)
+                    .and_then(|i| i.filter_output.as_ref())
+                    .and_then(|fname| {
+                        d.firewall_filters
+                            .get(fname)
+                            .map(|flt| (fname.clone(), flt.clone(), d.clone()))
+                    })
             });
-        if let Some((fname, filter)) = egress_flt {
-            let (fp, sp, dp) = classify_l3_for_firewall_proto(&pkt.payload);
-            if let Some(mdev) = topo.devices.get_mut(&src_dev) {
-                let act = evaluate_junos_firewall_v4(
-                    &filter,
-                    &mut mdev.firewall_counters,
-                    pkt.src_ip,
-                    pkt.dst_ip,
-                    fp,
-                    sp,
-                    dp,
-                );
-                if act != FirewallActionKind::Accept {
-                    if act == FirewallActionKind::Reject
-                        && !matches!(
-                            pkt.payload,
-                            L3Payload::Icmp(
-                                IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded
-                            )
-                        )
-                    {
-                        self.captured_icmp_replies.push((
-                            src_dev,
-                            0,
-                            0,
-                            pkt.src_ip,
-                            IcmpPacket::DestUnreachable,
-                        ));
-                    }
-                    return Err(format!(
-                        "Junos egress firewall '{fname}' on {} {:?} {} -> {}",
-                        route.egress_if, act, pkt.src_ip, pkt.dst_ip
+        if let Some((fname, filter, dev_snap)) = egress_flt {
+            let pkt_bytes = u64::from(data_bytes.unwrap_or(56)) + 28;
+            let eval = self.eval_firewall_v4(
+                topo,
+                &dev_snap,
+                &filter,
+                pkt.src_ip,
+                pkt.dst_ip,
+                &pkt.payload,
+                None,
+                pkt_bytes,
+            );
+            if eval.action != FirewallActionKind::Accept {
+                if eval.action == FirewallActionKind::Reject
+                    && !matches!(
+                        pkt.payload,
+                        L3Payload::Icmp(IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded)
+                    )
+                {
+                    self.captured_icmp_replies.push((
+                        src_dev,
+                        0,
+                        0,
+                        pkt.src_ip,
+                        64,
+                        IcmpPacket::DestUnreachable,
                     ));
                 }
+                return Err(format!(
+                    "Junos egress firewall '{fname}' on {} {:?} {} -> {}",
+                    route.egress_if, eval.action, pkt.src_ip, pkt.dst_ip
+                ));
             }
         }
 
@@ -1757,7 +1909,7 @@ impl SimEngine {
             .entry((src_dev, pkt.src_ip, pkt.dst_ip, nat_proto, nat_sp, nat_dp))
             .or_insert(0) += 1;
 
-        self.send_routed_packet_with_size(topo, src_dev, route, pkt, data_bytes);
+        self.send_routed_packet_with_size(topo, src_dev, vrf, route, pkt, data_bytes);
         Ok(())
     }
 
@@ -1765,18 +1917,26 @@ impl SimEngine {
         &mut self,
         topo: &mut Topology,
         dev_id: DeviceId,
+        vrf: Option<&str>,
         route: RouteMatch,
         pkt: Ipv4Packet,
         data_bytes: Option<u16>,
     ) {
-        let mpls_labels = make_mpls_stack(&route.mpls_push_labels);
+        let no_prop = topo
+            .devices
+            .get(&dev_id)
+            .is_some_and(mpls_no_propagate_ttl);
+        let mpls_labels = make_mpls_stack(&route.mpls_push_labels, pkt.ttl, no_prop);
         if is_svi_if(&route.egress_if) {
             let Some((svi_mac, arp_mac)) = topo.devices.get(&dev_id).and_then(|dev| {
                 let svi = dev.interfaces.get(&route.egress_if)?;
                 if !svi.is_up() {
                     return None;
                 }
-                Some((svi.mac, dev.arp_table.get(&route.next_hop_ip).map(|a| a.mac)))
+                Some((
+                    svi.mac,
+                    lookup_arp_for_egress(dev, &route.egress_if, vrf, route.next_hop_ip),
+                ))
             }) else {
                 return;
             };
@@ -1824,6 +1984,7 @@ impl SimEngine {
                     mpls_labels,
                     pkt,
                     data_bytes,
+                    None,
                     &mut decisions,
                     &mut svi_outputs,
                 );
@@ -1865,12 +2026,14 @@ impl SimEngine {
             return;
         }
 
-        if let Some(arp) = dev.arp_table.get(&route.next_hop_ip) {
+        if let Some(arp_mac) =
+            lookup_arp_for_egress(dev, &route.egress_if, vrf, route.next_hop_ip)
+        {
             let frame_id = self.alloc_frame_id();
             let mut frame = EthernetFrame::new(
                 frame_id,
                 src_mac,
-                arp.mac,
+                arp_mac,
                 route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
                 if mpls_labels.is_empty() {
                     ETHERTYPE_IPV4
@@ -1883,9 +2046,9 @@ impl SimEngine {
             frame.l3_data_bytes = data_bytes;
             self.enqueue_egress(topo, dev_id, &phys_if, frame);
         } else {
-            // Queue packet and broadcast ARP Request
+            // Queue packet and broadcast ARP Request (scoped by egress_if for VRF isolation)
             self.pending_arp
-                .entry((dev_id, route.next_hop_ip))
+                .entry((dev_id, route.egress_if.clone(), route.next_hop_ip))
                 .or_default()
                 .push(PendingIpPacket {
                     egress_if: phys_if.clone(),
@@ -1893,6 +2056,7 @@ impl SimEngine {
                     mpls_labels,
                     ip_packet: pkt,
                     l3_data_bytes: data_bytes,
+                    icmp_embedded: None,
                 });
 
             let arp_frame_id = self.alloc_frame_id();
@@ -2048,42 +2212,193 @@ impl SimEngine {
                     return;
                 }
             }
-            if resolve_route(dev, None, peer_outer_ip).is_none() {
+            let Some(RouteResolution::Forward(outer_route)) =
+                resolve_route(dev, None, peer_outer_ip)
+            else {
                 return;
-            }
-            let my_ips: Vec<Ipv4Addr> = dev.primary_l3_ips().into_iter().map(|(_, c)| c.addr).collect();
-            let peer_target = topo.devices.values().find_map(|pdev| {
+            };
+
+            // Determine exact local outer IP(s) for THIS gateway (not any unrelated IP on the box)
+            let local_outer_ips: Vec<Ipv4Addr> = if let Some(la) = gw.local_address {
+                vec![la]
+            } else if let Some(ext_if) = &gw.external_interface {
+                let ext_norm = crate::protocols::security::normalize_zone_if_name(ext_if);
+                let mut ips: Vec<Ipv4Addr> = dev
+                    .interfaces
+                    .get(ext_if.as_str())
+                    .or_else(|| dev.interfaces.get(&ext_norm))
+                    .map(|i| i.ipv4.iter().map(|c| c.addr).collect())
+                    .unwrap_or_default();
+                if ips.is_empty() && !outer_route.src_ip.is_unspecified() {
+                    ips.push(outer_route.src_ip);
+                }
+                ips
+            } else if !outer_route.src_ip.is_unspecified() {
+                vec![outer_route.src_ip]
+            } else {
+                dev.primary_l3_ips().into_iter().map(|(_, c)| c.addr).collect()
+            };
+            let local_outer_ip = local_outer_ips.first().copied();
+            let my_st_cidrs: Vec<Ipv4Cidr> = dev
+                .interfaces
+                .get(&resolved_if)
+                .map(|i| i.ipv4.clone())
+                .unwrap_or_default();
+            let my_st_cidrs_v6: Vec<Ipv6Cidr> = dev
+                .interfaces
+                .get(&resolved_if)
+                .map(|i| i.ipv6.clone())
+                .unwrap_or_default();
+            let my_psk = dev
+                .security
+                .ike_policies
+                .get(&gw.ike_policy)
+                .and_then(|p| p.pre_shared_key.as_deref());
+            let my_unit = resolved_if.strip_prefix("st0.");
+
+            // Score all established peer VPNs matching our gateway's outer IP pair so multi-tunnel
+            // (`st0.0`, `st0.1`, ...) frames deliver strictly to the matching peer tunnel unit.
+            let mut best_target: Option<(i32, DeviceId, String, MacAddr)> = None;
+            for pdev in topo.devices.values() {
                 if pdev.id == from_dev {
-                    return None;
+                    continue;
                 }
                 let owns_peer_ip = pdev
                     .primary_l3_ips()
                     .iter()
                     .any(|(_, c)| c.addr == peer_outer_ip);
                 if !owns_peer_ip {
-                    return None;
+                    continue;
                 }
-                let pvpn = pdev.security.ipsec_vpns.values().find(|pv| {
-                    pv.established
-                        && pv.ike_gateway.as_deref().is_some_and(|pg_name| {
-                            pdev.security
-                                .ike_gateways
-                                .get(pg_name)
-                                .is_some_and(|pgw| {
-                                    pgw.address.is_some_and(|a| my_ips.contains(&a))
-                                })
-                        })
-                })?;
-                let p_st_if = pvpn.bind_interface.as_ref()?;
-                let p_iface = pdev.interfaces.get(p_st_if)?;
-                if !p_iface.is_up() {
-                    return None;
+                for pvpn in pdev.security.ipsec_vpns.values() {
+                    if !pvpn.established {
+                        continue;
+                    }
+                    let Some(pg_name) = pvpn.ike_gateway.as_deref() else {
+                        continue;
+                    };
+                    let Some(pgw) = pdev.security.ike_gateways.get(pg_name) else {
+                        continue;
+                    };
+                    if !pgw.address.is_some_and(|a| local_outer_ips.contains(&a)) {
+                        continue;
+                    }
+                    // If peer gateway specifies an external interface or local-address, verify it owns peer_outer_ip
+                    let peer_gw_owns_ip = if let Some(pla) = pgw.local_address {
+                        pla == peer_outer_ip
+                    } else if let Some(pext) = &pgw.external_interface {
+                        let pnorm = crate::protocols::security::normalize_zone_if_name(pext);
+                        pdev.interfaces
+                            .get(pext.as_str())
+                            .or_else(|| pdev.interfaces.get(&pnorm))
+                            .is_some_and(|i| {
+                                i.is_up() && i.ipv4.iter().any(|c| c.addr == peer_outer_ip)
+                            })
+                    } else {
+                        true
+                    };
+                    if !peer_gw_owns_ip {
+                        continue;
+                    }
+                    let Some(p_st_if) = pvpn.bind_interface.as_ref() else {
+                        continue;
+                    };
+                    let Some(p_iface) = pdev.interfaces.get(p_st_if) else {
+                        continue;
+                    };
+                    if !p_iface.is_up() {
+                        continue;
+                    }
+
+                    // Reject mismatched configured tunnel subnets (prevents st0.1 bleeding into st0.0)
+                    let mut score = 0i32;
+                    let subnet_v4_overlap = !my_st_cidrs.is_empty()
+                        && !p_iface.ipv4.is_empty()
+                        && my_st_cidrs.iter().any(|mc| {
+                            p_iface
+                                .ipv4
+                                .iter()
+                                .any(|pc| mc.contains(pc.addr) || pc.contains(mc.addr))
+                        });
+                    let subnet_v6_overlap = !my_st_cidrs_v6.is_empty()
+                        && !p_iface.ipv6.is_empty()
+                        && my_st_cidrs_v6.iter().any(|mc| {
+                            p_iface
+                                .ipv6
+                                .iter()
+                                .any(|pc| mc.contains(pc.addr) || pc.contains(mc.addr))
+                        });
+                    if !my_st_cidrs.is_empty()
+                        && !p_iface.ipv4.is_empty()
+                        && !subnet_v4_overlap
+                        && !subnet_v6_overlap
+                    {
+                        continue;
+                    }
+                    if subnet_v4_overlap || subnet_v6_overlap {
+                        score += 100;
+                    }
+                    let peer_psk = pdev
+                        .security
+                        .ike_policies
+                        .get(&pgw.ike_policy)
+                        .and_then(|p| p.pre_shared_key.as_deref());
+                    if my_psk.is_some() && my_psk == peer_psk {
+                        score += 40;
+                    }
+                    if my_unit.is_some() && p_st_if.strip_prefix("st0.") == my_unit {
+                        score += 20;
+                    }
+                    if pvpn.name == vpn.name {
+                        score += 10;
+                    }
+                    if best_target.as_ref().is_none_or(|(bs, _, _, _)| score > *bs) {
+                        best_target = Some((score, pdev.id, p_st_if.clone(), p_iface.mac));
+                    }
                 }
-                Some((pdev.id, p_st_if.clone(), p_iface.mac))
-            });
-            if let Some((peer_dev, peer_st_if, peer_st_mac)) = peer_target {
+            }
+
+            if let Some((_, peer_dev, peer_st_if, peer_st_mac)) = best_target {
                 let mut tun_frame = frame;
                 tun_frame.dst_mac = peer_st_mac;
+                // Stamp ESP encapsulation metadata on IPv4 tunnel frames
+                if matches!(tun_frame.payload, L2Payload::Ipv4(_)) {
+                    self.esp_seq_counter = self.esp_seq_counter.wrapping_add(1);
+                    let mut spi_hash: u32 = 0x5010_0001;
+                    for b in vpn.name.bytes() {
+                        spi_hash = spi_hash.wrapping_mul(33).wrapping_add(u32::from(b));
+                    }
+                    spi_hash ^= ((from_dev.0 as u32) << 16) ^ (peer_dev.0 as u32);
+                    let (enc, auth) = vpn
+                        .ipsec_policy
+                        .as_deref()
+                        .and_then(|pn| dev.security.ipsec_policies.get(pn))
+                        .and_then(|pol| pol.proposals.first())
+                        .and_then(|pr| dev.security.ipsec_proposals.get(pr))
+                        .map(|prop| {
+                            (
+                                if prop.encryption_algorithm.is_empty() {
+                                    "aes-128-cbc".to_string()
+                                } else {
+                                    prop.encryption_algorithm.clone()
+                                },
+                                if prop.authentication_algorithm.is_empty() {
+                                    "hmac-sha1-96".to_string()
+                                } else {
+                                    prop.authentication_algorithm.clone()
+                                },
+                            )
+                        })
+                        .unwrap_or_else(|| ("aes-128-cbc".into(), "hmac-sha1-96".into()));
+                    tun_frame.esp = Some(EspHeader {
+                        spi: spi_hash,
+                        seq: self.esp_seq_counter,
+                        outer_src: local_outer_ip,
+                        outer_dst: Some(peer_outer_ip),
+                        encryption: enc,
+                        authentication: auth,
+                    });
+                }
                 if let Some(ext_if) = &gw.external_interface {
                     let ext_phys = physical_if_name(ext_if);
                     if let Some((link_id, link_peer, _)) = topo.peer_of(from_dev, ext_phys) {
@@ -2201,6 +2516,10 @@ impl SimEngine {
             outputs,
             dropped_reason,
         };
+        if self.trace_log.len() >= MAX_TRACE_LOG_ENTRIES {
+            let overflow = self.trace_log.len() + 1 - MAX_TRACE_LOG_ENTRIES;
+            self.trace_log.drain(0..overflow);
+        }
         self.trace_log.push(rec.clone());
         Some(rec)
     }
@@ -2216,8 +2535,25 @@ impl SimEngine {
         outputs: &mut Vec<(String, EthernetFrame)>,
         dropped_reason: &mut Option<String>,
     ) {
+        // Verify AP uplink PoE power is not disabled on local or peer switch port
+        let uplink_poe_off = dev
+            .interfaces
+            .get("ge-0/0/0")
+            .is_some_and(|u| u.poe_disabled)
+            || topo.peer_of(dev.id, "ge-0/0/0").is_some_and(|(_, pd, pif)| {
+                topo.devices
+                    .get(&pd)
+                    .and_then(|d| d.interfaces.get(&pif))
+                    .is_some_and(|i| i.poe_disabled)
+            });
+        if uplink_poe_off {
+            let msg = format!("AP {} unpowered (uplink PoE disabled) -> dropped", dev.name);
+            decisions.push(msg.clone());
+            *dropped_reason = Some(msg);
+            return;
+        }
         if in_if == "wlan0" {
-            // Look up client's SSID VLAN on adopted AC
+            // Look up client's SSID VLAN on adopted AC and enforce enabled SSID state
             let ac_ref = dev
                 .ap
                 .as_ref()
@@ -2233,6 +2569,15 @@ impl SimEngine {
                 }) {
                     if let Some(ssid) = client.host.as_ref().and_then(|h| h.wlan_ssid.as_ref()) {
                         if let Some(w) = ac.wlans.iter().find(|w| &w.ssid == ssid) {
+                            if !w.enabled {
+                                let msg = format!(
+                                    "AP {} dropped wireless frame: SSID '{ssid}' is disabled",
+                                    dev.name
+                                );
+                                decisions.push(msg.clone());
+                                *dropped_reason = Some(msg);
+                                return;
+                            }
                             ssid_vlan = w.vlan_id;
                         }
                     }
@@ -2557,20 +2902,33 @@ impl SimEngine {
         };
 
         // Enforce Port Security (mac-limit / allowed-mac / static-mac / shutdown action)
-        if let Some(ps) = dev.port_security.get(in_if) {
+        // Honors configs bound to the physical port, its LAG bundle (`aeX`), or `"all"`.
+        let ps_cfg = dev
+            .port_security
+            .get(in_if)
+            .or_else(|| dev.port_security.get(&logical_in))
+            .or_else(|| dev.port_security.get("all"));
+        if let Some(ps) = ps_cfg {
             let static_ok = (ps.static_macs.is_empty() && ps.allowed_macs.is_empty())
                 || ps.allowed_macs.contains(&frame.src_mac)
-                || ps.static_macs.get(&frame.src_mac) == Some(&vlan_id);
+                || ps
+                    .static_macs
+                    .get(&frame.src_mac)
+                    .is_some_and(|&v| v == 0 || v == vlan_id);
+            let already_on_this_port = dev
+                .mac_table
+                .get(&(vlan_id, frame.src_mac))
+                .is_some_and(|e| e.interface == in_if || e.interface == logical_in);
             let distinct_on_port = dev
                 .mac_table
                 .iter()
-                .filter(|((_, m), e)| {
-                    (e.interface == in_if || e.interface == logical_in) && *m != frame.src_mac
+                .filter(|((v, m), e)| {
+                    (e.interface == in_if || e.interface == logical_in)
+                        && !(*v == vlan_id && *m == frame.src_mac)
                 })
                 .count();
-            let over_limit = ps.mac_limit > 0
-                && !dev.mac_table.contains_key(&(vlan_id, frame.src_mac))
-                && distinct_on_port >= ps.mac_limit;
+            let over_limit =
+                ps.mac_limit > 0 && !already_on_this_port && distinct_on_port >= ps.mac_limit;
             if !static_ok || over_limit {
                 let reason = if !static_ok {
                     format!(
@@ -2648,17 +3006,40 @@ impl SimEngine {
                 let mut l3_outputs = Vec::new();
                 let is_unicast_for_svi = frame.dst_mac == svi.mac || is_vrrp_svi_vmac;
                 let mut svi_drop = None;
-                self.handle_l3_payload(
-                    topo,
-                    dev,
-                    &svi.name,
-                    Some(vlan_id),
-                    svi.mac,
-                    frame,
-                    &mut l3_decisions,
-                    &mut l3_outputs,
-                    &mut svi_drop,
-                );
+                // Enforce explicit ingress MTU on SVI / physical switch port
+                if let Some(mtu_err) = check_frame_ingress_mtu(dev, &svi.name, frame)
+                    .or_else(|| check_frame_ingress_mtu(dev, in_if, frame))
+                {
+                    decisions.push(mtu_err.clone());
+                    if is_unicast_for_svi {
+                        *dropped_reason = Some(mtu_err);
+                        return;
+                    }
+                } else if (frame.ethertype == ETHERTYPE_MPLS || !frame.mpls_labels.is_empty())
+                    && !frame.mpls_labels.is_empty()
+                {
+                    self.handle_mpls_frame(
+                        topo,
+                        dev,
+                        &svi.name,
+                        frame,
+                        &mut l3_decisions,
+                        &mut l3_outputs,
+                        &mut svi_drop,
+                    );
+                } else {
+                    self.handle_l3_payload(
+                        topo,
+                        dev,
+                        &svi.name,
+                        Some(vlan_id),
+                        svi.mac,
+                        frame,
+                        &mut l3_decisions,
+                        &mut l3_outputs,
+                        &mut svi_drop,
+                    );
+                }
                 decisions.extend(l3_decisions);
                 // Any L3 reply on this SVI needs to be switched/egressed
                 for (out_if, out_frame) in l3_outputs {
@@ -2869,125 +3250,29 @@ impl SimEngine {
             return;
         }
 
+        // Enforce explicit ingress MTU when configured on the interface or parent physical port
+        if let Some(mtu_err) = check_frame_ingress_mtu(dev, &effective_if, frame)
+            .or_else(|| check_frame_ingress_mtu(dev, base_in_if, frame))
+        {
+            decisions.push(mtu_err.clone());
+            *dropped_reason = Some(mtu_err);
+            return;
+        }
+
         // Handle MPLS label-switched frames before IP inspection
         if (frame.ethertype == ETHERTYPE_MPLS || !frame.mpls_labels.is_empty())
             && !frame.mpls_labels.is_empty()
         {
-            let mut stack = frame.mpls_labels.clone();
-            let top = stack.remove(0);
-            let Some(lfib) = dev.mpls_lfib.get(&top.label) else {
-                let msg = format!("MPLS label {} not in LFIB -> dropped", top.label);
-                decisions.push(msg.clone());
-                *dropped_reason = Some(msg);
-                return;
-            };
-            match &lfib.action {
-                MplsAction::Swap {
-                    out_label,
-                    next_hop_ip,
-                    egress_if,
-                } => {
-                    if top.ttl <= 1 {
-                        let msg = format!(
-                            "MPLS TTL expired at {} (label {}) -> dropped",
-                            dev.name, top.label
-                        );
-                        decisions.push(msg.clone());
-                        *dropped_reason = Some(msg);
-                        if let L2Payload::Ipv4(pkt) = &frame.payload {
-                            let src_ip = dev
-                                .interfaces
-                                .get(&effective_if)
-                                .and_then(|i| i.ipv4.first())
-                                .map(|c| c.addr)
-                                .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
-                                .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                            if !src_ip.is_unspecified() {
-                                let te_pkt = Ipv4Packet {
-                                    src_ip,
-                                    dst_ip: pkt.src_ip,
-                                    ttl: 64,
-                                    protocol: 1,
-                                    payload: L3Payload::Icmp(IcmpPacket::TimeExceeded),
-                                };
-                                let _ = self.forward_ip_from_device_in_vrf(
-                                    topo, dev, None, te_pkt, decisions, outputs,
-                                );
-                            }
-                        }
-                        return;
-                    }
-                    decisions.push(format!(
-                        "MPLS Swap label {} -> {} via {} ({})",
-                        top.label, out_label, egress_if, next_hop_ip
-                    ));
-                    let mut out_stack = Vec::with_capacity(stack.len() + 1);
-                    out_stack.push(MplsLabel {
-                        label: *out_label,
-                        exp: 0,
-                        bos: stack.is_empty(),
-                        ttl: top.ttl - 1,
-                    });
-                    out_stack.extend(stack);
-                    if let L2Payload::Ipv4(pkt) = &frame.payload {
-                        self.forward_mpls_frame(
-                            topo,
-                            dev,
-                            egress_if,
-                            *next_hop_ip,
-                            out_stack,
-                            pkt.clone(),
-                            frame.l3_data_bytes,
-                            decisions,
-                            outputs,
-                        );
-                    }
-                    return;
-                }
-                MplsAction::Pop {
-                    next_hop_ip,
-                    egress_if,
-                } => {
-                    decisions.push(format!(
-                        "MPLS Pop/PHP label {} -> forwarding via {} ({})",
-                        top.label, egress_if, next_hop_ip
-                    ));
-                    if let L2Payload::Ipv4(pkt) = &frame.payload {
-                        self.forward_mpls_frame(
-                            topo,
-                            dev,
-                            egress_if,
-                            *next_hop_ip,
-                            stack,
-                            pkt.clone(),
-                            frame.l3_data_bytes,
-                            decisions,
-                            outputs,
-                        );
-                    }
-                    return;
-                }
-                MplsAction::PopVrf { vrf_name, .. } => {
-                    decisions.push(format!(
-                        "MPLS Pop VPN label {} -> VRF '{vrf_name}' IPv4 lookup",
-                        top.label
-                    ));
-                    if let L2Payload::Ipv4(pkt) = &frame.payload {
-                        if let Err(err) = self.forward_ip_from_device_in_vrf_with_size(
-                            topo,
-                            dev,
-                            Some(vrf_name.as_str()),
-                            pkt.clone(),
-                            frame.l3_data_bytes,
-                            decisions,
-                            outputs,
-                        ) {
-                            *dropped_reason = Some(err);
-                        }
-                    }
-                    return;
-                }
-            }
+            self.handle_mpls_frame(
+                topo,
+                dev,
+                &effective_if,
+                frame,
+                decisions,
+                outputs,
+                dropped_reason,
+            );
+            return;
         }
 
         self.handle_l3_payload(
@@ -3001,6 +3286,336 @@ impl SimEngine {
             outputs,
             dropped_reason,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_mpls_frame(
+        &mut self,
+        topo: &mut Topology,
+        dev: &Device,
+        effective_if: &str,
+        frame: &EthernetFrame,
+        decisions: &mut Vec<String>,
+        outputs: &mut Vec<(String, EthernetFrame)>,
+        dropped_reason: &mut Option<String>,
+    ) {
+        let mut stack = frame.mpls_labels.clone();
+        if stack.is_empty() {
+            return;
+        }
+        let top = stack.remove(0);
+        let Some(lfib) = dev.mpls_lfib.get(&top.label) else {
+            let msg = format!("MPLS label {} not in LFIB -> dropped", top.label);
+            decisions.push(msg.clone());
+            *dropped_reason = Some(msg);
+            return;
+        };
+        let no_prop = mpls_no_propagate_ttl(dev);
+        match &lfib.action {
+            MplsAction::Swap {
+                out_label,
+                next_hop_ip,
+                egress_if,
+            } => {
+                if top.ttl <= 1 {
+                    let msg = format!(
+                        "MPLS TTL expired at {} (label {}) -> dropped",
+                        dev.name, top.label
+                    );
+                    decisions.push(msg.clone());
+                    *dropped_reason = Some(msg);
+                    if let L2Payload::Ipv4(pkt) = &frame.payload {
+                        let src_ip = dev
+                            .interfaces
+                            .get(effective_if)
+                            .and_then(|i| i.ipv4.first())
+                            .map(|c| c.addr)
+                            .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                        if !src_ip.is_unspecified() {
+                            let te_pkt = Ipv4Packet::new(
+                                src_ip,
+                                pkt.src_ip,
+                                64,
+                                1,
+                                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v4(topo, dev.id, &te_pkt, None)
+                                .is_none()
+                            {
+                                let _ = self.forward_ip_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    None,
+                                    te_pkt,
+                                    None,
+                                    Some(embedded_flow_v4(pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                decisions.push(format!(
+                    "MPLS Swap label {} -> {} via {} ({}) (TTL={})",
+                    top.label,
+                    out_label,
+                    egress_if,
+                    next_hop_ip,
+                    top.ttl - 1
+                ));
+                let mut out_stack = Vec::with_capacity(stack.len() + 1);
+                out_stack.push(MplsLabel {
+                    label: *out_label,
+                    exp: top.exp,
+                    bos: stack.is_empty(),
+                    ttl: top.ttl - 1,
+                });
+                out_stack.extend(stack);
+                if let L2Payload::Ipv4(pkt) = &frame.payload {
+                    self.forward_mpls_frame(
+                        topo,
+                        dev,
+                        egress_if,
+                        *next_hop_ip,
+                        out_stack,
+                        pkt.clone(),
+                        frame.l3_data_bytes,
+                        decisions,
+                        outputs,
+                    );
+                }
+            }
+            MplsAction::Pop {
+                next_hop_ip,
+                egress_if,
+            } => {
+                if top.ttl <= 1 {
+                    let msg = format!(
+                        "MPLS TTL expired at {} (Pop label {}) -> dropped",
+                        dev.name, top.label
+                    );
+                    decisions.push(msg.clone());
+                    *dropped_reason = Some(msg);
+                    if let L2Payload::Ipv4(pkt) = &frame.payload {
+                        let src_ip = dev
+                            .interfaces
+                            .get(effective_if)
+                            .and_then(|i| i.ipv4.first())
+                            .map(|c| c.addr)
+                            .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                        if !src_ip.is_unspecified() {
+                            let te_pkt = Ipv4Packet::new(
+                                src_ip,
+                                pkt.src_ip,
+                                64,
+                                1,
+                                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v4(topo, dev.id, &te_pkt, None)
+                                .is_none()
+                            {
+                                let _ = self.forward_ip_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    None,
+                                    te_pkt,
+                                    None,
+                                    Some(embedded_flow_v4(pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                let out_ttl = top.ttl - 1;
+                if let Some(inner_label) = stack.first_mut() {
+                    if !no_prop {
+                        inner_label.ttl = out_ttl;
+                    }
+                }
+                decisions.push(format!(
+                    "MPLS Pop/PHP label {} -> forwarding via {} ({}) (TTL={out_ttl})",
+                    top.label, egress_if, next_hop_ip
+                ));
+                if let L2Payload::Ipv4(pkt) = &frame.payload {
+                    let mut out_pkt = pkt.clone();
+                    if stack.is_empty() && !no_prop {
+                        out_pkt.ttl = out_ttl;
+                    }
+                    self.forward_mpls_frame(
+                        topo,
+                        dev,
+                        egress_if,
+                        *next_hop_ip,
+                        stack,
+                        out_pkt,
+                        frame.l3_data_bytes,
+                        decisions,
+                        outputs,
+                    );
+                }
+            }
+            MplsAction::PopVrf { vrf_name, .. } => {
+                if top.ttl <= 1 {
+                    let msg = format!(
+                        "MPLS VPN TTL expired at {} (label {}) -> dropped",
+                        dev.name, top.label
+                    );
+                    decisions.push(msg.clone());
+                    *dropped_reason = Some(msg);
+                    if let L2Payload::Ipv4(pkt) = &frame.payload {
+                        let src_ip = dev
+                            .l3_ips_in_vrf(Some(vrf_name.as_str()))
+                            .first()
+                            .map(|(_, c)| c.addr)
+                            .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                        if !src_ip.is_unspecified() {
+                            let te_pkt = Ipv4Packet::new(
+                                src_ip,
+                                pkt.src_ip,
+                                64,
+                                1,
+                                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v4(topo, dev.id, &te_pkt, None)
+                                .is_none()
+                            {
+                                let _ = self.forward_ip_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    Some(vrf_name.as_str()),
+                                    te_pkt,
+                                    None,
+                                    Some(embedded_flow_v4(pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                decisions.push(format!(
+                    "MPLS Pop VPN label {} -> VRF '{vrf_name}' IPv4 lookup (MPLS TTL={})",
+                    top.label, top.ttl
+                ));
+                if let L2Payload::Ipv4(pkt) = &frame.payload {
+                    let mut inner_pkt = pkt.clone();
+                    if !no_prop {
+                        inner_pkt.ttl = top.ttl;
+                    }
+                    // Check if destination IP is a local VRF interface IP (or VRRP Master VIP in this VRF) BEFORE forwarding
+                    let local_vrf_if = dev
+                        .l3_ips_in_vrf(Some(vrf_name.as_str()))
+                        .into_iter()
+                        .find(|(_, cidr)| cidr.addr == inner_pkt.dst_ip)
+                        .map(|(ifn, _)| ifn)
+                        .or_else(|| {
+                            dev.vrrp_groups
+                                .iter()
+                                .find(|v| {
+                                    v.is_master
+                                        && v.virtual_ip == inner_pkt.dst_ip
+                                        && dev.interfaces.get(&v.interface).is_some_and(|i| {
+                                            i.routing_instance.as_deref() == Some(vrf_name.as_str())
+                                        })
+                                })
+                                .map(|v| v.interface.clone())
+                        });
+                    if let Some(vrf_if) = local_vrf_if {
+                        let local_mac = dev
+                            .interfaces
+                            .get(&vrf_if)
+                            .map(|i| i.mac)
+                            .unwrap_or(MacAddr::ZERO);
+                        let mut unwrapped = EthernetFrame::new(
+                            frame.id,
+                            frame.src_mac,
+                            local_mac,
+                            None,
+                            ETHERTYPE_IPV4,
+                            L2Payload::Ipv4(inner_pkt),
+                        );
+                        unwrapped.l3_data_bytes = frame.l3_data_bytes;
+                        unwrapped.icmp_embedded_v4 = frame.icmp_embedded_v4;
+                        unwrapped.tcp_flags = frame.tcp_flags;
+                        self.handle_l3_payload(
+                            topo,
+                            dev,
+                            &vrf_if,
+                            None,
+                            local_mac,
+                            &unwrapped,
+                            decisions,
+                            outputs,
+                            dropped_reason,
+                        );
+                        return;
+                    }
+                    if inner_pkt.ttl <= 1 {
+                        let msg = format!(
+                            "IPv4 TTL expired after MPLS PopVrf at {} -> sending ICMP Time Exceeded",
+                            dev.name
+                        );
+                        decisions.push(msg);
+                        let src_ip = dev
+                            .l3_ips_in_vrf(Some(vrf_name.as_str()))
+                            .first()
+                            .map(|(_, c)| c.addr)
+                            .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                        if !src_ip.is_unspecified() {
+                            let te_pkt = Ipv4Packet::new(
+                                src_ip,
+                                inner_pkt.src_ip,
+                                64,
+                                1,
+                                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v4(topo, dev.id, &te_pkt, None)
+                                .is_none()
+                            {
+                                let _ = self.forward_ip_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    Some(vrf_name.as_str()),
+                                    te_pkt,
+                                    None,
+                                    Some(embedded_flow_v4(&inner_pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    inner_pkt.ttl -= 1;
+                    if let Err(err) = self.forward_ip_from_device_in_vrf_meta(
+                        topo,
+                        dev,
+                        Some(vrf_name.as_str()),
+                        inner_pkt,
+                        frame.l3_data_bytes,
+                        frame.icmp_embedded_v4,
+                        decisions,
+                        outputs,
+                    ) {
+                        *dropped_reason = Some(err);
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3018,7 +3633,7 @@ impl SimEngine {
     ) {
         match &frame.payload {
             L2Payload::Arp(arp) => {
-                // Record sender in ARP table
+                // Record sender in ARP table and interface-scoped ARP cache (VRF isolation)
                 if let Some(mdev) = topo.devices.get_mut(&dev.id) {
                     mdev.arp_table.insert(
                         arp.sender_ip,
@@ -3028,29 +3643,18 @@ impl SimEngine {
                             interface: logical_if.to_string(),
                         },
                     );
+                    mdev.arp_cache_by_if
+                        .insert((logical_if.to_string(), arp.sender_ip), arp.sender_mac);
                 }
 
                 match arp.op {
                     ArpOp::Request => {
-                        let explicit_proxy_arp = !dev.security.proxy_arp_entries.is_empty()
-                            || dev.interfaces.values().any(|i| i.proxy_arp);
-                        let nat_owns_ip = dev.nat_rules.iter().any(|n| {
-                            (matches!(n.kind, NatKind::SourcePat | NatKind::InterfacePat | NatKind::StaticOneToOne)
-                                && n.translated_ip == arp.target_ip)
-                                || (n.kind == NatKind::Destination
-                                    && n.dst_match.is_some_and(|dm| dm.contains(arp.target_ip)))
-                        });
-                        let proxy_arp_match = if explicit_proxy_arp {
-                            dev.security.proxy_arp_entries.iter().any(|pa| {
-                                zone_if_matches(&pa.interface, logical_if)
-                                    && pa.contains(arp.target_ip)
-                            }) || dev
-                                .interfaces
-                                .get(logical_if)
-                                .is_some_and(|i| i.proxy_arp && nat_owns_ip)
-                        } else {
-                            nat_owns_ip
-                        };
+                        // P0-5: Strictly disable silent automatic Proxy-ARP.
+                        // Only answer Proxy-ARP when `security nat proxy-arp` or interface `proxy-arp` is configured.
+                        let proxy_arp_match = dev
+                            .security
+                            .proxy_arp_matches(logical_if, arp.target_ip)
+                            || matches_iface_proxy_arp(dev, logical_if, arp.target_ip);
                         let target_is_local = dev
                             .interfaces
                             .get(logical_if)
@@ -3111,40 +3715,52 @@ impl SimEngine {
                             "ARP Reply learned: {} -> {}",
                             arp.sender_ip, arp.sender_mac
                         ));
-                        // Flush any pending packets waiting on this next-hop
-                        if let Some(pending) = self.pending_arp.remove(&(dev.id, arp.sender_ip)) {
-                            for p in pending {
-                                let fid = self.alloc_frame_id();
-                                let ethertype = if p.mpls_labels.is_empty() {
-                                    ETHERTYPE_IPV4
-                                } else {
-                                    ETHERTYPE_MPLS
-                                };
-                                let mut base = EthernetFrame::new(
-                                    fid,
-                                    local_mac,
-                                    arp.sender_mac,
-                                    None,
-                                    ethertype,
-                                    L2Payload::Ipv4(p.ip_packet),
+                        // Flush pending packets queued strictly on this interface for this next-hop
+                        let mut pending = self
+                            .pending_arp
+                            .remove(&(dev.id, logical_if.to_string(), arp.sender_ip))
+                            .unwrap_or_default();
+                        let phys = physical_if_name(logical_if);
+                        if phys != logical_if {
+                            if let Some(more) =
+                                self.pending_arp
+                                    .remove(&(dev.id, phys.to_string(), arp.sender_ip))
+                            {
+                                pending.extend(more);
+                            }
+                        }
+                        for p in pending {
+                            let fid = self.alloc_frame_id();
+                            let ethertype = if p.mpls_labels.is_empty() {
+                                ETHERTYPE_IPV4
+                            } else {
+                                ETHERTYPE_MPLS
+                            };
+                            let mut base = EthernetFrame::new(
+                                fid,
+                                local_mac,
+                                arp.sender_mac,
+                                None,
+                                ethertype,
+                                L2Payload::Ipv4(p.ip_packet),
+                            );
+                            base.mpls_labels = p.mpls_labels;
+                            base.l3_data_bytes = p.l3_data_bytes;
+                            base.icmp_embedded_v4 = p.icmp_embedded;
+                            if is_svi_if(&p.egress_if) {
+                                self.svi_switch_egress(
+                                    topo,
+                                    dev.id,
+                                    p.egress_vlan.unwrap_or(1),
+                                    base,
+                                    decisions,
+                                    outputs,
                                 );
-                                base.mpls_labels = p.mpls_labels;
-                                base.l3_data_bytes = p.l3_data_bytes;
-                                if is_svi_if(&p.egress_if) {
-                                    self.svi_switch_egress(
-                                        topo,
-                                        dev.id,
-                                        p.egress_vlan.unwrap_or(1),
-                                        base,
-                                        decisions,
-                                        outputs,
-                                    );
-                                } else {
-                                    let mut out_frame = base;
-                                    out_frame.vlan_tag =
-                                        p.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 });
-                                    outputs.push((p.egress_if, out_frame));
-                                }
+                            } else {
+                                let mut out_frame = base;
+                                out_frame.vlan_tag =
+                                    p.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 });
+                                outputs.push((p.egress_if, out_frame));
                             }
                         }
                     }
@@ -3155,6 +3771,9 @@ impl SimEngine {
                     .interfaces
                     .get(logical_if)
                     .and_then(|i| i.routing_instance.as_deref());
+                let pkt_bytes_v4 = u64::from(frame.l3_data_bytes.unwrap_or(56)) + 28;
+                let mut fbf_vrf: Option<String> = None;
+                let mut filter_packet_mode = false;
 
                 // Evaluate ingress Junos stateless firewall filter if configured on logical_if
                 if let Some(fname) = dev
@@ -3163,28 +3782,24 @@ impl SimEngine {
                     .and_then(|i| i.filter_input.as_ref())
                 {
                     if let Some(filter) = dev.firewall_filters.get(fname) {
-                        let (fp, sp, dp) = classify_l3_for_firewall_proto(&ip.payload);
-                        let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                            evaluate_junos_firewall_v4(
-                                filter,
-                                &mut mdev.firewall_counters,
-                                ip.src_ip,
-                                ip.dst_ip,
-                                fp,
-                                sp,
-                                dp,
-                            )
-                        } else {
-                            FirewallActionKind::Accept
-                        };
-                        if act != FirewallActionKind::Accept {
+                        let eval = self.eval_firewall_v4(
+                            topo,
+                            dev,
+                            filter,
+                            ip.src_ip,
+                            ip.dst_ip,
+                            &ip.payload,
+                            frame.tcp_flags,
+                            pkt_bytes_v4,
+                        );
+                        if eval.action != FirewallActionKind::Accept {
                             let msg = format!(
                                 "Junos firewall '{fname}' on {logical_if} {:?} {} -> {}",
-                                act, ip.src_ip, ip.dst_ip
+                                eval.action, ip.src_ip, ip.dst_ip
                             );
                             decisions.push(msg.clone());
                             *dropped_reason = Some(msg);
-                            if act == FirewallActionKind::Reject
+                            if eval.action == FirewallActionKind::Reject
                                 && !matches!(
                                     ip.payload,
                                     L3Payload::Icmp(
@@ -3200,19 +3815,43 @@ impl SimEngine {
                                     .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
                                     .unwrap_or(Ipv4Addr::UNSPECIFIED);
                                 if !src_ip.is_unspecified() {
-                                    let unreach = Ipv4Packet {
+                                    let unreach = Ipv4Packet::new(
                                         src_ip,
-                                        dst_ip: ip.src_ip,
-                                        ttl: 64,
-                                        protocol: 1,
-                                        payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                                    };
-                                    let _ = self.forward_ip_from_device_in_vrf(
-                                        topo, dev, ingress_vrf, unreach, decisions, outputs,
+                                        ip.src_ip,
+                                        64,
+                                        1,
+                                        L3Payload::Icmp(IcmpPacket::DestUnreachable),
                                     );
+                                    if self
+                                        .evaluate_lo0_output_filter_v4(topo, dev.id, &unreach, None)
+                                        .is_none()
+                                    {
+                                        let _ = self.forward_ip_from_device_in_vrf_meta(
+                                            topo,
+                                            dev,
+                                            ingress_vrf,
+                                            unreach,
+                                            None,
+                                            Some(embedded_flow_v4(ip)),
+                                            decisions,
+                                            outputs,
+                                        );
+                                    }
                                 }
                             }
                             return;
+                        }
+                        if let Some(ri) = eval.routing_instance {
+                            decisions.push(format!(
+                                "Junos FBF filter '{fname}' redirected to routing-instance '{ri}'"
+                            ));
+                            fbf_vrf = Some(ri);
+                        }
+                        if eval.packet_mode {
+                            decisions.push(format!(
+                                "Junos firewall '{fname}' set packet-mode bypass"
+                            ));
+                            filter_packet_mode = true;
                         }
                     }
                 }
@@ -3224,10 +3863,14 @@ impl SimEngine {
                         .l3_ips_in_vrf(ingress_vrf)
                         .iter()
                         .any(|(_, cidr)| cidr.addr == ip.dst_ip)
-                        || dev
-                            .vrrp_groups
-                            .iter()
-                            .any(|v| v.is_master && v.virtual_ip == ip.dst_ip);
+                        || dev.vrrp_groups.iter().any(|v| {
+                            v.is_master
+                                && v.virtual_ip == ip.dst_ip
+                                && dev
+                                    .interfaces
+                                    .get(&v.interface)
+                                    .is_some_and(|i| i.routing_instance.as_deref() == ingress_vrf)
+                        });
                     let handle_dhcp_locally = match dhcp.op {
                         DhcpOp::Discover | DhcpOp::Request => {
                             ip.dst_ip.is_broadcast() || dhcp_dst_is_local
@@ -3238,6 +3881,7 @@ impl SimEngine {
                                     && (dhcp_dst_is_local
                                         || dev.interfaces.values().any(|i| {
                                             i.is_up()
+                                                && i.routing_instance.as_deref() == ingress_vrf
                                                 && i.ipv4.iter().any(|c| {
                                                     dhcp.offered_ip.is_some_and(|o| c.contains(o))
                                                         || dhcp.gateway.is_some_and(|g| c.addr == g)
@@ -3248,9 +3892,12 @@ impl SimEngine {
                     };
                     if handle_dhcp_locally {
                     if matches!(dhcp.op, DhcpOp::Discover | DhcpOp::Request | DhcpOp::Release) {
-                        let dhcp_allowed = dev.security.allows_host_inbound_service(logical_if, "dhcp")
-                            || (dev.dhcp_relay.is_some()
-                                && dev.security.allows_host_inbound_service(logical_if, "bootp"));
+                        let dhcp_allowed =
+                            device_allows_host_inbound_service(dev, logical_if, "dhcp")
+                                || (dev.dhcp_relay.is_some()
+                                    && device_allows_host_inbound_service(
+                                        dev, logical_if, "bootp",
+                                    ));
                         if !dhcp_allowed {
                             let msg = format!(
                                 "Security zone host-inbound-traffic denied 'dhcp' on {logical_if} ({} -> {})",
@@ -3259,6 +3906,34 @@ impl SimEngine {
                             decisions.push(msg.clone());
                             *dropped_reason = Some(msg);
                             return;
+                        }
+                        // Enforce Junos lo0 RE input filter on local DHCP traffic
+                        if let Some(fname) = dev
+                            .interfaces
+                            .get("lo0")
+                            .and_then(|i| i.filter_input.as_ref())
+                        {
+                            if let Some(filter) = dev.firewall_filters.get(fname) {
+                                let eval = self.eval_firewall_v4(
+                                    topo,
+                                    dev,
+                                    filter,
+                                    ip.src_ip,
+                                    ip.dst_ip,
+                                    &ip.payload,
+                                    frame.tcp_flags,
+                                    pkt_bytes_v4,
+                                );
+                                if eval.action != FirewallActionKind::Accept {
+                                    let msg = format!(
+                                        "Junos lo0 firewall '{fname}' {:?} DHCP {} -> {}",
+                                        eval.action, ip.src_ip, ip.dst_ip
+                                    );
+                                    decisions.push(msg.clone());
+                                    *dropped_reason = Some(msg);
+                                    return;
+                                }
+                            }
                         }
                     }
                     match dhcp.op {
@@ -3270,15 +3945,14 @@ impl SimEngine {
                             let mut handled_srv = false;
                             if let Some(srv_ip) = dev.primary_l3_ips().first().map(|(_, c)| c.addr) {
                                 let allocated = topo.devices.get_mut(&dev.id).and_then(|mdev| {
-                                    if let Some(h) = mdev.host.as_mut() {
-                                        if h.services.dhcp.enabled {
-                                            let ip_addr = h.services.dhcp.allocate_for(dhcp.client_mac)?;
-                                            return Some((
-                                                ip_addr,
-                                                h.services.dhcp.prefix_len,
-                                                h.services.dhcp.gateway,
-                                                h.services.dhcp.dns,
-                                            ));
+                                    if mdev.host.is_some() {
+                                        if let Some(res) = HostState::allocate_dhcp_for_device(
+                                            mdev,
+                                            dhcp.client_mac,
+                                            logical_if,
+                                            dhcp.gateway,
+                                        ) {
+                                            return Some(res);
                                         }
                                     }
                                     // Check Junos local DHCP server pools
@@ -3359,16 +4033,16 @@ impl SimEngine {
                                         "DHCP Server {} offering {offered_ip}/{prefix_len} to {}",
                                         dev.name, dhcp.client_mac
                                     ));
-                                    let offer_ip_pkt = Ipv4Packet {
-                                        src_ip: src_srv,
-                                        dst_ip: if !ip.dst_ip.is_broadcast() {
+                                    let offer_ip_pkt = Ipv4Packet::new(
+                                        src_srv,
+                                        if !ip.dst_ip.is_broadcast() {
                                             dhcp.gateway.unwrap_or(ip.src_ip)
                                         } else {
                                             offered_ip
                                         },
-                                        ttl: 64,
-                                        protocol: 17,
-                                        payload: L3Payload::Dhcp(DhcpPacket {
+                                        64,
+                                        17,
+                                        L3Payload::Dhcp(DhcpPacket {
                                             op: DhcpOp::Offer,
                                             client_mac: dhcp.client_mac,
                                             offered_ip: Some(offered_ip),
@@ -3377,7 +4051,18 @@ impl SimEngine {
                                             dns,
                                             server_ip: Some(src_srv),
                                         }),
-                                    };
+                                    );
+                                    if self
+                                        .evaluate_lo0_output_filter_v4(
+                                            topo,
+                                            dev.id,
+                                            &offer_ip_pkt,
+                                            None,
+                                        )
+                                        .is_some()
+                                    {
+                                        return;
+                                    }
                                     let relayed_ok = if !ip.dst_ip.is_broadcast()
                                         && dhcp.gateway.is_some()
                                     {
@@ -3429,13 +4114,13 @@ impl SimEngine {
                                                 if rel_dhcp.gateway.is_none() {
                                                     rel_dhcp.gateway = Some(giaddr);
                                                 }
-                                                let pkt = Ipv4Packet {
-                                                    src_ip: giaddr,
-                                                    dst_ip: srv,
-                                                    ttl: 64,
-                                                    protocol: 17,
-                                                    payload: L3Payload::Dhcp(rel_dhcp),
-                                                };
+                                                let pkt = Ipv4Packet::new(
+                                                    giaddr,
+                                                    srv,
+                                                    64,
+                                                    17,
+                                                    L3Payload::Dhcp(rel_dhcp),
+                                                );
                                                 let _ = self.forward_ip_from_device(
                                                     topo, dev, pkt, decisions, outputs,
                                                 );
@@ -3501,16 +4186,16 @@ impl SimEngine {
                                     "DHCP Server {} ACK for {}",
                                     dev.name, dhcp.client_mac
                                 ));
-                                let ack_ip_pkt = Ipv4Packet {
-                                    src_ip: srv_ip,
-                                    dst_ip: if !ip.dst_ip.is_broadcast() {
+                                let ack_ip_pkt = Ipv4Packet::new(
+                                    srv_ip,
+                                    if !ip.dst_ip.is_broadcast() {
                                         dhcp.gateway.unwrap_or(ip.src_ip)
                                     } else {
                                         dhcp.offered_ip.unwrap_or(Ipv4Addr::BROADCAST)
                                     },
-                                    ttl: 64,
-                                    protocol: 17,
-                                    payload: L3Payload::Dhcp(DhcpPacket {
+                                    64,
+                                    17,
+                                    L3Payload::Dhcp(DhcpPacket {
                                         op: DhcpOp::Ack,
                                         client_mac: dhcp.client_mac,
                                         offered_ip: dhcp.offered_ip,
@@ -3519,7 +4204,13 @@ impl SimEngine {
                                         dns: dhcp.dns,
                                         server_ip: Some(srv_ip),
                                     }),
-                                };
+                                );
+                                if self
+                                    .evaluate_lo0_output_filter_v4(topo, dev.id, &ack_ip_pkt, None)
+                                    .is_some()
+                                {
+                                    return;
+                                }
                                 let relayed_ok = if !ip.dst_ip.is_broadcast()
                                     && dhcp.gateway.is_some()
                                 {
@@ -3567,13 +4258,13 @@ impl SimEngine {
                                             if rel_dhcp.gateway.is_none() {
                                                 rel_dhcp.gateway = Some(giaddr);
                                             }
-                                            let pkt = Ipv4Packet {
-                                                src_ip: giaddr,
-                                                dst_ip: srv,
-                                                ttl: 64,
-                                                protocol: 17,
-                                                payload: L3Payload::Dhcp(rel_dhcp),
-                                            };
+                                            let pkt = Ipv4Packet::new(
+                                                giaddr,
+                                                srv,
+                                                64,
+                                                17,
+                                                L3Payload::Dhcp(rel_dhcp),
+                                            );
                                             let _ = self.forward_ip_from_device(
                                                 topo, dev, pkt, decisions, outputs,
                                             );
@@ -3662,13 +4353,14 @@ impl SimEngine {
                     IpAddr::V4(ip.src_ip),
                     IpAddr::V4(ip.dst_ip),
                     &ip.payload,
+                    frame.tcp_flags,
                     decisions,
                     dropped_reason,
                 ) {
                     return;
                 }
 
-                // Reverse NAT check for inbound/return reply packets (5-tuple keyed + protect locally originated flows)
+                // Reverse NAT check for inbound/return reply packets (5-tuple keyed + protect locally originated flows + P0-3 ICMP error embedded flow)
                 let (l3_proto, l3_sp, l3_dp) = extract_l3_ports(&ip.payload);
                 let (nat_proto, nat_wire_sp, nat_wire_dp) = extract_l3_nat_tuple(&ip.payload);
                 let in_zone = dev
@@ -3679,8 +4371,16 @@ impl SimEngine {
                 let wire_dst_ip = ip.dst_ip;
                 let wire_sp = l3_sp;
                 let wire_dp = l3_dp;
+                let wire_icmp_embedded = frame.icmp_embedded_v4;
+                let mut effective_icmp_embedded = wire_icmp_embedded;
                 let mut flow_lookup_dp = wire_dp;
+                let mut rev_snat_orig_ip: Option<Ipv4Addr> = None;
+                let mut rev_snat_wire_port: Option<u16> = None;
                 let mut nat_rewritten: Option<Ipv4Packet> = None;
+                let is_icmp_err = matches!(
+                    ip.payload,
+                    L3Payload::Icmp(IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable)
+                );
                 if !is_inbound_request(&ip.payload) {
                     let rev_key = if nat_proto == 1 {
                         (ip.dst_ip, ip.src_ip, 1u8, nat_wire_sp, 0u16)
@@ -3689,16 +4389,36 @@ impl SimEngine {
                     };
                     let local_flow_key =
                         (dev.id, rev_key.0, rev_key.1, rev_key.2, rev_key.3, rev_key.4);
-                    let is_icmp_err = matches!(
-                        ip.payload,
-                        L3Payload::Icmp(IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable)
-                    );
                     let matched_local_origin = if is_icmp_err {
-                        self.local_originated_flows
-                            .iter()
-                            .any(|((did, sip, _, p, _, _), &cnt)| {
-                                *did == dev.id && *sip == ip.dst_ip && *p == 1 && cnt > 0
-                            })
+                        if let Some(emb) = wire_icmp_embedded {
+                            let emb_local_key = (
+                                dev.id,
+                                emb.orig_src,
+                                emb.orig_dst,
+                                emb.orig_proto,
+                                emb.orig_src_port,
+                                emb.orig_dst_port,
+                            );
+                            if let Some(cnt) = self.local_originated_flows.get_mut(&emb_local_key) {
+                                if *cnt > 0 {
+                                    *cnt -= 1;
+                                    if *cnt == 0 {
+                                        self.local_originated_flows.remove(&emb_local_key);
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            self.local_originated_flows
+                                .iter()
+                                .any(|((did, sip, _, p, _, _), &cnt)| {
+                                    *did == dev.id && *sip == ip.dst_ip && *p == 1 && cnt > 0
+                                })
+                        }
                     } else if let Some(cnt) = self.local_originated_flows.get_mut(&local_flow_key) {
                         if *cnt > 0 {
                             *cnt -= 1;
@@ -3712,10 +4432,50 @@ impl SimEngine {
                     } else {
                         false
                     };
-                    if !matched_local_origin && !is_icmp_err {
-                        if let Some(&orig_src) = dev.nat_sessions.get(&rev_key) {
+                    if !matched_local_origin {
+                        if is_icmp_err {
+                            // P0-3: Reverse-SNAT upstream ICMP TimeExceeded/DestUnreachable using embedded original flow
+                            if let Some(emb) = wire_icmp_embedded {
+                                let emb_key = (
+                                    emb.orig_src,
+                                    emb.orig_dst,
+                                    emb.orig_proto,
+                                    emb.orig_src_port,
+                                    emb.orig_dst_port,
+                                );
+                                if let Some(&orig_src) = dev.nat_sessions.get(&emb_key) {
+                                    let mut p = ip.clone();
+                                    p.dst_ip = orig_src;
+                                    let orig_sp = dev
+                                        .nat_port_map
+                                        .get(&emb_key)
+                                        .copied()
+                                        .unwrap_or(emb.orig_src_port);
+                                    effective_icmp_embedded = Some(EmbeddedFlowV4 {
+                                        orig_src,
+                                        orig_dst: emb.orig_dst,
+                                        orig_proto: emb.orig_proto,
+                                        orig_src_port: orig_sp,
+                                        orig_dst_port: emb.orig_dst_port,
+                                    });
+                                    rev_snat_orig_ip = Some(orig_src);
+                                    rev_snat_wire_port = Some(emb.orig_src_port);
+                                    decisions.push(format!(
+                                        "Source NAT reverse translation (ICMP error): {} -> {orig_src}",
+                                        ip.dst_ip
+                                    ));
+                                    nat_rewritten = Some(p);
+                                }
+                            }
+                        } else if let Some(&orig_src) = dev.nat_sessions.get(&rev_key) {
                             let mut p = ip.clone();
                             p.dst_ip = orig_src;
+                            rev_snat_orig_ip = Some(orig_src);
+                            rev_snat_wire_port = Some(if nat_proto == 1 {
+                                nat_wire_sp
+                            } else {
+                                nat_wire_dp
+                            });
                             if let Some(&orig_sp) = dev.nat_port_map.get(&rev_key) {
                                 rewrite_l3_nat_dst_port(&mut p.payload, orig_sp);
                                 if nat_proto != 1 {
@@ -3730,22 +4490,49 @@ impl SimEngine {
                         }
                     }
                     let post_snat_dst = nat_rewritten.as_ref().map(|p| p.dst_ip).unwrap_or(ip.dst_ip);
-                    let dnat_rev = dev.security.lookup_dnat_reverse(
-                        l3_proto,
-                        ip.src_ip,
-                        l3_sp,
-                        post_snat_dst,
-                    );
+                    let dnat_rev = if is_icmp_err {
+                        wire_icmp_embedded.and_then(|emb| {
+                            dev.security.lookup_dnat_reverse(
+                                emb.orig_proto,
+                                emb.orig_dst,
+                                emb.orig_dst_port,
+                                post_snat_dst,
+                            )
+                        })
+                    } else {
+                        dev.security.lookup_dnat_reverse(
+                            l3_proto,
+                            ip.src_ip,
+                            l3_sp,
+                            post_snat_dst,
+                        )
+                    };
                     if let Some((vip_ip, vip_port)) = dnat_rev {
                         let mut p = nat_rewritten.take().unwrap_or_else(|| ip.clone());
-                        let old_src = p.src_ip;
-                        p.src_ip = vip_ip;
-                        if vip_port != 0 && vip_port != l3_sp {
-                            rewrite_l3_ports(&mut p.payload, Some(vip_port), None);
+                        if is_icmp_err {
+                            if let Some(ref mut emb) = effective_icmp_embedded {
+                                emb.orig_dst = vip_ip;
+                                if vip_port != 0 {
+                                    emb.orig_dst_port = vip_port;
+                                }
+                            }
+                            if p.src_ip
+                                == wire_icmp_embedded
+                                    .map(|e| e.orig_dst)
+                                    .unwrap_or(Ipv4Addr::UNSPECIFIED)
+                            {
+                                p.src_ip = vip_ip;
+                            }
+                        } else {
+                            let old_src = p.src_ip;
+                            p.src_ip = vip_ip;
+                            if vip_port != 0 && vip_port != l3_sp {
+                                rewrite_l3_ports(&mut p.payload, Some(vip_port), None);
+                            }
+                            decisions.push(format!(
+                                "Destination NAT reverse translation: {old_src} -> {vip_ip}"
+                            ));
                         }
-                        decisions.push(format!(
-                            "Destination NAT reverse translation: {old_src} -> {vip_ip}"
-                        ));
                         nat_rewritten = Some(p);
                     }
                 }
@@ -3758,66 +4545,88 @@ impl SimEngine {
                 let mut pending_static_dnat: Option<(usize, Ipv4Addr, u16, Ipv4Addr, Ipv4Addr, u16)> =
                     None;
                 if !is_return_nat {
-                    if let Some((inside_ip, rule_idx)) = apply_destination_static_nat(
+                    if let Some((inside_ip, rule_idx)) = apply_destination_static_nat_in_ri(
                         &dev.nat_rules,
                         ip.dst_ip,
                         Some(logical_if),
                         in_zone.as_deref(),
+                        ingress_vrf,
                     ) {
                         effective_ip.dst_ip = inside_ip;
                         pending_static_dnat =
                             Some((rule_idx, inside_ip, l3_dp, ip.src_ip, ip.dst_ip, l3_dp));
-                        decisions.push(format!(
-                            "Static NAT DNAT {} -> {inside_ip}",
-                            ip.dst_ip
-                        ));
+                        decisions.push(format!("Static NAT DNAT {} -> {inside_ip}", ip.dst_ip));
                         dnat_applied = Some((ip.dst_ip, Some(inside_ip), None));
                     } else if is_inbound_request(&ip.payload) && !dev.nat_rules.is_empty() {
-                        if let Some((inside_ip, opt_tport, rule_idx)) = apply_destination_nat(
+                        match evaluate_destination_nat_detailed(
                             &dev.nat_rules,
                             Some(ip.src_ip),
                             ip.dst_ip,
                             (l3_dp != 0).then_some(l3_dp),
                             Some(logical_if),
                             in_zone.as_deref(),
+                            ingress_vrf,
                         ) {
-                            effective_ip.dst_ip = inside_ip;
-                            if let Some(tp) = opt_tport {
-                                rewrite_l3_ports(&mut effective_ip.payload, None, Some(tp));
-                            }
-                            pending_dnat = Some((
+                            Some(NatLookupResult::Translated {
+                                ip: inside_ip,
+                                port: opt_tport,
                                 rule_idx,
-                                inside_ip,
-                                opt_tport.unwrap_or(l3_dp),
-                                ip.src_ip,
-                                ip.dst_ip,
-                                l3_dp,
-                            ));
-                            decisions.push(format!(
-                                "Destination NAT {} -> {inside_ip}{}",
-                                ip.dst_ip,
-                                opt_tport.map(|p| format!(":{p}")).unwrap_or_default()
-                            ));
-                            dnat_applied = Some((ip.dst_ip, Some(inside_ip), opt_tport));
+                                ..
+                            }) => {
+                                effective_ip.dst_ip = inside_ip;
+                                if let Some(tp) = opt_tport {
+                                    rewrite_l3_ports(&mut effective_ip.payload, None, Some(tp));
+                                }
+                                pending_dnat = Some((
+                                    rule_idx,
+                                    inside_ip,
+                                    opt_tport.unwrap_or(l3_dp),
+                                    ip.src_ip,
+                                    ip.dst_ip,
+                                    l3_dp,
+                                ));
+                                decisions.push(format!(
+                                    "Destination NAT {} -> {inside_ip}{}",
+                                    ip.dst_ip,
+                                    opt_tport.map(|p| format!(":{p}")).unwrap_or_default()
+                                ));
+                                dnat_applied = Some((ip.dst_ip, Some(inside_ip), opt_tport));
+                            }
+                            Some(NatLookupResult::Off { rule_idx }) => {
+                                if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                    if let Some(r) = mdev.nat_rules.get_mut(rule_idx) {
+                                        r.hit_count += 1;
+                                    }
+                                }
+                                decisions.push(format!(
+                                    "Destination NAT off rule matched for {}",
+                                    ip.dst_ip
+                                ));
+                            }
+                            None => {}
                         }
                     }
                 }
                 let ip = &effective_ip;
 
-                // Check if destination IP is one of this device's local IPs (within ingress VRF scope) or active VRRP Master VIP
+                // Check if destination IP is one of this device's local IPs (within ingress VRF scope) or active VRRP Master VIP in same VRF
                 let is_local_ip = dev
                     .l3_ips_in_vrf(ingress_vrf)
                     .iter()
                     .any(|(_, cidr)| cidr.addr == ip.dst_ip)
-                    || dev
-                        .vrrp_groups
-                        .iter()
-                        .any(|v| v.is_master && v.virtual_ip == ip.dst_ip);
+                    || dev.vrrp_groups.iter().any(|v| {
+                        v.is_master
+                            && v.virtual_ip == ip.dst_ip
+                            && dev
+                                .interfaces
+                                .get(&v.interface)
+                                .is_some_and(|i| i.routing_instance.as_deref() == ingress_vrf)
+                    });
 
                 if is_local_ip {
-                    // Enforce SRX zone host-inbound-traffic when configured on this zone/interface
+                    // P0-1: Enforce SRX zone host-inbound-traffic (including denying unbound interfaces on SRX with zones)
                     if let Some(svc) = host_inbound_service_for_payload(&ip.payload) {
-                        if !dev.security.allows_host_inbound_service(logical_if, svc) {
+                        if !device_allows_host_inbound_service(dev, logical_if, svc) {
                             let msg = format!(
                                 "Security zone host-inbound-traffic denied '{svc}' on {logical_if} ({} -> {})",
                                 ip.src_ip, ip.dst_ip
@@ -3832,28 +4641,24 @@ impl SimEngine {
                         dev.interfaces.get("lo0").and_then(|i| i.filter_input.as_ref())
                     {
                         if let Some(filter) = dev.firewall_filters.get(fname) {
-                            let (fp, sp, dp) = classify_l3_for_firewall_proto(&ip.payload);
-                            let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                                evaluate_junos_firewall_v4(
-                                    filter,
-                                    &mut mdev.firewall_counters,
-                                    ip.src_ip,
-                                    ip.dst_ip,
-                                    fp,
-                                    sp,
-                                    dp,
-                                )
-                            } else {
-                                FirewallActionKind::Accept
-                            };
-                            if act != FirewallActionKind::Accept {
+                            let eval = self.eval_firewall_v4(
+                                topo,
+                                dev,
+                                filter,
+                                ip.src_ip,
+                                ip.dst_ip,
+                                &ip.payload,
+                                frame.tcp_flags,
+                                pkt_bytes_v4,
+                            );
+                            if eval.action != FirewallActionKind::Accept {
                                 let msg = format!(
                                     "Junos lo0 firewall '{fname}' {:?} {} -> {}",
-                                    act, ip.src_ip, ip.dst_ip
+                                    eval.action, ip.src_ip, ip.dst_ip
                                 );
                                 decisions.push(msg.clone());
                                 *dropped_reason = Some(msg);
-                                if act == FirewallActionKind::Reject
+                                if eval.action == FirewallActionKind::Reject
                                     && !matches!(
                                         ip.payload,
                                         L3Payload::Icmp(
@@ -3861,16 +4666,28 @@ impl SimEngine {
                                         )
                                     )
                                 {
-                                    let unreach = Ipv4Packet {
-                                        src_ip: ip.dst_ip,
-                                        dst_ip: ip.src_ip,
-                                        ttl: 64,
-                                        protocol: 1,
-                                        payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                                    };
-                                    let _ = self.forward_ip_from_device_in_vrf(
-                                        topo, dev, ingress_vrf, unreach, decisions, outputs,
+                                    let unreach = Ipv4Packet::new(
+                                        ip.dst_ip,
+                                        ip.src_ip,
+                                        64,
+                                        1,
+                                        L3Payload::Icmp(IcmpPacket::DestUnreachable),
                                     );
+                                    if self
+                                        .evaluate_lo0_output_filter_v4(topo, dev.id, &unreach, None)
+                                        .is_none()
+                                    {
+                                        let _ = self.forward_ip_from_device_in_vrf_meta(
+                                            topo,
+                                            dev,
+                                            ingress_vrf,
+                                            unreach,
+                                            None,
+                                            Some(embedded_flow_v4(ip)),
+                                            decisions,
+                                            outputs,
+                                        );
+                                    }
                                 }
                                 return;
                             }
@@ -3906,21 +4723,32 @@ impl SimEngine {
                                 "Local ICMP Echo Request ({} -> {}) -> Echo Reply",
                                 ip.src_ip, ip.dst_ip
                             ));
-                            let reply_pkt = Ipv4Packet {
-                                src_ip: ip.dst_ip,
-                                dst_ip: ip.src_ip,
-                                ttl: 64,
-                                protocol: 1,
-                                payload: L3Payload::Icmp(IcmpPacket::EchoReply {
+                            let reply_pkt = Ipv4Packet::new(
+                                ip.dst_ip,
+                                ip.src_ip,
+                                64,
+                                1,
+                                L3Payload::Icmp(IcmpPacket::EchoReply {
                                     id: *id,
                                     seq: *seq,
                                 }),
-                            };
-                            let _ = self.forward_ip_from_device_in_vrf(
+                            );
+                            if let Some(reason) = self.evaluate_lo0_output_filter_v4(
+                                topo,
+                                dev.id,
+                                &reply_pkt,
+                                frame.l3_data_bytes,
+                            ) {
+                                decisions.push(reason.clone());
+                                *dropped_reason = Some(reason);
+                                return;
+                            }
+                            let _ = self.forward_ip_from_device_in_vrf_with_size(
                                 topo,
                                 dev,
                                 ingress_vrf,
                                 reply_pkt,
+                                frame.l3_data_bytes,
                                 decisions,
                                 outputs,
                             );
@@ -3932,6 +4760,7 @@ impl SimEngine {
                                 0,
                                 0,
                                 ip.src_ip,
+                                ip.ttl,
                                 icmp.clone(),
                             ));
                         }
@@ -3956,19 +4785,26 @@ impl SimEngine {
                                     "Web Server ({}) accepted HTTP GET {path} -> 200 OK",
                                     dev.name
                                 ));
-                                let reply_pkt = Ipv4Packet {
-                                    src_ip: ip.dst_ip,
-                                    dst_ip: ip.src_ip,
-                                    ttl: 64,
-                                    protocol: 6,
-                                    payload: L3Payload::HttpProbe {
+                                let reply_pkt = Ipv4Packet::new(
+                                    ip.dst_ip,
+                                    ip.src_ip,
+                                    64,
+                                    6,
+                                    L3Payload::HttpProbe {
                                         src_port: *dst_port,
                                         dst_port: *src_port,
                                         is_reply: true,
                                         path: path.clone(),
                                         status_code: 200,
                                     },
-                                };
+                                );
+                                if let Some(reason) = self.evaluate_lo0_output_filter_v4(
+                                    topo, dev.id, &reply_pkt, None,
+                                ) {
+                                    decisions.push(reason.clone());
+                                    *dropped_reason = Some(reason);
+                                    return;
+                                }
                                 let _ = self.forward_ip_from_device_in_vrf(
                                     topo,
                                     dev,
@@ -4001,18 +4837,25 @@ impl SimEngine {
                                         "DNS Server {} resolved '{}' -> {:?} / {:?}",
                                         dev.name, dns.hostname, v4, v6
                                     ));
-                                    let reply_pkt = Ipv4Packet {
-                                        src_ip: ip.dst_ip,
-                                        dst_ip: ip.src_ip,
-                                        ttl: 64,
-                                        protocol: 17,
-                                        payload: L3Payload::Dns(DnsPacket {
+                                    let reply_pkt = Ipv4Packet::new(
+                                        ip.dst_ip,
+                                        ip.src_ip,
+                                        64,
+                                        17,
+                                        L3Payload::Dns(DnsPacket {
                                             op: DnsOp::Response,
                                             hostname: dns.hostname.clone(),
                                             ipv4: v4,
                                             ipv6: v6,
                                         }),
-                                    };
+                                    );
+                                    if let Some(reason) = self.evaluate_lo0_output_filter_v4(
+                                        topo, dev.id, &reply_pkt, None,
+                                    ) {
+                                        decisions.push(reason.clone());
+                                        *dropped_reason = Some(reason);
+                                        return;
+                                    }
                                     let _ = self.forward_ip_from_device_in_vrf(
                                         topo,
                                         dev,
@@ -4162,12 +5005,12 @@ impl SimEngine {
                                     dev.name,
                                     srv_msg
                                 ));
-                                let reply_pkt = Ipv4Packet {
-                                    src_ip: ip.dst_ip,
-                                    dst_ip: ip.src_ip,
-                                    ttl: 64,
-                                    protocol: if proto.is_udp() { 17 } else { 6 },
-                                    payload: L3Payload::ServiceProbe {
+                                let reply_pkt = Ipv4Packet::new(
+                                    ip.dst_ip,
+                                    ip.src_ip,
+                                    64,
+                                    if proto.is_udp() { 17 } else { 6 },
+                                    L3Payload::ServiceProbe {
                                         proto: *proto,
                                         src_port: *dst_port,
                                         dst_port: *src_port,
@@ -4175,7 +5018,14 @@ impl SimEngine {
                                         detail: srv_msg,
                                         ok: srv_ok,
                                     },
-                                };
+                                );
+                                if let Some(reason) = self.evaluate_lo0_output_filter_v4(
+                                    topo, dev.id, &reply_pkt, None,
+                                ) {
+                                    decisions.push(reason.clone());
+                                    *dropped_reason = Some(reason);
+                                    return;
+                                }
                                 let _ = self.forward_ip_from_device_in_vrf(
                                     topo,
                                     dev,
@@ -4193,17 +5043,24 @@ impl SimEngine {
                                     "AC {} accepted CAPWAP Join-Request from AP '{ap_name}'",
                                     dev.name
                                 ));
-                                let reply_pkt = Ipv4Packet {
-                                    src_ip: ip.dst_ip,
-                                    dst_ip: ip.src_ip,
-                                    ttl: 64,
-                                    protocol: 17,
-                                    payload: L3Payload::Capwap {
+                                let reply_pkt = Ipv4Packet::new(
+                                    ip.dst_ip,
+                                    ip.src_ip,
+                                    64,
+                                    17,
+                                    L3Payload::Capwap {
                                         op: "Join-Ack".into(),
                                         ap_name: ap_name.clone(),
                                         ok: true,
                                     },
-                                };
+                                );
+                                if let Some(reason) = self.evaluate_lo0_output_filter_v4(
+                                    topo, dev.id, &reply_pkt, None,
+                                ) {
+                                    decisions.push(reason.clone());
+                                    *dropped_reason = Some(reason);
+                                    return;
+                                }
                                 let _ = self.forward_ip_from_device_in_vrf(
                                     topo,
                                     dev,
@@ -4241,48 +5098,17 @@ impl SimEngine {
                     return;
                 }
 
-                if ip.ttl <= 1 {
-                    decisions.push(format!(
-                        "TTL expired at {} -> sending ICMP Time Exceeded",
-                        dev.name
-                    ));
-                    let src_ip = dev
-                        .interfaces
-                        .get(logical_if)
-                        .and_then(|i| i.ipv4.first())
-                        .map(|c| c.addr)
-                        .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
-                        .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                    let te_pkt = Ipv4Packet {
-                        src_ip,
-                        dst_ip: ip.src_ip,
-                        ttl: 64,
-                        protocol: 1,
-                        payload: L3Payload::Icmp(IcmpPacket::TimeExceeded),
-                    };
-                    let _ = self.forward_ip_from_device_in_vrf(
-                        topo,
-                        dev,
-                        ingress_vrf,
-                        te_pkt,
-                        decisions,
-                        outputs,
-                    );
-                    return;
-                }
-
                 let mut fwd = ip.clone();
-                fwd.ttl -= 1;
-
-                let ingress_vrf = dev
-                    .interfaces
-                    .get(logical_if)
-                    .and_then(|i| i.routing_instance.as_deref());
+                let effective_vrf = match fbf_vrf.as_deref() {
+                    Some("master" | "default" | "inet.0") => None,
+                    Some(ri) => Some(ri),
+                    None => ingress_vrf,
+                };
 
                 // Compute ECMP flow hash once BEFORE SNAT so policy, interface SNAT, flow session, and forwarding select the exact same egress interface
                 let flow_hash = compute_flow_hash(&fwd);
                 let (out_if_name, egress_if_ip) =
-                    match resolve_route_with_hash(dev, ingress_vrf, fwd.dst_ip, flow_hash) {
+                    match resolve_route_with_hash(dev, effective_vrf, fwd.dst_ip, flow_hash) {
                         Some(RouteResolution::Forward(r)) => {
                             let eip = dev
                                 .interfaces
@@ -4293,6 +5119,10 @@ impl SimEngine {
                         }
                         _ => (None, None),
                     };
+                let out_ri = out_if_name
+                    .as_deref()
+                    .and_then(|oif| dev.interfaces.get(oif))
+                    .and_then(|i| i.routing_instance.as_deref());
                 let out_zone = out_if_name
                     .as_deref()
                     .and_then(|oif| dev.security.zone_name_for_interface(oif))
@@ -4303,42 +5133,183 @@ impl SimEngine {
                 let mut matched_policy_name = String::from("packet-mode");
                 let mut matched_log_close = false;
                 let mut nat_src_ip = None;
-                let is_return_session = !is_inbound_request(&fwd.payload)
-                    && if let (Some(fz), Some(tz)) = (in_zone.as_deref(), out_zone.as_deref()) {
+
+                // Clean stale PAT port mappings if sessions were cleared externally
+                if dev.security.flow_sessions.is_empty() {
+                    self.session_pat_ports.retain(|(did, _), _| *did != dev.id);
+                }
+
+                // P0-1 (#90 glue): Enforce SRX Default Deny via `has_security_enforcement()` unless explicit packet-mode or FBF packet-mode is active
+                let enforce_security_policies = !filter_packet_mode
+                    && dev.security.has_security_enforcement()
+                    && !is_explicit_packet_mode(dev, false);
+
+                // Match existing RETURN session (#90 glue: `find_session_for_icmp_error` & PAT `nat_src_port`)
+                let matched_return_idx: Option<usize> = if !is_inbound_request(&fwd.payload) {
+                    if let (Some(fz), Some(tz)) = (in_zone.as_deref(), out_zone.as_deref()) {
+                        if is_icmp_err {
+                            // P0-3: Match upstream ICMP TimeExceeded/DestUnreachable back to original forward session
+                            let emb_tuple = wire_icmp_embedded.map(|e| {
+                                (
+                                    e.orig_src,
+                                    e.orig_dst,
+                                    e.orig_proto,
+                                    e.orig_src_port,
+                                    e.orig_dst_port,
+                                )
+                            });
+                            dev.security
+                                .find_session_for_icmp_error(
+                                    Some(fz),
+                                    wire_dst_ip,
+                                    emb_tuple,
+                                )
+                                .filter(|&idx| {
+                                    dev.security
+                                        .flow_sessions
+                                        .get(idx)
+                                        .is_some_and(|s| s.from_zone == tz && s.to_zone == fz)
+                                })
+                        } else {
+                            // Normal return traffic: match PAT `nat_src_port` and orig_ip cleanly
+                            let exact_pat = dev.security.flow_sessions.iter().position(|s| {
+                                if s.is_ipv6
+                                    || s.to_zone != fz
+                                    || s.from_zone != tz
+                                    || s.protocol != fwd_proto
+                                {
+                                    return false;
+                                }
+                                let eff_dst = s.nat_dst_ip.unwrap_or(s.dst_ip);
+                                let eff_src = s.nat_src_ip.unwrap_or(s.src_ip);
+                                let eff_dport = s.nat_dst_port.unwrap_or(s.dst_port);
+                                if wire_src_ip != eff_dst || wire_dst_ip != eff_src {
+                                    return false;
+                                }
+                                if let Some(orig_ip) = rev_snat_orig_ip {
+                                    if s.src_ip != orig_ip {
+                                        return false;
+                                    }
+                                }
+                                if let Some(wp) = rev_snat_wire_port {
+                                    if let Some(nsp) = s.nat_src_port {
+                                        if wp != nsp {
+                                            return false;
+                                        }
+                                    } else if let Some(&(_, x_sp)) =
+                                        self.session_pat_ports.get(&(dev.id, s.id))
+                                    {
+                                        if wp != x_sp {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                if fwd_proto == 1 {
+                                    true
+                                } else {
+                                    let eff_sport = s.nat_src_port.unwrap_or(s.src_port);
+                                    wire_sp == eff_dport
+                                        && (wire_dp == eff_sport || flow_lookup_dp == s.src_port)
+                                }
+                            });
+                            exact_pat.or_else(|| {
+                                dev.security.find_matching_flow_session_in_zones(
+                                    fz,
+                                    tz,
+                                    wire_src_ip,
+                                    wire_dst_ip,
+                                    fwd_proto,
+                                    wire_sp,
+                                    wire_dp,
+                                )
+                            })
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let is_return_session = matched_return_idx.is_some();
+
+                // P0-4 (#90 glue): Forward Session Fast-Path via `find_forward_flow_session`
+                let matched_fwd_idx: Option<usize> = if is_inbound_request(&fwd.payload)
+                    && (enforce_security_policies || !dev.security.zones.is_empty())
+                {
+                    if let (Some(fz), Some(tz)) = (in_zone.as_deref(), out_zone.as_deref()) {
                         dev.security
-                            .find_matching_flow_session_in_zones(
+                            .find_forward_flow_session(
                                 fz,
                                 tz,
                                 wire_src_ip,
                                 wire_dst_ip,
                                 fwd_proto,
                                 wire_sp,
-                                flow_lookup_dp,
+                                wire_dp,
                             )
-                            .is_some()
+                            .filter(|&idx| {
+                                let s = &dev.security.flow_sessions[idx];
+                                if enforce_security_policies
+                                    && !session_policy_still_active(&dev.security, s)
+                                {
+                                    return false;
+                                }
+                                if let Some(&(orig_nsp, _)) =
+                                    self.session_pat_ports.get(&(dev.id, s.id))
+                                {
+                                    orig_nsp == nat_wire_sp
+                                } else {
+                                    true
+                                }
+                            })
                     } else {
-                        false
-                    };
+                        None
+                    }
+                } else {
+                    None
+                };
+                let is_forward_fast_path = matched_fwd_idx.is_some();
 
-                // SRX Security Policy enforcement (only when `security policies` are configured)
-                if dev.security.has_security_policies {
+                // SRX Security Policy enforcement (Slow-Path only; skipped on Return & Forward Fast-Path sessions)
+                if enforce_security_policies {
                     if is_return_session {
                         decisions.push(format!(
                             "Security flow session matched return traffic {} -> {}",
                             fwd.src_ip, fwd.dst_ip
                         ));
+                    } else if let Some(fidx) = matched_fwd_idx {
+                        let s = &dev.security.flow_sessions[fidx];
+                        matched_policy_name = s.policy_name.clone();
+                        decisions.push(format!(
+                            "Security flow session #{} fast-path hit ({} -> {})",
+                            s.id, fwd.src_ip, fwd.dst_ip
+                        ));
                     } else if let (Some(fz), Some(tz)) = (in_zone.as_deref(), out_zone.as_deref()) {
                         let eval = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                            mdev.security.evaluate_policies_ip(
-                                fz,
-                                tz,
-                                IpAddr::V4(fwd.src_ip),
-                                IpAddr::V4(fwd.dst_ip),
-                                fwd_proto,
-                                fwd_sp,
-                                fwd_dp,
-                                true,
-                            )
+                            mdev.security
+                                .evaluate_policies_ip(
+                                    fz,
+                                    tz,
+                                    IpAddr::V4(fwd.src_ip),
+                                    IpAddr::V4(fwd.dst_ip),
+                                    fwd_proto,
+                                    fwd_sp,
+                                    fwd_dp,
+                                    true,
+                                )
+                                .or_else(|| {
+                                    let default_act = if mdev.security.default_policy_permit {
+                                        SecurityPolicyAction::Permit
+                                    } else {
+                                        SecurityPolicyAction::Deny
+                                    };
+                                    Some((
+                                        "default-policy".to_string(),
+                                        default_act,
+                                        false,
+                                        false,
+                                    ))
+                                })
                         } else {
                             None
                         };
@@ -4369,37 +5340,43 @@ impl SimEngine {
                                         ));
                                     }
                                 }
-                                if action == SecurityPolicyAction::Reject
-                                    && !matches!(
-                                        fwd.payload,
-                                        L3Payload::Icmp(
-                                            IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded
-                                        )
-                                    )
-                                {
+                                if action == SecurityPolicyAction::Reject && !is_icmp_err {
                                     let src_ip = dev
                                         .interfaces
                                         .get(logical_if)
                                         .and_then(|i| i.ipv4.first())
                                         .map(|c| c.addr)
-                                        .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+                                        .or_else(|| {
+                                            dev.l3_ips_in_vrf(ingress_vrf)
+                                                .first()
+                                                .map(|(_, c)| c.addr)
+                                        })
                                         .unwrap_or(Ipv4Addr::UNSPECIFIED);
                                     if !src_ip.is_unspecified() {
-                                        let unreach = Ipv4Packet {
+                                        let unreach = Ipv4Packet::new(
                                             src_ip,
-                                            dst_ip: fwd.src_ip,
-                                            ttl: 64,
-                                            protocol: 1,
-                                            payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                                        };
-                                        let _ = self.forward_ip_from_device_in_vrf(
-                                            topo,
-                                            dev,
-                                            ingress_vrf,
-                                            unreach,
-                                            decisions,
-                                            outputs,
+                                            fwd.src_ip,
+                                            64,
+                                            1,
+                                            L3Payload::Icmp(IcmpPacket::DestUnreachable),
                                         );
+                                        if self
+                                            .evaluate_lo0_output_filter_v4(
+                                                topo, dev.id, &unreach, None,
+                                            )
+                                            .is_none()
+                                        {
+                                            let _ = self.forward_ip_from_device_in_vrf_meta(
+                                                topo,
+                                                dev,
+                                                ingress_vrf,
+                                                unreach,
+                                                None,
+                                                Some(embedded_flow_v4(&fwd)),
+                                                decisions,
+                                                outputs,
+                                            );
+                                        }
                                     }
                                 }
                                 return;
@@ -4436,8 +5413,55 @@ impl SimEngine {
                     }
                 }
 
-                // Commit Destination / Static NAT hit count and reverse state only after security policy permits
-                if out_if_name.is_some() {
+                // Phase B P1: TTL expiration check AFTER SRX security policy so denied packets never leak TimeExceeded
+                if fwd.ttl <= 1 {
+                    decisions.push(format!(
+                        "TTL expired at {} -> sending ICMP Time Exceeded",
+                        dev.name
+                    ));
+                    if !is_icmp_err {
+                        let src_ip = dev
+                            .interfaces
+                            .get(logical_if)
+                            .and_then(|i| i.ipv4.first())
+                            .map(|c| c.addr)
+                            .or_else(|| {
+                                dev.l3_ips_in_vrf(ingress_vrf)
+                                    .first()
+                                    .map(|(_, c)| c.addr)
+                            })
+                            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                        if !src_ip.is_unspecified() {
+                            let te_pkt = Ipv4Packet::new(
+                                src_ip,
+                                fwd.src_ip,
+                                64,
+                                1,
+                                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v4(topo, dev.id, &te_pkt, None)
+                                .is_none()
+                            {
+                                let _ = self.forward_ip_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    ingress_vrf,
+                                    te_pkt,
+                                    None,
+                                    Some(embedded_flow_v4(&fwd)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                fwd.ttl -= 1;
+
+                // Commit Destination / Static NAT hit count and reverse state only after security policy permits (slow-path only)
+                if !is_forward_fast_path && out_if_name.is_some() {
                     for (rule_idx, inside_ip, inside_port, orig_src, vip_ip, vip_port) in
                         pending_static_dnat.into_iter().chain(pending_dnat)
                     {
@@ -4457,9 +5481,34 @@ impl SimEngine {
                     }
                 }
 
-                // Source NAT on new transit flows if configured (5-tuple keyed with PAT port/ICMP-ID disambiguation)
-                if !is_return_nat && !is_return_session && out_if_name.is_some() && !dev.nat_rules.is_empty() {
-                    if let Some((snat_ip, rule_idx)) = apply_source_nat_with_zones(
+                // Forward Fast-Path: re-apply session's recorded Source NAT / PAT translation directly
+                let mut recorded_pat_pair: Option<(u16, u16)> = None;
+                if let Some(fidx) = matched_fwd_idx {
+                    let sess_snap = dev.security.flow_sessions[fidx].clone();
+                    if let Some(snat_ip) = sess_snap.nat_src_ip {
+                        fwd.src_ip = snat_ip;
+                        nat_src_ip = Some(snat_ip);
+                        if let Some(x_nsp) = sess_snap.nat_src_port {
+                            rewrite_l3_nat_src_port(&mut fwd.payload, x_nsp);
+                        } else if let Some(&(orig_nsp, x_nsp)) =
+                            self.session_pat_ports.get(&(dev.id, sess_snap.id))
+                        {
+                            if x_nsp != orig_nsp {
+                                rewrite_l3_nat_src_port(&mut fwd.payload, x_nsp);
+                            }
+                        }
+                        decisions.push(format!(
+                            "Source NAT fast-path translated {} -> {}",
+                            orig_src_ip, snat_ip
+                        ));
+                    }
+                } else if !is_return_nat
+                    && !is_return_session
+                    && out_if_name.is_some()
+                    && !dev.nat_rules.is_empty()
+                {
+                    // Source NAT on new transit flows (#90 glue: `evaluate_source_nat_detailed`, `NatLookupResult::Off`, `port_no_translation`)
+                    match evaluate_source_nat_detailed(
                         &dev.nat_rules,
                         fwd.src_ip,
                         Some(fwd.dst_ip),
@@ -4468,105 +5517,122 @@ impl SimEngine {
                         out_if_name.as_deref(),
                         in_zone.as_deref(),
                         out_zone.as_deref(),
+                        ingress_vrf,
+                        out_ri,
                     ) {
-                        let orig_src = fwd.src_ip;
-                        let (snat_proto, orig_sp, orig_dp) = extract_l3_nat_tuple(&fwd.payload);
-                        let is_pat = dev
-                            .nat_rules
-                            .get(rule_idx)
-                            .is_some_and(|r| matches!(r.kind, NatKind::InterfacePat | NatKind::SourcePat));
-                        let can_remap_port = is_pat
-                            && matches!(
-                                fwd.payload,
-                                L3Payload::Icmp(IcmpPacket::EchoRequest { .. })
-                                    | L3Payload::HttpProbe { .. }
-                                    | L3Payload::ServiceProbe { .. }
-                            );
-                        let existing_xlated = topo.devices.get(&dev.id).and_then(|d| {
-                            d.nat_sessions.iter().find_map(|(k, &v)| {
-                                if k.0 == snat_ip
-                                    && k.1 == fwd.dst_ip
-                                    && k.2 == snat_proto
-                                    && k.4 == orig_dp
-                                    && v == orig_src
-                                {
-                                    let mapped_orig = d.nat_port_map.get(k).copied().unwrap_or(k.3);
-                                    if mapped_orig == orig_sp {
-                                        return Some(k.3);
-                                    }
+                        Some(NatLookupResult::Off { rule_idx }) => {
+                            if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                if let Some(r) = mdev.nat_rules.get_mut(rule_idx) {
+                                    r.hit_count += 1;
                                 }
-                                None
-                            })
-                        });
-                        let xlated_sp = if let Some(sp) = existing_xlated {
-                            sp
-                        } else {
-                            let is_slot_taken = |cand_sp: u16| -> bool {
-                                let k = (snat_ip, fwd.dst_ip, snat_proto, cand_sp, orig_dp);
-                                let taken_by_other_nat = topo
-                                    .devices
-                                    .get(&dev.id)
-                                    .and_then(|d| d.nat_sessions.get(&k))
-                                    .is_some_and(|&owner| owner != orig_src);
-                                let taken_by_local = self
-                                    .local_originated_flows
-                                    .get(&(dev.id, snat_ip, fwd.dst_ip, snat_proto, cand_sp, orig_dp))
-                                    .copied()
-                                    .unwrap_or(0)
-                                    > 0;
-                                taken_by_other_nat || taken_by_local
-                            };
-                            if !can_remap_port || !is_slot_taken(orig_sp) {
-                                orig_sp
+                            }
+                            decisions.push(format!("Source NAT off rule matched for {}", fwd.src_ip));
+                        }
+                        Some(NatLookupResult::Translated {
+                            ip: snat_ip,
+                            rule_idx,
+                            port_no_translation,
+                            ..
+                        }) => {
+                            let orig_src = fwd.src_ip;
+                            let (snat_proto, orig_sp, orig_dp) = extract_l3_nat_tuple(&fwd.payload);
+                            let is_pat = dev.nat_rules.get(rule_idx).is_some_and(|r| {
+                                matches!(r.kind, NatKind::InterfacePat | NatKind::SourcePat)
+                            });
+                            let can_remap_port = !port_no_translation
+                                && is_pat
+                                && matches!(
+                                    fwd.payload,
+                                    L3Payload::Icmp(IcmpPacket::EchoRequest { .. })
+                                        | L3Payload::HttpProbe { .. }
+                                        | L3Payload::ServiceProbe { .. }
+                                );
+                            let existing_xlated = topo.devices.get(&dev.id).and_then(|d| {
+                                d.nat_sessions.iter().find_map(|(k, &v)| {
+                                    if k.0 == snat_ip
+                                        && k.1 == fwd.dst_ip
+                                        && k.2 == snat_proto
+                                        && k.4 == orig_dp
+                                        && v == orig_src
+                                    {
+                                        let mapped_orig =
+                                            d.nat_port_map.get(k).copied().unwrap_or(k.3);
+                                        if mapped_orig == orig_sp {
+                                            return Some(k.3);
+                                        }
+                                    }
+                                    None
+                                })
+                            });
+                            let xlated_sp = if let Some(sp) = existing_xlated {
+                                sp
                             } else {
-                                let range = if snat_proto == 1 {
-                                    0x8000u16..=0xfffe
-                                } else {
-                                    40000u16..=65000
+                                let is_slot_taken = |cand_sp: u16| -> bool {
+                                    let k = (snat_ip, fwd.dst_ip, snat_proto, cand_sp, orig_dp);
+                                    let taken_by_other_nat = topo
+                                        .devices
+                                        .get(&dev.id)
+                                        .and_then(|d| d.nat_sessions.get(&k))
+                                        .is_some_and(|&owner| owner != orig_src);
+                                    let taken_by_local = self
+                                        .local_originated_flows
+                                        .get(&(
+                                            dev.id, snat_ip, fwd.dst_ip, snat_proto, cand_sp,
+                                            orig_dp,
+                                        ))
+                                        .copied()
+                                        .unwrap_or(0)
+                                        > 0;
+                                    taken_by_other_nat || taken_by_local
                                 };
-                                range
-                                    .into_iter()
-                                    .find(|&cand| !is_slot_taken(cand))
-                                    .unwrap_or(orig_sp)
-                            }
-                        };
-                        if xlated_sp != orig_sp {
-                            rewrite_l3_nat_src_port(&mut fwd.payload, xlated_sp);
-                        }
-                        fwd.src_ip = snat_ip;
-                        nat_src_ip = Some(snat_ip);
-                        let sess_key = (snat_ip, fwd.dst_ip, snat_proto, xlated_sp, orig_dp);
-                        if !can_remap_port {
-                            // Clear any stale timed-out local entry on non-remappable protocols (e.g. DNS)
-                            self.local_originated_flows.remove(&(
-                                dev.id,
-                                snat_ip,
-                                fwd.dst_ip,
-                                snat_proto,
-                                xlated_sp,
-                                orig_dp,
-                            ));
-                        }
-                        if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                            mdev.nat_sessions.insert(sess_key, orig_src);
+                                if !can_remap_port || !is_slot_taken(orig_sp) {
+                                    orig_sp
+                                } else {
+                                    let range = if snat_proto == 1 {
+                                        0x8000u16..=0xfffe
+                                    } else {
+                                        40000u16..=65000
+                                    };
+                                    range
+                                        .into_iter()
+                                        .find(|&cand| !is_slot_taken(cand))
+                                        .unwrap_or(orig_sp)
+                                }
+                            };
                             if xlated_sp != orig_sp {
-                                mdev.nat_port_map.insert(sess_key, orig_sp);
-                            } else {
-                                mdev.nat_port_map.remove(&sess_key);
+                                rewrite_l3_nat_src_port(&mut fwd.payload, xlated_sp);
                             }
-                            if let Some(r) = mdev.nat_rules.get_mut(rule_idx) {
-                                r.hit_count += 1;
+                            fwd.src_ip = snat_ip;
+                            nat_src_ip = Some(snat_ip);
+                            recorded_pat_pair = Some((orig_sp, xlated_sp));
+                            let sess_key = (snat_ip, fwd.dst_ip, snat_proto, xlated_sp, orig_dp);
+                            if !can_remap_port {
+                                // Clear any stale timed-out local entry on non-remappable protocols (e.g. DNS)
+                                self.local_originated_flows.remove(&(
+                                    dev.id, snat_ip, fwd.dst_ip, snat_proto, xlated_sp, orig_dp,
+                                ));
                             }
+                            if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                mdev.nat_sessions.insert(sess_key, orig_src);
+                                if xlated_sp != orig_sp {
+                                    mdev.nat_port_map.insert(sess_key, orig_sp);
+                                } else {
+                                    mdev.nat_port_map.remove(&sess_key);
+                                }
+                                if let Some(r) = mdev.nat_rules.get_mut(rule_idx) {
+                                    r.hit_count += 1;
+                                }
+                            }
+                            decisions
+                                .push(format!("Source NAT translated {} -> {}", orig_src, snat_ip));
                         }
-                        decisions.push(format!(
-                            "Source NAT translated {} -> {}",
-                            orig_src, snat_ip
-                        ));
+                        None => {}
                     }
                 }
 
                 // Record or update security flow session when security policies or zones are configured
-                if (dev.security.has_security_policies || !dev.security.zones.is_empty())
+                let pkt_bytes = pkt_bytes_v4;
+                if (enforce_security_policies || !dev.security.zones.is_empty())
                     && out_if_name.is_some()
                 {
                     if let (Some(fz), Some(tz), Some(oif)) = (
@@ -4574,47 +5640,36 @@ impl SimEngine {
                         out_zone.as_deref(),
                         out_if_name.as_deref(),
                     ) {
-                        if !is_inbound_request(&fwd.payload) {
-                            if is_return_session || is_return_nat {
-                                if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                                    if mdev
-                                        .security
-                                        .find_matching_flow_session_in_zones(
-                                            fz,
-                                            tz,
-                                            wire_src_ip,
-                                            wire_dst_ip,
-                                            fwd_proto,
-                                            wire_sp,
-                                            flow_lookup_dp,
-                                        )
-                                        .is_some()
-                                    {
-                                        mdev.security.record_flow_session(
-                                            logical_if,
-                                            oif,
-                                            fz,
-                                            tz,
-                                            wire_src_ip,
-                                            wire_dst_ip,
-                                            wire_sp,
-                                            flow_lookup_dp,
-                                            None,
-                                            None,
-                                            None,
-                                            fwd_proto,
-                                            &matched_policy_name,
-                                        );
-                                    }
+                        if let Some(ridx) = matched_return_idx {
+                            if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                if let Some(s) = mdev.security.flow_sessions.get_mut(ridx) {
+                                    s.packets += 1;
+                                    s.bytes += pkt_bytes.max(64);
                                 }
                             }
-                        } else {
+                        } else if let Some(fidx) = matched_fwd_idx {
+                            if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                                if let Some(s) = mdev.security.flow_sessions.get_mut(fidx) {
+                                    s.packets += 1;
+                                    s.bytes += pkt_bytes.max(64);
+                                }
+                            }
+                        } else if is_inbound_request(&fwd.payload) {
                             let (sess_dst, sess_nat_dst, sess_nat_dport) = match dnat_applied {
                                 Some((orig_d, nat_d, nat_dp)) => (orig_d, nat_d, nat_dp),
                                 None => (fwd.dst_ip, None, None),
                             };
                             if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                                mdev.security.record_flow_session_with_log(
+                                let p_idx =
+                                    mdev.security.policy_index_for(fz, tz, &matched_policy_name);
+                                let nat_src_port = recorded_pat_pair.and_then(|(orig_sp, x_sp)| {
+                                    if fwd_proto == 1 {
+                                        (x_sp != orig_sp).then_some(x_sp)
+                                    } else {
+                                        Some(x_sp)
+                                    }
+                                });
+                                let sid = mdev.security.record_flow_session_full(
                                     logical_if,
                                     oif,
                                     fz,
@@ -4624,19 +5679,28 @@ impl SimEngine {
                                     fwd_sp,
                                     l3_dp,
                                     nat_src_ip,
+                                    nat_src_port,
                                     sess_nat_dst,
                                     sess_nat_dport,
                                     fwd_proto,
                                     &matched_policy_name,
+                                    p_idx,
                                     matched_log_close,
                                 );
+                                if let Some((orig_nsp, x_nsp)) = recorded_pat_pair {
+                                    self.session_pat_ports
+                                        .insert((dev.id, sid), (orig_nsp, x_nsp));
+                                } else {
+                                    self.session_pat_ports
+                                        .insert((dev.id, sid), (nat_wire_sp, nat_wire_sp));
+                                }
                             }
                         }
                     }
                 }
                 decisions.push(format!(
                     "L3 Routing lookup{} for {} (TTL decremented to {})",
-                    ingress_vrf
+                    effective_vrf
                         .map(|v| format!(" [VRF {v}]"))
                         .unwrap_or_default(),
                     fwd.dst_ip,
@@ -4645,9 +5709,10 @@ impl SimEngine {
                 if let Err(reason) = self.forward_ip_from_device_in_vrf_with_size_and_hash(
                     topo,
                     dev,
-                    ingress_vrf,
+                    effective_vrf,
                     fwd,
                     frame.l3_data_bytes,
+                    effective_icmp_embedded,
                     flow_hash,
                     decisions,
                     outputs,
@@ -4660,15 +5725,16 @@ impl SimEngine {
                     .interfaces
                     .get(logical_if)
                     .and_then(|i| i.routing_instance.as_deref());
+                let pkt_bytes_v6 = u64::from(frame.l3_data_bytes.unwrap_or(56)) + 48;
+                let mut fbf_vrf_v6: Option<String> = None;
+                let mut filter_packet_mode_v6 = false;
                 // Evaluate Junos IPv6 ingress firewall filter if configured
                 let v6_in_name = dev.interfaces.get(logical_if).and_then(|i| {
                     i.filter_input_v6.as_ref().or_else(|| {
-                        i.filter_input
-                            .as_ref()
-                            .filter(|n| {
-                                dev.firewall_filters_v6.contains_key(*n)
-                                    || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
-                            })
+                        i.filter_input.as_ref().filter(|n| {
+                            dev.firewall_filters_v6.contains_key(*n)
+                                || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                        })
                     })
                 });
                 if let Some(fname) = v6_in_name {
@@ -4677,28 +5743,24 @@ impl SimEngine {
                         .get(fname)
                         .or_else(|| dev.firewall_filters.get(fname).filter(|f| f.is_v6));
                     if let Some(filter) = filter_opt {
-                        let (fp, sp, dp) = classify_l3_for_firewall_proto(&ip6.payload);
-                        let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                            evaluate_junos_firewall_v6(
-                                filter,
-                                &mut mdev.firewall_counters,
-                                ip6.src_ip,
-                                ip6.dst_ip,
-                                fp,
-                                sp,
-                                dp,
-                            )
-                        } else {
-                            FirewallActionKind::Accept
-                        };
-                        if act != FirewallActionKind::Accept {
+                        let eval = self.eval_firewall_v6(
+                            topo,
+                            dev,
+                            filter,
+                            ip6.src_ip,
+                            ip6.dst_ip,
+                            &ip6.payload,
+                            frame.tcp_flags,
+                            pkt_bytes_v6,
+                        );
+                        if eval.action != FirewallActionKind::Accept {
                             let msg = format!(
                                 "Junos IPv6 firewall '{fname}' on {logical_if} {:?} {} -> {}",
-                                act, ip6.src_ip, ip6.dst_ip
+                                eval.action, ip6.src_ip, ip6.dst_ip
                             );
                             decisions.push(msg.clone());
                             *dropped_reason = Some(msg);
-                            if act == FirewallActionKind::Reject
+                            if eval.action == FirewallActionKind::Reject
                                 && !matches!(
                                     ip6.payload,
                                     L3Payload::Icmp(
@@ -4711,32 +5773,71 @@ impl SimEngine {
                                     .get(logical_if)
                                     .and_then(|i| i.ipv6.first())
                                     .map(|c| c.addr)
-                                    .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                                    .or_else(|| {
+                                        dev.l3_ipv6s_in_vrf(ingress_vrf)
+                                            .first()
+                                            .map(|(_, c)| c.addr)
+                                    })
                                     .unwrap_or(Ipv6Addr::UNSPECIFIED);
                                 if src_ip != Ipv6Addr::UNSPECIFIED {
-                                    let unreach = Ipv6Packet {
+                                    let unreach = Ipv6Packet::new(
                                         src_ip,
-                                        dst_ip: ip6.src_ip,
-                                        hop_limit: 64,
-                                        next_header: 58,
-                                        payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                                    };
-                                    self.forward_ipv6_from_device(
-                                        topo, dev, unreach, decisions, outputs,
+                                        ip6.src_ip,
+                                        64,
+                                        58,
+                                        L3Payload::Icmp(IcmpPacket::DestUnreachable),
                                     );
+                                    if self
+                                        .evaluate_lo0_output_filter_v6(topo, dev.id, &unreach, None)
+                                        .is_none()
+                                    {
+                                        self.forward_ipv6_from_device_in_vrf_meta(
+                                            topo,
+                                            dev,
+                                            ingress_vrf,
+                                            unreach,
+                                            None,
+                                            Some(embedded_flow_v6(ip6)),
+                                            decisions,
+                                            outputs,
+                                        );
+                                    }
                                 }
                             }
                             return;
                         }
+                        if let Some(ri) = eval.routing_instance {
+                            decisions.push(format!(
+                                "Junos IPv6 FBF filter '{fname}' redirected to routing-instance '{ri}'"
+                            ));
+                            fbf_vrf_v6 = Some(ri);
+                        }
+                        if eval.packet_mode {
+                            decisions.push(format!(
+                                "Junos IPv6 firewall '{fname}' set packet-mode bypass"
+                            ));
+                            filter_packet_mode_v6 = true;
+                        }
                     }
                 }
-                let _ = ingress_vrf;
+                let effective_vrf_v6 = match fbf_vrf_v6.as_deref() {
+                    Some("master" | "default" | "inet6.0") => None,
+                    Some(ri) => Some(ri),
+                    None => ingress_vrf,
+                };
                 self.handle_ipv6_payload(
                     topo,
                     dev,
                     logical_if,
+                    effective_vrf_v6,
+                    ingress_vlan,
+                    local_mac,
+                    frame.src_mac,
                     ip6,
                     frame.l3_data_bytes,
+                    frame.icmp_embedded_v6,
+                    frame.tcp_flags,
+                    filter_packet_mode_v6,
                     decisions,
                     outputs,
                     dropped_reason,
@@ -4816,7 +5917,6 @@ impl SimEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn forward_ip_from_device_in_vrf_with_size(
         &mut self,
         topo: &mut Topology,
@@ -4827,6 +5927,23 @@ impl SimEngine {
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
     ) -> Result<(), String> {
+        self.forward_ip_from_device_in_vrf_meta(
+            topo, dev, vrf, pkt, data_bytes, None, decisions, outputs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_ip_from_device_in_vrf_meta(
+        &mut self,
+        topo: &mut Topology,
+        dev: &Device,
+        vrf: Option<&str>,
+        pkt: Ipv4Packet,
+        data_bytes: Option<u16>,
+        icmp_embedded: Option<EmbeddedFlowV4>,
+        decisions: &mut Vec<String>,
+        outputs: &mut Vec<(String, EthernetFrame)>,
+    ) -> Result<(), String> {
         let flow_hash = compute_flow_hash(&pkt);
         self.forward_ip_from_device_in_vrf_with_size_and_hash(
             topo,
@@ -4834,6 +5951,7 @@ impl SimEngine {
             vrf,
             pkt,
             data_bytes,
+            icmp_embedded,
             flow_hash,
             decisions,
             outputs,
@@ -4848,6 +5966,7 @@ impl SimEngine {
         vrf: Option<&str>,
         pkt: Ipv4Packet,
         data_bytes: Option<u16>,
+        icmp_embedded: Option<EmbeddedFlowV4>,
         flow_hash: u64,
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
@@ -4871,20 +5990,35 @@ impl SimEngine {
                     L3Payload::Icmp(IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded)
                 ) {
                     let src_ip = dev
-                        .primary_l3_ips()
+                        .l3_ips_in_vrf(vrf)
                         .first()
                         .map(|(_, c)| c.addr)
+                        .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
                         .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                    let unreach = Ipv4Packet {
-                        src_ip,
-                        dst_ip: pkt.src_ip,
-                        ttl: 64,
-                        protocol: 1,
-                        payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                    };
-                    let _ = self.forward_ip_from_device_in_vrf(
-                        topo, dev, vrf, unreach, decisions, outputs,
-                    );
+                    if !src_ip.is_unspecified() {
+                        let unreach = Ipv4Packet::new(
+                            src_ip,
+                            pkt.src_ip,
+                            64,
+                            1,
+                            L3Payload::Icmp(IcmpPacket::DestUnreachable),
+                        );
+                        if self
+                            .evaluate_lo0_output_filter_v4(topo, dev.id, &unreach, None)
+                            .is_none()
+                        {
+                            let _ = self.forward_ip_from_device_in_vrf_meta(
+                                topo,
+                                dev,
+                                vrf,
+                                unreach,
+                                None,
+                                Some(embedded_flow_v4(&pkt)),
+                                decisions,
+                                outputs,
+                            );
+                        }
+                    }
                 }
                 return Err(format!("Static reject route for {}", pkt.dst_ip));
             }
@@ -4894,6 +6028,53 @@ impl SimEngine {
             }
         };
 
+        // Enforce explicit egress interface MTU when configured
+        if let Some(mtu_err) = check_interface_mtu_v4(
+            dev,
+            &route.egress_if,
+            data_bytes,
+            route.mpls_push_labels.len(),
+        ) {
+            decisions.push(mtu_err.clone());
+            if !matches!(
+                pkt.payload,
+                L3Payload::Icmp(IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded)
+            ) {
+                let src_ip = dev
+                    .interfaces
+                    .get(&route.egress_if)
+                    .and_then(|i| i.ipv4.first())
+                    .map(|c| c.addr)
+                    .or_else(|| dev.l3_ips_in_vrf(vrf).first().map(|(_, c)| c.addr))
+                    .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                if !src_ip.is_unspecified() {
+                    let unreach = Ipv4Packet::new(
+                        src_ip,
+                        pkt.src_ip,
+                        64,
+                        1,
+                        L3Payload::Icmp(IcmpPacket::DestUnreachable),
+                    );
+                    if self
+                        .evaluate_lo0_output_filter_v4(topo, dev.id, &unreach, None)
+                        .is_none()
+                    {
+                        let _ = self.forward_ip_from_device_in_vrf_meta(
+                            topo,
+                            dev,
+                            vrf,
+                            unreach,
+                            None,
+                            Some(embedded_flow_v4(&pkt)),
+                            decisions,
+                            outputs,
+                        );
+                    }
+                }
+            }
+            return Err(mtu_err);
+        }
+
         // Evaluate Junos egress interface firewall filter if configured
         if let Some(fname) = dev
             .interfaces
@@ -4901,27 +6082,24 @@ impl SimEngine {
             .and_then(|i| i.filter_output.as_ref())
         {
             if let Some(filter) = dev.firewall_filters.get(fname) {
-                let (fp, sp, dp) = classify_l3_for_firewall_proto(&pkt.payload);
-                let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                    evaluate_junos_firewall_v4(
-                        filter,
-                        &mut mdev.firewall_counters,
-                        pkt.src_ip,
-                        pkt.dst_ip,
-                        fp,
-                        sp,
-                        dp,
-                    )
-                } else {
-                    FirewallActionKind::Accept
-                };
-                if act != FirewallActionKind::Accept {
+                let pkt_bytes = u64::from(data_bytes.unwrap_or(56)) + 28;
+                let eval = self.eval_firewall_v4(
+                    topo,
+                    dev,
+                    filter,
+                    pkt.src_ip,
+                    pkt.dst_ip,
+                    &pkt.payload,
+                    None,
+                    pkt_bytes,
+                );
+                if eval.action != FirewallActionKind::Accept {
                     let msg = format!(
                         "Junos egress firewall '{fname}' on {} {:?} {} -> {}",
-                        route.egress_if, act, pkt.src_ip, pkt.dst_ip
+                        route.egress_if, eval.action, pkt.src_ip, pkt.dst_ip
                     );
                     decisions.push(msg.clone());
-                    if act == FirewallActionKind::Reject
+                    if eval.action == FirewallActionKind::Reject
                         && !matches!(
                             pkt.payload,
                             L3Payload::Icmp(
@@ -4934,29 +6112,48 @@ impl SimEngine {
                             .get(&route.egress_if)
                             .and_then(|i| i.ipv4.first())
                             .map(|c| c.addr)
-                            .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+                            .or_else(|| dev.l3_ips_in_vrf(vrf).first().map(|(_, c)| c.addr))
                             .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                        let unreach = Ipv4Packet {
-                            src_ip,
-                            dst_ip: pkt.src_ip,
-                            ttl: 64,
-                            protocol: 1,
-                            payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                        };
-                        let _ = self.forward_ip_from_device_in_vrf(
-                            topo, dev, vrf, unreach, decisions, outputs,
-                        );
+                        if !src_ip.is_unspecified() {
+                            let unreach = Ipv4Packet::new(
+                                src_ip,
+                                pkt.src_ip,
+                                64,
+                                1,
+                                L3Payload::Icmp(IcmpPacket::DestUnreachable),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v4(topo, dev.id, &unreach, None)
+                                .is_none()
+                            {
+                                let _ = self.forward_ip_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    vrf,
+                                    unreach,
+                                    None,
+                                    Some(embedded_flow_v4(&pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
                     }
                     return Err(msg);
                 }
             }
         }
 
-        let mpls_labels = make_mpls_stack(&route.mpls_push_labels);
+        let no_prop = mpls_no_propagate_ttl(dev);
+        let mpls_labels = make_mpls_stack(&route.mpls_push_labels, pkt.ttl, no_prop);
         let ethertype = if mpls_labels.is_empty() {
             ETHERTYPE_IPV4
         } else {
-            decisions.push(format!("MPLS Push labels {:?}", route.mpls_push_labels));
+            decisions.push(format!(
+                "MPLS Push labels {:?} (TTL={})",
+                route.mpls_push_labels,
+                mpls_labels.first().map(|l| l.ttl).unwrap_or(64)
+            ));
             ETHERTYPE_MPLS
         };
 
@@ -4969,22 +6166,25 @@ impl SimEngine {
                 .map(|i| i.mac)
                 .unwrap_or(MacAddr::ZERO);
 
-            if let Some(arp) = dev.arp_table.get(&route.next_hop_ip) {
+            if let Some(arp_mac) =
+                lookup_arp_for_egress(dev, &route.egress_if, vrf, route.next_hop_ip)
+            {
                 decisions.push(format!(
                     "SVI {} ARP hit: {} -> {}",
-                    route.egress_if, route.next_hop_ip, arp.mac
+                    route.egress_if, route.next_hop_ip, arp_mac
                 ));
                 let fid = self.alloc_frame_id();
                 let mut base = EthernetFrame::new(
                     fid,
                     svi_mac,
-                    arp.mac,
+                    arp_mac,
                     None,
                     ethertype,
                     L2Payload::Ipv4(pkt),
                 );
                 base.mpls_labels = mpls_labels;
                 base.l3_data_bytes = data_bytes;
+                base.icmp_embedded_v4 = icmp_embedded;
                 self.svi_switch_egress(topo, dev.id, vid, base, decisions, outputs);
             } else {
                 decisions.push(format!(
@@ -5017,6 +6217,7 @@ impl SimEngine {
                     mpls_labels,
                     pkt,
                     data_bytes,
+                    icmp_embedded,
                     decisions,
                     outputs,
                 );
@@ -5043,26 +6244,30 @@ impl SimEngine {
             );
             frame.mpls_labels = mpls_labels;
             frame.l3_data_bytes = data_bytes;
+            frame.icmp_embedded_v4 = icmp_embedded;
             outputs.push((phys, frame));
             return Ok(());
         }
 
-        if let Some(arp) = dev.arp_table.get(&route.next_hop_ip) {
+        if let Some(arp_mac) =
+            lookup_arp_for_egress(dev, &route.egress_if, vrf, route.next_hop_ip)
+        {
             decisions.push(format!(
                 "Route via {} (next-hop {}, ARP {})",
-                route.egress_if, route.next_hop_ip, arp.mac
+                route.egress_if, route.next_hop_ip, arp_mac
             ));
             let fid = self.alloc_frame_id();
             let mut frame = EthernetFrame::new(
                 fid,
                 src_mac,
-                arp.mac,
+                arp_mac,
                 route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
                 ethertype,
                 L2Payload::Ipv4(pkt),
             );
             frame.mpls_labels = mpls_labels;
             frame.l3_data_bytes = data_bytes;
+            frame.icmp_embedded_v4 = icmp_embedded;
             outputs.push((phys, frame));
         } else {
             decisions.push(format!(
@@ -5070,7 +6275,7 @@ impl SimEngine {
                 route.egress_if, route.next_hop_ip
             ));
             self.pending_arp
-                .entry((dev.id, route.next_hop_ip))
+                .entry((dev.id, route.egress_if.clone(), route.next_hop_ip))
                 .or_default()
                 .push(PendingIpPacket {
                     egress_if: phys.clone(),
@@ -5078,6 +6283,7 @@ impl SimEngine {
                     mpls_labels,
                     ip_packet: pkt,
                     l3_data_bytes: data_bytes,
+                    icmp_embedded,
                 });
             let arp_fid = self.alloc_frame_id();
             outputs.push((
@@ -5104,7 +6310,7 @@ impl SimEngine {
     #[allow(clippy::too_many_arguments)]
     fn forward_mpls_frame(
         &mut self,
-        dev_topo: &Topology,
+        topo: &Topology,
         dev: &Device,
         egress_if: &str,
         next_hop_ip: Ipv4Addr,
@@ -5114,30 +6320,93 @@ impl SimEngine {
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
     ) {
-        let _ = dev_topo;
-        let phys = physical_if_name(egress_if).to_string();
-        let Some(iface) = dev.interfaces.get(&phys) else {
+        if let Some(mtu_err) =
+            check_interface_mtu_v4(dev, egress_if, data_bytes, mpls_labels.len())
+        {
+            decisions.push(mtu_err);
             return;
-        };
-        let src_mac = iface.mac;
-        let src_ip = dev
-            .interfaces
-            .get(egress_if)
+        }
+        let egress_iface_opt = dev.interfaces.get(egress_if);
+        let egress_vlan = egress_iface_opt.and_then(|i| iface_egress_vlan(dev, i));
+        let egress_vrf = egress_iface_opt.and_then(|i| i.routing_instance.as_deref());
+        let src_ip = egress_iface_opt
             .and_then(|i| i.ipv4.first())
             .map(|c| c.addr)
-            .or_else(|| iface.ipv4.first().map(|c| c.addr))
+            .or_else(|| {
+                dev.interfaces
+                    .get(physical_if_name(egress_if))
+                    .and_then(|i| i.ipv4.first())
+                    .map(|c| c.addr)
+            })
             .unwrap_or(Ipv4Addr::UNSPECIFIED);
         let ethertype = if mpls_labels.is_empty() {
             ETHERTYPE_IPV4
         } else {
             ETHERTYPE_MPLS
         };
-        if let Some(arp) = dev.arp_table.get(&next_hop_ip) {
+
+        // P0-10: Support MPLS egress over SVI (`irb.X` / `vlan.X`)
+        if is_svi_if(egress_if) {
+            let vid = egress_vlan.unwrap_or(1);
+            let svi_mac = egress_iface_opt.map(|i| i.mac).unwrap_or(MacAddr::ZERO);
+            if let Some(arp_mac) =
+                lookup_arp_for_egress(dev, egress_if, egress_vrf, next_hop_ip)
+            {
+                let mut base = EthernetFrame::new(
+                    self.alloc_frame_id(),
+                    svi_mac,
+                    arp_mac,
+                    None,
+                    ethertype,
+                    L2Payload::Ipv4(pkt),
+                );
+                base.mpls_labels = mpls_labels;
+                base.l3_data_bytes = data_bytes;
+                self.svi_switch_egress(topo, dev.id, vid, base, decisions, outputs);
+            } else {
+                let arp_base = EthernetFrame::new(
+                    self.alloc_frame_id(),
+                    svi_mac,
+                    MacAddr::BROADCAST,
+                    None,
+                    ETHERTYPE_ARP,
+                    L2Payload::Arp(ArpPacket {
+                        op: ArpOp::Request,
+                        sender_mac: svi_mac,
+                        sender_ip: src_ip,
+                        target_mac: MacAddr::ZERO,
+                        target_ip: next_hop_ip,
+                    }),
+                );
+                self.svi_switch_egress_with_pending(
+                    topo,
+                    dev.id,
+                    egress_if,
+                    vid,
+                    arp_base,
+                    next_hop_ip,
+                    mpls_labels,
+                    pkt,
+                    data_bytes,
+                    None,
+                    decisions,
+                    outputs,
+                );
+            }
+            return;
+        }
+
+        let phys = physical_if_name(egress_if).to_string();
+        let Some(iface) = dev.interfaces.get(&phys) else {
+            return;
+        };
+        let src_mac = iface.mac;
+        if let Some(arp_mac) = lookup_arp_for_egress(dev, egress_if, egress_vrf, next_hop_ip) {
             let mut f = EthernetFrame::new(
                 self.alloc_frame_id(),
                 src_mac,
-                arp.mac,
-                None,
+                arp_mac,
+                egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
                 ethertype,
                 L2Payload::Ipv4(pkt),
             );
@@ -5146,20 +6415,21 @@ impl SimEngine {
             outputs.push((phys, f));
         } else {
             self.pending_arp
-                .entry((dev.id, next_hop_ip))
+                .entry((dev.id, egress_if.to_string(), next_hop_ip))
                 .or_default()
                 .push(PendingIpPacket {
                     egress_if: phys.clone(),
-                    egress_vlan: None,
+                    egress_vlan,
                     mpls_labels,
                     ip_packet: pkt,
                     l3_data_bytes: data_bytes,
+                    icmp_embedded: None,
                 });
             let arp_f = EthernetFrame::new(
                 self.alloc_frame_id(),
                 src_mac,
                 MacAddr::BROADCAST,
-                None,
+                egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
                 ETHERTYPE_ARP,
                 L2Payload::Arp(ArpPacket {
                     op: ArpOp::Request,
@@ -5265,6 +6535,7 @@ impl SimEngine {
         mpls_labels: Vec<MplsLabel>,
         pkt: Ipv4Packet,
         data_bytes: Option<u16>,
+        icmp_embedded: Option<EmbeddedFlowV4>,
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
     ) {
@@ -5299,7 +6570,7 @@ impl SimEngine {
         }
         if any_sent {
             self.pending_arp
-                .entry((dev_id, next_hop_ip))
+                .entry((dev_id, svi_name.to_string(), next_hop_ip))
                 .or_default()
                 .push(PendingIpPacket {
                     egress_if: svi_name.to_string(),
@@ -5307,14 +6578,79 @@ impl SimEngine {
                     mpls_labels,
                     ip_packet: pkt,
                     l3_data_bytes: data_bytes,
+                    icmp_embedded,
                 });
             decisions.push(format!("Queued packet awaiting ARP for {next_hop_ip}"));
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn svi_switch_egress_with_pending_v6(
+        &mut self,
+        topo: &Topology,
+        dev_id: DeviceId,
+        svi_name: &str,
+        vid: u16,
+        ns_base: EthernetFrame,
+        next_hop_ip: Ipv6Addr,
+        pkt: Ipv6Packet,
+        data_bytes: Option<u16>,
+        icmp_embedded: Option<EmbeddedFlowV6>,
+        decisions: &mut Vec<String>,
+        outputs: &mut Vec<(String, EthernetFrame)>,
+    ) {
+        let Some(dev) = topo.devices.get(&dev_id) else {
+            return;
+        };
+        let mut any_sent = false;
+        let mut flooded_lags = std::collections::BTreeSet::new();
+        for (name, iface) in &dev.interfaces {
+            if iface.is_logical || !iface.is_up() {
+                continue;
+            }
+            if dev
+                .stp_ports
+                .get(name)
+                .is_some_and(|s| s.state == StpState::Blocking)
+            {
+                continue;
+            }
+            let eff_if = if let Some(ae) = dev.lag_members.get(name) {
+                if !flooded_lags.insert(ae.clone()) {
+                    continue;
+                }
+                dev.interfaces.get(ae).unwrap_or(iface)
+            } else {
+                iface
+            };
+            if let Some(f) = build_egress_l2_frame(&ns_base, eff_if, vid) {
+                any_sent = true;
+                outputs.push((name.clone(), f));
+            }
+        }
+        if any_sent {
+            self.pending_ndp
+                .entry((dev_id, svi_name.to_string(), next_hop_ip))
+                .or_default()
+                .push(PendingIpv6Packet {
+                    egress_if: svi_name.to_string(),
+                    egress_vlan: Some(vid),
+                    ip_packet: pkt,
+                    l3_data_bytes: data_bytes,
+                    icmp_embedded,
+                });
+            decisions.push(format!("Queued IPv6 packet awaiting NDP NA for {next_hop_ip}"));
+        }
+    }
 }
 
-fn make_mpls_stack(labels: &[u32]) -> Vec<MplsLabel> {
+fn make_mpls_stack(labels: &[u32], ip_ttl: u8, no_propagate_ttl: bool) -> Vec<MplsLabel> {
     let len = labels.len();
+    let label_ttl = if no_propagate_ttl {
+        255
+    } else {
+        ip_ttl.max(1)
+    };
     labels
         .iter()
         .enumerate()
@@ -5322,7 +6658,7 @@ fn make_mpls_stack(labels: &[u32]) -> Vec<MplsLabel> {
             label,
             exp: 0,
             bos: idx + 1 == len,
-            ttl: 64,
+            ttl: label_ttl,
         })
         .collect()
 }
@@ -5409,41 +6745,61 @@ fn resolve_route_with_hash(
     dst_ip: Ipv4Addr,
     flow_hash: u64,
 ) -> Option<RouteResolution> {
-    // 1. Unified Longest Prefix Match + lowest preference across Direct (pref 0), Static, and Dynamic routes
-    let mut best: Option<(u8, u32, RouteResolution)> = None;
+    // 1. Unified Longest Prefix Match + lowest preference + lowest metric across Direct (pref 0), Static, and Dynamic routes
+    // P0-9: Strictly exclude `RoutingProtocol::Ldp` from `inet.0` (`vrf.is_none()`): LDP belongs strictly to `inet.3`.
+    // P0-12: VRF static route next-hop resolution NEVER falls back to global `inet.0`.
+    let mut best: Option<(u8, u32, u32, RouteResolution)> = None;
+    let is_better = |cur: &Option<(u8, u32, u32, RouteResolution)>,
+                     plen: u8,
+                     pref: u32,
+                     metric: u32|
+     -> bool {
+        cur.as_ref().is_none_or(|(bplen, bpref, bmet, _)| {
+            plen > *bplen
+                || (plen == *bplen && (pref < *bpref || (pref == *bpref && metric < *bmet)))
+        })
+    };
 
     for iface in dev.interfaces.values() {
         if !iface.is_up() || iface.routing_instance.as_deref() != vrf {
             continue;
         }
         for cidr in &iface.ipv4 {
-            if cidr.contains(dst_ip) {
+            if cidr.contains(dst_ip) && is_better(&best, cidr.prefix_len, 0, 0) {
                 let vlan = iface_egress_vlan(dev, iface);
-                let replace = best
-                    .as_ref()
-                    .is_none_or(|(plen, pref, _)| cidr.prefix_len > *plen || (cidr.prefix_len == *plen && 0 < *pref));
-                if replace {
-                    best = Some((
-                        cidr.prefix_len,
-                        0,
-                        RouteResolution::Forward(RouteMatch {
-                            egress_if: iface.name.clone(),
-                            next_hop_ip: dst_ip,
-                            egress_vlan: vlan,
-                            src_ip: cidr.addr,
-                            mpls_push_labels: Vec::new(),
-                        }),
-                    ));
-                }
+                best = Some((
+                    cidr.prefix_len,
+                    0,
+                    0,
+                    RouteResolution::Forward(RouteMatch {
+                        egress_if: iface.name.clone(),
+                        next_hop_ip: dst_ip,
+                        egress_vlan: vlan,
+                        src_ip: cidr.addr,
+                        mpls_push_labels: Vec::new(),
+                    }),
+                ));
             }
         }
     }
 
+    let is_fwd_ri = vrf.is_some_and(|v| is_forwarding_instance(dev, v));
+    let fbf_static_owned: Vec<StaticRoute> = if is_fwd_ri {
+        vrf.map(|v| forwarding_instance_static_routes(dev, v))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let static_list: &[StaticRoute] = if let Some(vname) = vrf {
-        dev.routing_instances
-            .get(vname)
-            .map(|r| r.static_routes.as_slice())
-            .unwrap_or(&[])
+        if let Some(ri) = dev.routing_instances.get(vname) {
+            if ri.static_routes.is_empty() && !fbf_static_owned.is_empty() {
+                fbf_static_owned.as_slice()
+            } else {
+                ri.static_routes.as_slice()
+            }
+        } else {
+            fbf_static_owned.as_slice()
+        }
     } else {
         dev.static_routes.as_slice()
     };
@@ -5454,9 +6810,15 @@ fn resolve_route_with_hash(
         }
         let cand_res = match r.next_hop {
             RouteNextHop::Ip(nh_ip) => {
-                let Some(mut nh_route) = resolve_direct_only(dev, vrf, nh_ip)
-                    .or_else(|| resolve_direct_only(dev, None, nh_ip))
-                else {
+                // P0-12: strictly resolve within `vrf` — NEVER fall back to global `inet.0`!
+                // Exception: `instance-type forwarding` (FBF) cannot own interfaces and resolves direct next-hops via `inet.0`.
+                let nh_opt = if is_fwd_ri {
+                    resolve_direct_only(dev, vrf, nh_ip)
+                        .or_else(|| resolve_direct_only(dev, None, nh_ip))
+                } else {
+                    resolve_direct_only(dev, vrf, nh_ip)
+                };
+                let Some(mut nh_route) = nh_opt else {
                     continue;
                 };
                 nh_route.next_hop_ip = nh_ip;
@@ -5468,7 +6830,11 @@ fn resolve_route_with_hash(
                     .interfaces
                     .get(ifn)
                     .or_else(|| dev.interfaces.get(norm))
-                    .filter(|i| i.is_up() && i.routing_instance.as_deref() == vrf)
+                    .filter(|i| {
+                        i.is_up()
+                            && (i.routing_instance.as_deref() == vrf
+                                || (is_fwd_ri && i.routing_instance.is_none()))
+                    })
                 else {
                     continue;
                 };
@@ -5477,7 +6843,6 @@ fn resolve_route_with_hash(
                     .first()
                     .map(|c| c.addr)
                     .or_else(|| dev.l3_ips_in_vrf(vrf).first().map(|(_, c)| c.addr))
-                    .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
                     .unwrap_or(Ipv4Addr::UNSPECIFIED);
                 let next_hop_ip = if iface.name.starts_with("st0.") {
                     Ipv4Addr::UNSPECIFIED
@@ -5495,26 +6860,53 @@ fn resolve_route_with_hash(
             RouteNextHop::Discard => RouteResolution::Discard,
             RouteNextHop::Reject => RouteResolution::Reject,
         };
-        let replace = best.as_ref().is_none_or(|(plen, pref, _)| {
-            r.prefix.prefix_len > *plen
-                || (r.prefix.prefix_len == *plen && r.preference < *pref)
-        });
-        if replace {
-            best = Some((r.prefix.prefix_len, r.preference, cand_res));
+        if is_better(&best, r.prefix.prefix_len, r.preference, 0) {
+            best = Some((r.prefix.prefix_len, r.preference, 0, cand_res));
         }
     }
 
     for dr in &dev.dynamic_routes {
+        // P0-9: LDP / inet.3 transport LSP routes belong strictly to `inet.3` and NEVER enter `inet.0` lookup
+        if dr.protocol == RoutingProtocol::Ldp || dr.vrf.as_deref() == Some("inet.3") {
+            continue;
+        }
         if dr.vrf.as_deref() != vrf || !dr.prefix.contains(dst_ip) {
             continue;
         }
-        let mut cand_hops: Vec<(Ipv4Addr, &str)> = vec![(dr.next_hop_ip, dr.egress_if.as_str())];
-        if dev.ecmp_load_balance && !dr.ecmp_next_hops.is_empty() {
+        // BGP-over-LDP: if a global BGP route has no explicit push labels, resolve its next-hop against `inet.3` LDP LSPs
+        let inet3_lsp = if vrf.is_none()
+            && dr.protocol == RoutingProtocol::Bgp
+            && dr.mpls_push_labels.is_empty()
+        {
+            dev.dynamic_routes
+                .iter()
+                .filter(|r| {
+                    (r.vrf.as_deref() == Some("inet.3")
+                        || (r.vrf.is_none() && r.protocol == RoutingProtocol::Ldp))
+                        && r.prefix.contains(dr.next_hop_ip)
+                })
+                .max_by_key(|r| r.prefix.prefix_len)
+        } else {
+            None
+        };
+        let mut cand_hops: Vec<(Ipv4Addr, &str)> = if let Some(lsp) = inet3_lsp {
+            vec![(lsp.next_hop_ip, lsp.egress_if.as_str())]
+        } else {
+            vec![(dr.next_hop_ip, dr.egress_if.as_str())]
+        };
+        if inet3_lsp.is_none() && dev.ecmp_load_balance && !dr.ecmp_next_hops.is_empty() {
             for (enh, eif) in &dr.ecmp_next_hops {
                 cand_hops.push((*enh, eif.as_str()));
             }
         }
-        let is_mpls_route = !dr.mpls_push_labels.is_empty();
+        let effective_labels = if !dr.mpls_push_labels.is_empty() {
+            dr.mpls_push_labels.clone()
+        } else if let Some(lsp) = inet3_lsp {
+            lsp.mpls_push_labels.clone()
+        } else {
+            Vec::new()
+        };
+        let is_mpls_route = !effective_labels.is_empty();
         let resolve_hop = |nh_ip: Ipv4Addr, eif: &str| -> Option<RouteMatch> {
             resolve_direct_only(dev, vrf, nh_ip)
                 .or_else(|| {
@@ -5526,7 +6918,13 @@ fn resolve_route_with_hash(
                         .first()
                         .map(|c| c.addr)
                         .or_else(|| dev.l3_ips_in_vrf(vrf).first().map(|(_, c)| c.addr))
-                        .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+                        .or_else(|| {
+                            if is_mpls_route {
+                                dev.primary_l3_ips().first().map(|(_, c)| c.addr)
+                            } else {
+                                None
+                            }
+                        })
                         .unwrap_or(Ipv4Addr::UNSPECIFIED);
                     Some(RouteMatch {
                         egress_if: eif.to_string(),
@@ -5553,7 +6951,7 @@ fn resolve_route_with_hash(
         }
         let idx = (flow_hash as usize) % resolved_matches.len();
         let mut route_m = resolved_matches.swap_remove(idx);
-        route_m.mpls_push_labels = dr.mpls_push_labels.clone();
+        route_m.mpls_push_labels = effective_labels;
         // Prefer L3Vpn VRF source IP from VRF interface if inside VRF
         if vrf.is_some() {
             if let Some(vrf_ip) = dev
@@ -5565,20 +6963,17 @@ fn resolve_route_with_hash(
                 route_m.src_ip = vrf_ip.addr;
             }
         }
-        let replace = best.as_ref().is_none_or(|(plen, pref, _)| {
-            dr.prefix.prefix_len > *plen
-                || (dr.prefix.prefix_len == *plen && dr.preference < *pref)
-        });
-        if replace {
+        if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
             best = Some((
                 dr.prefix.prefix_len,
                 dr.preference,
+                dr.metric,
                 RouteResolution::Forward(route_m),
             ));
         }
     }
 
-    if let Some((_, _, res)) = best {
+    if let Some((_, _, _, res)) = best {
         return Some(res);
     }
 
@@ -5643,6 +7038,27 @@ pub fn format_routing_table_with_options(
     filter: Option<&str>,
     protocol_filter: Option<&str>,
 ) -> String {
+    format_routing_table_inner(dev, table, filter, protocol_filter, false)
+}
+
+/// Formats ONLY active forwarding-table routes (`show route forwarding-table`).
+/// Integrator glue: call this from `cli_show.rs` `show_route` when `forwarding_table == true`.
+pub fn format_forwarding_table_with_options(
+    dev: &Device,
+    table: Option<&str>,
+    filter: Option<&str>,
+    protocol_filter: Option<&str>,
+) -> String {
+    format_routing_table_inner(dev, table, filter, protocol_filter, true)
+}
+
+fn format_routing_table_inner(
+    dev: &Device,
+    table: Option<&str>,
+    filter: Option<&str>,
+    protocol_filter: Option<&str>,
+    active_only: bool,
+) -> String {
     let v4_cidr_filter = filter.and_then(|s| s.parse::<Ipv4Cidr>().ok());
     let v4_ip_filter = if v4_cidr_filter.is_none() {
         filter.and_then(|s| s.parse::<Ipv4Addr>().ok())
@@ -5662,17 +7078,20 @@ pub fn format_routing_table_with_options(
         None => "inet.0",
     };
 
-    if tname == "inet6.0" {
+    if tname == "inet6.0" || tname.ends_with(".inet6.0") {
+        let vrf_v6_filter: Option<&str> = tname.strip_suffix(".inet6.0");
         struct RouteCandidateV6 {
             prefix: Ipv6Cidr,
             preference: u32,
+            metric: u32,
             active_eligible: bool,
             proto: &'static str,
-            detail: String,
+            metric_note: String,
+            hop_lines: Vec<String>,
         }
         let mut cands = Vec::new();
         for iface in dev.interfaces.values() {
-            if !iface.is_up() {
+            if !iface.is_up() || iface.routing_instance.as_deref() != vrf_v6_filter {
                 continue;
             }
             for cidr in &iface.ipv6 {
@@ -5684,9 +7103,11 @@ pub fn format_routing_table_with_options(
                 cands.push(RouteCandidateV6 {
                     prefix: net,
                     preference: 0,
+                    metric: 0,
                     active_eligible: true,
                     proto: "Direct",
-                    detail: format!("> via {}", iface.name),
+                    metric_note: String::new(),
+                    hop_lines: vec![format!("> via {}", iface.name)],
                 });
                 let host = Ipv6Cidr {
                     addr: cidr.addr,
@@ -5695,26 +7116,63 @@ pub fn format_routing_table_with_options(
                 cands.push(RouteCandidateV6 {
                     prefix: host,
                     preference: 0,
+                    metric: 0,
                     active_eligible: true,
                     proto: "Local",
-                    detail: format!("  Local via {}", iface.name),
+                    metric_note: String::new(),
+                    hop_lines: vec![format!("  Local via {}", iface.name)],
                 });
             }
         }
-        for r in &dev.static_routes_v6 {
+        let vrf_v6_statics = vrf_v6_filter
+            .map(|v| vrf_static_routes_v6(dev, v))
+            .unwrap_or_default();
+        let static_v6_slice: &[StaticRouteV6] = if vrf_v6_filter.is_some() {
+            &vrf_v6_statics
+        } else {
+            &dev.static_routes_v6
+        };
+        for r in static_v6_slice {
             let reachable = match r.next_hop {
                 RouteNextHopV6::Discard | RouteNextHopV6::Reject => true,
-                RouteNextHopV6::Ip(nh_ip) => dev
-                    .interfaces
-                    .values()
-                    .any(|i| i.is_up() && i.ipv6.iter().any(|c| c.contains(nh_ip))),
+                RouteNextHopV6::Ip(nh_ip) => dev.interfaces.values().any(|i| {
+                    i.is_up()
+                        && i.routing_instance.as_deref() == vrf_v6_filter
+                        && i.ipv6.iter().any(|c| c.contains(nh_ip))
+                }),
             };
             cands.push(RouteCandidateV6 {
                 prefix: r.prefix,
                 preference: r.preference,
+                metric: 0,
                 active_eligible: reachable,
                 proto: "Static",
-                detail: format!("> {}", r.next_hop),
+                metric_note: String::new(),
+                hop_lines: vec![format!("> {}", r.next_hop)],
+            });
+        }
+        for dr in &dev.dynamic_routes_v6 {
+            if dr.vrf.as_deref() != vrf_v6_filter {
+                continue;
+            }
+            let reachable = dev.interfaces.values().any(|i| {
+                i.is_up()
+                    && i.routing_instance.as_deref() == vrf_v6_filter
+                    && (i.name == dr.egress_if || i.ipv6.iter().any(|c| c.contains(dr.next_hop_ip)))
+            });
+            let mut hop_lines = vec![format!("> to {} via {}", dr.next_hop_ip, dr.egress_if)];
+            for (enh, eif) in &dr.ecmp_next_hops {
+                let mark = if dev.ecmp_load_balance { ">" } else { " " };
+                hop_lines.push(format!("{mark} to {enh} via {eif}"));
+            }
+            cands.push(RouteCandidateV6 {
+                prefix: dr.prefix,
+                preference: dr.preference,
+                metric: dr.metric,
+                active_eligible: reachable,
+                proto: dr.protocol.junos_name(),
+                metric_note: format!(", metric {}", dr.metric),
+                hop_lines,
             });
         }
 
@@ -5736,7 +7194,7 @@ pub fn format_routing_table_with_options(
         }
 
         if cands.is_empty() {
-            return "inet6.0: 0 destinations, 0 routes".into();
+            return format!("{tname}: 0 destinations, 0 routes");
         }
 
         let mut grouped: BTreeMap<(u128, u8), Vec<RouteCandidateV6>> = BTreeMap::new();
@@ -5748,7 +7206,7 @@ pub fn format_routing_table_with_options(
         }
         let mut selected: BTreeMap<(u128, u8), Vec<(RouteCandidateV6, bool)>> = BTreeMap::new();
         for (k, mut group) in grouped {
-            group.sort_by_key(|c| (!c.active_eligible, c.preference));
+            group.sort_by_key(|c| (!c.active_eligible, c.preference, c.metric));
             let mut active_assigned = false;
             let mut items = Vec::with_capacity(group.len());
             for c in group {
@@ -5758,6 +7216,9 @@ pub fn format_routing_table_with_options(
                 } else {
                     false
                 };
+                if active_only && !is_act {
+                    continue;
+                }
                 if protocol_filter.is_none_or(|pf| c.proto.eq_ignore_ascii_case(pf)) {
                     items.push((c, is_act));
                 }
@@ -5767,7 +7228,7 @@ pub fn format_routing_table_with_options(
             }
         }
         if selected.is_empty() {
-            return "inet6.0: 0 destinations, 0 routes".into();
+            return format!("{tname}: 0 destinations, 0 routes");
         }
         let dest_count = selected.len();
         let route_count: usize = selected.values().map(Vec::len).sum();
@@ -5786,14 +7247,18 @@ pub fn format_routing_table_with_options(
                 } else {
                     String::new()
                 };
-                body.push(format!(
-                    "{pfx_str}\n                   {marker}[{}/{}] 00:05:00\n                    {}",
-                    c.proto, c.preference, c.detail
-                ));
+                let mut entry = format!(
+                    "{pfx_str}\n                   {marker}[{}/{}] 00:05:00{}",
+                    c.proto, c.preference, c.metric_note
+                );
+                for hl in c.hop_lines {
+                    entry.push_str(&format!("\n                    {hl}"));
+                }
+                body.push(entry);
             }
         }
         return format!(
-            "inet6.0: {dest_count} destinations, {route_count} routes ({active_count} active, 0 holddown, 0 hidden)\n+ = Active Route, - = Last Active, * = Both\n\n{}",
+            "{tname}: {dest_count} destinations, {route_count} routes ({active_count} active, 0 holddown, 0 hidden)\n+ = Active Route, - = Last Active, * = Both\n\n{}",
             body.join("\n")
         );
     }
@@ -5832,10 +7297,14 @@ pub fn format_routing_table_with_options(
         if protocol_filter.is_some_and(|pf| !pf.eq_ignore_ascii_case("ldp")) {
             return "inet.3: 0 destinations, 0 routes".into();
         }
+        // P0-9: Strictly include ONLY `inet.3` / global LDP transport tunnel routes — NEVER L3VPN VRF routes!
         let mut ldp_routes: Vec<_> = dev
             .dynamic_routes
             .iter()
-            .filter(|r| matches!(r.protocol, RoutingProtocol::Ldp) || !r.mpls_push_labels.is_empty())
+            .filter(|r| {
+                r.vrf.as_deref() == Some("inet.3")
+                    || (r.vrf.is_none() && matches!(r.protocol, RoutingProtocol::Ldp))
+            })
             .collect();
         if let Some(fc) = v4_cidr_filter {
             ldp_routes.retain(|r| {
@@ -5932,9 +7401,8 @@ pub fn format_routing_table_with_options(
     for r in static_list {
         let reachable = match r.next_hop {
             RouteNextHop::Discard | RouteNextHop::Reject => true,
-            RouteNextHop::Ip(nh_ip) => resolve_direct_only(dev, vrf_filter.as_deref(), nh_ip)
-                .or_else(|| resolve_direct_only(dev, None, nh_ip))
-                .is_some(),
+            // P0-12: VRF static next-hop NEVER falls back to global `inet.0`
+            RouteNextHop::Ip(nh_ip) => resolve_direct_only(dev, vrf_filter.as_deref(), nh_ip).is_some(),
             RouteNextHop::Interface(ref ifn) => {
                 let norm = ifn.strip_suffix(".0").unwrap_or(ifn.as_str());
                 dev.interfaces
@@ -5954,11 +7422,24 @@ pub fn format_routing_table_with_options(
         });
     }
     for dr in &dev.dynamic_routes {
+        // P0-9: LDP / inet.3 transport routes NEVER appear in `inet.0` (only in `inet.3`)
+        if dr.protocol == RoutingProtocol::Ldp || dr.vrf.as_deref() == Some("inet.3") {
+            continue;
+        }
         if dr.vrf != vrf_filter {
             continue;
         }
-        let reachable = resolve_direct_only(dev, None, dr.next_hop_ip).is_some()
-            || dev.interfaces.get(&dr.egress_if).is_some_and(|i| i.is_up());
+        let is_mpls_vpn = dr.vrf.is_some() && !dr.mpls_push_labels.is_empty();
+        let reachable = if is_mpls_vpn {
+            resolve_direct_only(dev, None, dr.next_hop_ip).is_some()
+                || dev.interfaces.get(&dr.egress_if).is_some_and(|i| i.is_up())
+        } else {
+            resolve_direct_only(dev, vrf_filter.as_deref(), dr.next_hop_ip).is_some()
+                || dev
+                    .interfaces
+                    .get(&dr.egress_if)
+                    .is_some_and(|i| i.is_up() && i.routing_instance == vrf_filter)
+        };
         let push_note = if dr.mpls_push_labels.is_empty() {
             String::new()
         } else {
@@ -6030,6 +7511,9 @@ pub fn format_routing_table_with_options(
             } else {
                 false
             };
+            if active_only && !is_act {
+                continue;
+            }
             if protocol_filter.is_none_or(|pf| c.proto.eq_ignore_ascii_case(pf)) {
                 items.push((c, is_act));
             }
@@ -6073,29 +7557,274 @@ pub fn format_routing_table_with_options(
 }
 
 impl SimEngine {
+    #[allow(clippy::too_many_arguments)]
+    fn eval_firewall_v4(
+        &mut self,
+        topo: &mut Topology,
+        dev: &Device,
+        filter: &FirewallFilter,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        payload: &L3Payload,
+        tcp_flags: Option<TcpFlags>,
+        pkt_bytes: u64,
+    ) -> FirewallEvalResult {
+        let (fp, sp, dp) = classify_l3_for_firewall_proto(payload);
+        let ctx = FirewallEvalContext {
+            policy_options: Some(&dev.policy_options),
+            icmp_type: icmp_type_for_payload(payload, false),
+            tcp_is_established: tcp_flags.map(|f| f.ack || f.rst),
+            tcp_is_initial: tcp_flags.map(|f| f.syn && !f.ack),
+        };
+        let mut res = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+            evaluate_junos_firewall_v4_detailed(
+                filter,
+                &mut mdev.firewall_counters,
+                src_ip,
+                dst_ip,
+                fp,
+                sp,
+                dp,
+                &ctx,
+            )
+        } else {
+            return FirewallEvalResult {
+                action: FirewallActionKind::Accept,
+                routing_instance: None,
+                policer: None,
+                packet_mode: false,
+                log: false,
+                syslog: false,
+                matched_term: None,
+            };
+        };
+        if res.action == FirewallActionKind::Accept {
+            if let Some(pname) = &res.policer {
+                if self.policer_exceeded(dev.id, filter, pname, pkt_bytes) {
+                    res.action = FirewallActionKind::Discard;
+                }
+            }
+        }
+        if res.log || res.syslog {
+            if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                mdev.security.security_logs.push(format!(
+                    "PFE_FW_SYSLOG_IP: filter={} term={} action={:?} {} -> {}",
+                    filter.name,
+                    res.matched_term.as_deref().unwrap_or("default"),
+                    res.action,
+                    src_ip,
+                    dst_ip
+                ));
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_firewall_v6(
+        &mut self,
+        topo: &mut Topology,
+        dev: &Device,
+        filter: &FirewallFilter,
+        src_ip: Ipv6Addr,
+        dst_ip: Ipv6Addr,
+        payload: &L3Payload,
+        tcp_flags: Option<TcpFlags>,
+        pkt_bytes: u64,
+    ) -> FirewallEvalResult {
+        let (fp, sp, dp) = classify_l3_for_firewall_proto(payload);
+        let ctx = FirewallEvalContext {
+            policy_options: Some(&dev.policy_options),
+            icmp_type: icmp_type_for_payload(payload, true),
+            tcp_is_established: tcp_flags.map(|f| f.ack || f.rst),
+            tcp_is_initial: tcp_flags.map(|f| f.syn && !f.ack),
+        };
+        let mut res = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+            evaluate_junos_firewall_v6_detailed(
+                filter,
+                &mut mdev.firewall_counters,
+                src_ip,
+                dst_ip,
+                fp,
+                sp,
+                dp,
+                &ctx,
+            )
+        } else {
+            return FirewallEvalResult {
+                action: FirewallActionKind::Accept,
+                routing_instance: None,
+                policer: None,
+                packet_mode: false,
+                log: false,
+                syslog: false,
+                matched_term: None,
+            };
+        };
+        if res.action == FirewallActionKind::Accept {
+            if let Some(pname) = &res.policer {
+                if self.policer_exceeded(dev.id, filter, pname, pkt_bytes) {
+                    res.action = FirewallActionKind::Discard;
+                }
+            }
+        }
+        if res.log || res.syslog {
+            if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                mdev.security.security_logs.push(format!(
+                    "PFE_FW_SYSLOG_IP6: filter={} term={} action={:?} {} -> {}",
+                    filter.name,
+                    res.matched_term.as_deref().unwrap_or("default"),
+                    res.action,
+                    src_ip,
+                    dst_ip
+                ));
+            }
+        }
+        res
+    }
+
+    fn policer_exceeded(
+        &mut self,
+        dev_id: DeviceId,
+        filter: &FirewallFilter,
+        policer_name: &str,
+        pkt_bytes: u64,
+    ) -> bool {
+        let Some(pol) = filter.policers.get(policer_name) else {
+            return false;
+        };
+        if !pol.discard {
+            return false;
+        }
+        let now = Instant::now();
+        let entry = self
+            .policer_usage
+            .entry((dev_id, policer_name.to_string()))
+            .or_insert((now, 0));
+        if now.duration_since(entry.0).as_secs_f32() >= 1.0 {
+            entry.0 = now;
+            entry.1 = 0;
+        }
+        let next_bytes = entry.1.saturating_add(pkt_bytes);
+        let rate_bytes = pol.bandwidth_limit_bps.map(|bps| bps / 8);
+        let burst_bytes = pol.burst_size_limit_bytes;
+        let limit = match (rate_bytes, burst_bytes) {
+            (Some(r), Some(b)) => r.max(b),
+            (Some(r), None) => r,
+            (None, Some(b)) => b,
+            (None, None) => return false,
+        };
+        if next_bytes > limit {
+            true
+        } else {
+            entry.1 = next_bytes;
+            false
+        }
+    }
+
+    fn evaluate_lo0_output_filter_v4(
+        &mut self,
+        topo: &mut Topology,
+        dev_id: DeviceId,
+        pkt: &Ipv4Packet,
+        data_bytes: Option<u16>,
+    ) -> Option<String> {
+        let (fname, filter, dev_snap) = {
+            let dev = topo.devices.get(&dev_id)?;
+            let fname = dev.interfaces.get("lo0")?.filter_output.as_ref()?;
+            let filter = dev.firewall_filters.get(fname)?.clone();
+            (fname.clone(), filter, dev.clone())
+        };
+        let pkt_bytes = u64::from(data_bytes.unwrap_or(56)) + 28;
+        let eval = self.eval_firewall_v4(
+            topo,
+            &dev_snap,
+            &filter,
+            pkt.src_ip,
+            pkt.dst_ip,
+            &pkt.payload,
+            None,
+            pkt_bytes,
+        );
+        if eval.action != FirewallActionKind::Accept {
+            Some(format!(
+                "Junos lo0 output firewall '{fname}' {:?} {} -> {}",
+                eval.action, pkt.src_ip, pkt.dst_ip
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn evaluate_lo0_output_filter_v6(
+        &mut self,
+        topo: &mut Topology,
+        dev_id: DeviceId,
+        pkt: &Ipv6Packet,
+        data_bytes: Option<u16>,
+    ) -> Option<String> {
+        let (fname, filter, dev_snap) = {
+            let dev = topo.devices.get(&dev_id)?;
+            let lo0 = dev.interfaces.get("lo0")?;
+            let fname = lo0.filter_output_v6.as_ref().or_else(|| {
+                lo0.filter_output.as_ref().filter(|n| {
+                    dev.firewall_filters_v6.contains_key(*n)
+                        || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                })
+            })?;
+            let filter = dev
+                .firewall_filters_v6
+                .get(fname)
+                .or_else(|| dev.firewall_filters.get(fname).filter(|f| f.is_v6))?
+                .clone();
+            (fname.clone(), filter, dev.clone())
+        };
+        let pkt_bytes = u64::from(data_bytes.unwrap_or(56)) + 48;
+        let eval = self.eval_firewall_v6(
+            topo,
+            &dev_snap,
+            &filter,
+            pkt.src_ip,
+            pkt.dst_ip,
+            &pkt.payload,
+            None,
+            pkt_bytes,
+        );
+        if eval.action != FirewallActionKind::Accept {
+            Some(format!(
+                "Junos lo0 IPv6 output firewall '{fname}' {:?} {} -> {}",
+                eval.action, pkt.src_ip, pkt.dst_ip
+            ))
+        } else {
+            None
+        }
+    }
+
     fn originate_ipv6_packet(
         &mut self,
         topo: &mut Topology,
         src_dev: DeviceId,
         pkt: Ipv6Packet,
     ) -> Result<(), String> {
-        self.originate_ipv6_packet_with_size(topo, src_dev, pkt, None)
+        self.originate_ipv6_packet_in_vrf_with_size(topo, src_dev, None, pkt, None)
     }
 
-    fn originate_ipv6_packet_with_size(
+    fn originate_ipv6_packet_in_vrf_with_size(
         &mut self,
         topo: &mut Topology,
         src_dev: DeviceId,
+        vrf: Option<&str>,
         mut pkt: Ipv6Packet,
         data_bytes: Option<u16>,
     ) -> Result<(), String> {
         let dev = topo
             .devices
             .get(&src_dev)
-            .ok_or_else(|| "Source device not found".to_string())?;
+            .ok_or_else(|| "Source device not found".to_string())?
+            .clone();
 
         if dev
-            .primary_l3_ipv6s()
+            .l3_ipv6s_in_vrf(vrf)
             .iter()
             .any(|(_, c)| c.addr == pkt.dst_ip)
         {
@@ -6104,12 +7833,10 @@ impl SimEngine {
                 .get("lo0")
                 .and_then(|i| {
                     i.filter_input_v6.as_ref().or_else(|| {
-                        i.filter_input
-                            .as_ref()
-                            .filter(|n| {
-                                dev.firewall_filters_v6.contains_key(*n)
-                                    || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
-                            })
+                        i.filter_input.as_ref().filter(|n| {
+                            dev.firewall_filters_v6.contains_key(*n)
+                                || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                        })
                     })
                 })
                 .and_then(|fname| {
@@ -6119,38 +7846,39 @@ impl SimEngine {
                         .map(|flt| (fname.clone(), flt.clone()))
                 });
             if let Some((fname, filter)) = lo0_v6_action {
-                let (fp, sp, dp) = classify_l3_for_firewall_proto(&pkt.payload);
                 let src = if pkt.src_ip == Ipv6Addr::UNSPECIFIED {
                     pkt.dst_ip
                 } else {
                     pkt.src_ip
                 };
-                if let Some(mdev) = topo.devices.get_mut(&src_dev) {
-                    let act = evaluate_junos_firewall_v6(
-                        &filter,
-                        &mut mdev.firewall_counters,
-                        src,
-                        pkt.dst_ip,
-                        fp,
-                        sp,
-                        dp,
-                    );
-                    if act != FirewallActionKind::Accept {
-                        if act == FirewallActionKind::Reject {
-                            self.captured_icmpv6_replies.push((
-                                src_dev,
-                                pkt.dst_ip,
-                                IcmpPacket::DestUnreachable,
-                            ));
-                        }
-                        return Err(format!("Local IPv6 traffic blocked by lo0 filter '{fname}'"));
+                let pkt_bytes = u64::from(data_bytes.unwrap_or(32)) + 48;
+                let eval = self.eval_firewall_v6(
+                    topo,
+                    &dev,
+                    &filter,
+                    src,
+                    pkt.dst_ip,
+                    &pkt.payload,
+                    None,
+                    pkt_bytes,
+                );
+                if eval.action != FirewallActionKind::Accept {
+                    if eval.action == FirewallActionKind::Reject {
+                        self.captured_icmpv6_replies.push((
+                            src_dev,
+                            pkt.dst_ip,
+                            64,
+                            IcmpPacket::DestUnreachable,
+                        ));
                     }
+                    return Err(format!("Local IPv6 traffic blocked by lo0 filter '{fname}'"));
                 }
             }
             if let L3Payload::Icmp(IcmpPacket::EchoRequest { id, seq }) = &pkt.payload {
                 self.captured_icmpv6_replies.push((
                     src_dev,
                     pkt.dst_ip,
+                    pkt.hop_limit.max(1),
                     IcmpPacket::EchoReply { id: *id, seq: *seq },
                 ));
                 return Ok(());
@@ -6158,7 +7886,7 @@ impl SimEngine {
             return Err("Destination IPv6 address is local on this host".into());
         }
 
-        let route = match resolve_route_v6(dev, pkt.dst_ip) {
+        let route = match resolve_route_v6_in_vrf(&dev, vrf, pkt.dst_ip) {
             Some(RouteResolutionV6::Forward(r)) => r,
             Some(RouteResolutionV6::Discard) => {
                 return Err("IPv6 packet discarded by static discard route".into());
@@ -6174,6 +7902,17 @@ impl SimEngine {
         if pkt.src_ip == Ipv6Addr::UNSPECIFIED {
             pkt.src_ip = route.src_ip;
         }
+
+        // Enforce explicit egress interface MTU for IPv6
+        if let Some(mtu_err) = check_interface_mtu_v6(&dev, &route.egress_if, data_bytes) {
+            return Err(mtu_err);
+        }
+
+        // Evaluate Junos lo0 IPv6 RE output filter on locally originated IPv6 packets
+        if let Some(reason) = self.evaluate_lo0_output_filter_v6(topo, src_dev, &pkt, data_bytes) {
+            return Err(reason);
+        }
+
         // Evaluate Junos egress IPv6 interface firewall filter on locally originated IPv6 packets
         let v6_out_flt = dev
             .interfaces
@@ -6193,40 +7932,39 @@ impl SimEngine {
                     .map(|flt| (fname.clone(), flt.clone()))
             });
         if let Some((fname, filter)) = v6_out_flt {
-            let (fp, sp, dp) = classify_l3_for_firewall_proto(&pkt.payload);
-            if let Some(mdev) = topo.devices.get_mut(&src_dev) {
-                let act = evaluate_junos_firewall_v6(
-                    &filter,
-                    &mut mdev.firewall_counters,
-                    pkt.src_ip,
-                    pkt.dst_ip,
-                    fp,
-                    sp,
-                    dp,
-                );
-                if act != FirewallActionKind::Accept {
-                    if act == FirewallActionKind::Reject
-                        && !matches!(
-                            pkt.payload,
-                            L3Payload::Icmp(
-                                IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded
-                            )
-                        )
-                    {
-                        self.captured_icmpv6_replies.push((
-                            src_dev,
-                            pkt.src_ip,
-                            IcmpPacket::DestUnreachable,
-                        ));
-                    }
-                    return Err(format!(
-                        "Junos egress IPv6 firewall '{fname}' on {} {:?} {} -> {}",
-                        route.egress_if, act, pkt.src_ip, pkt.dst_ip
+            let pkt_bytes = u64::from(data_bytes.unwrap_or(32)) + 48;
+            let eval = self.eval_firewall_v6(
+                topo,
+                &dev,
+                &filter,
+                pkt.src_ip,
+                pkt.dst_ip,
+                &pkt.payload,
+                None,
+                pkt_bytes,
+            );
+            if eval.action != FirewallActionKind::Accept {
+                if eval.action == FirewallActionKind::Reject
+                    && !matches!(
+                        pkt.payload,
+                        L3Payload::Icmp(IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded)
+                    )
+                {
+                    self.captured_icmpv6_replies.push((
+                        src_dev,
+                        pkt.src_ip,
+                        64,
+                        IcmpPacket::DestUnreachable,
                     ));
                 }
+                return Err(format!(
+                    "Junos egress IPv6 firewall '{fname}' on {} {:?} {} -> {}",
+                    route.egress_if, eval.action, pkt.src_ip, pkt.dst_ip
+                ));
             }
         }
-        let Some(dev) = topo.devices.get(&src_dev) else {
+
+        let Some(dev) = topo.devices.get(&src_dev).cloned() else {
             return Err("Source device not found".to_string());
         };
         if is_svi_if(&route.egress_if) {
@@ -6236,25 +7974,42 @@ impl SimEngine {
                 .get(&route.egress_if)
                 .map(|i| i.mac)
                 .unwrap_or(MacAddr::ZERO);
-            let dst_mac = resolve_next_hop_mac_v6(
-                topo,
-                src_dev,
-                &route.egress_if,
-                Some(vid),
-                route.next_hop_ip,
-            );
-            let mut base = EthernetFrame::new(
-                self.alloc_frame_id(),
-                svi_mac,
-                dst_mac,
-                None,
-                ETHERTYPE_IPV6,
-                L2Payload::Ipv6(pkt),
-            );
-            base.l3_data_bytes = data_bytes;
             let mut svi_outs = Vec::new();
             let mut svi_decs = Vec::new();
-            self.svi_switch_egress(topo, src_dev, vid, base, &mut svi_decs, &mut svi_outs);
+            if let Some(dst_mac) =
+                lookup_ndp_for_egress(&dev, &route.egress_if, vrf, route.next_hop_ip)
+            {
+                let mut base = EthernetFrame::new(
+                    self.alloc_frame_id(),
+                    svi_mac,
+                    dst_mac,
+                    None,
+                    ETHERTYPE_IPV6,
+                    L2Payload::Ipv6(pkt),
+                );
+                base.l3_data_bytes = data_bytes;
+                self.svi_switch_egress(topo, src_dev, vid, base, &mut svi_decs, &mut svi_outs);
+            } else {
+                let ns_base = self.build_ndp_ns_frame(
+                    svi_mac,
+                    None,
+                    route.src_ip,
+                    route.next_hop_ip,
+                );
+                self.svi_switch_egress_with_pending_v6(
+                    topo,
+                    src_dev,
+                    &route.egress_if,
+                    vid,
+                    ns_base,
+                    route.next_hop_ip,
+                    pkt,
+                    data_bytes,
+                    None,
+                    &mut svi_decs,
+                    &mut svi_outs,
+                );
+            }
             for (p_if, f) in svi_outs {
                 self.enqueue_egress(topo, src_dev, &p_if, f);
             }
@@ -6267,26 +8022,86 @@ impl SimEngine {
         if !iface.is_up() {
             return Err(format!("Interface {phys} is down"));
         }
-        let dst_mac = if phys.starts_with("st0.") {
-            MacAddr::BROADCAST
+        if phys.starts_with("st0.") {
+            let mut frame = EthernetFrame::new(
+                self.alloc_frame_id(),
+                iface.mac,
+                MacAddr::BROADCAST,
+                None,
+                ETHERTYPE_IPV6,
+                L2Payload::Ipv6(pkt),
+            );
+            frame.l3_data_bytes = data_bytes;
+            self.enqueue_egress(topo, src_dev, &phys, frame);
+            return Ok(());
+        }
+        // P0-13: Real NDP Neighbor Solicitation / Advertisement (replaces god-mode BFS bypass)
+        if let Some(dst_mac) =
+            lookup_ndp_for_egress(&dev, &route.egress_if, vrf, route.next_hop_ip)
+        {
+            let mut frame = EthernetFrame::new(
+                self.alloc_frame_id(),
+                iface.mac,
+                dst_mac,
+                route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+                ETHERTYPE_IPV6,
+                L2Payload::Ipv6(pkt),
+            );
+            frame.l3_data_bytes = data_bytes;
+            self.enqueue_egress(topo, src_dev, &phys, frame);
         } else {
-            resolve_next_hop_mac_v6(topo, src_dev, &phys, route.egress_vlan, route.next_hop_ip)
-        };
-        let mut frame = EthernetFrame::new(
-            self.alloc_frame_id(),
-            iface.mac,
-            dst_mac,
-            if phys.starts_with("st0.") {
-                None
-            } else {
-                route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 })
-            },
-            ETHERTYPE_IPV6,
-            L2Payload::Ipv6(pkt),
-        );
-        frame.l3_data_bytes = data_bytes;
-        self.enqueue_egress(topo, src_dev, &phys, frame);
+            self.pending_ndp
+                .entry((src_dev, route.egress_if.clone(), route.next_hop_ip))
+                .or_default()
+                .push(PendingIpv6Packet {
+                    egress_if: phys.clone(),
+                    egress_vlan: route.egress_vlan,
+                    ip_packet: pkt,
+                    l3_data_bytes: data_bytes,
+                    icmp_embedded: None,
+                });
+            let ns_frame = self.build_ndp_ns_frame(
+                iface.mac,
+                route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+                route.src_ip,
+                route.next_hop_ip,
+            );
+            self.enqueue_egress(topo, src_dev, &phys, ns_frame);
+        }
         Ok(())
+    }
+
+    fn build_ndp_ns_frame(
+        &mut self,
+        src_mac: MacAddr,
+        vlan_tag: Option<Dot1QTag>,
+        src_ip: Ipv6Addr,
+        target: Ipv6Addr,
+    ) -> EthernetFrame {
+        let mcast_mac = solicited_node_multicast_mac(target);
+        let mcast_ip = solicited_node_multicast_ip(target);
+        EthernetFrame::new(
+            self.alloc_frame_id(),
+            src_mac,
+            mcast_mac,
+            vlan_tag,
+            ETHERTYPE_IPV6,
+            L2Payload::Ipv6(Ipv6Packet::new(
+                src_ip,
+                mcast_ip,
+                255,
+                58,
+                L3Payload::Ndp {
+                    is_ra: false,
+                    is_rs: false,
+                    is_ns: true,
+                    is_na: false,
+                    target,
+                    prefix: None,
+                    mac: Some(src_mac),
+                },
+            )),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6295,36 +8110,88 @@ impl SimEngine {
         topo: &mut Topology,
         dev: &Device,
         logical_if: &str,
+        ingress_vrf: Option<&str>,
+        ingress_vlan: Option<u16>,
+        local_mac: MacAddr,
+        src_mac: MacAddr,
         ip6: &Ipv6Packet,
         data_bytes: Option<u16>,
+        icmp_embedded_v6: Option<EmbeddedFlowV6>,
+        tcp_flags: Option<TcpFlags>,
+        filter_packet_mode: bool,
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
         dropped_reason: &mut Option<String>,
     ) {
-        // Handle NDP Router Solicitation / Router Advertisement / NS / NA first
+        let pkt_bytes_v6 = u64::from(data_bytes.unwrap_or(56)) + 48;
+
+        // Handle NDP Router Solicitation / Router Advertisement / Neighbor Solicitation / Neighbor Advertisement
         if let L3Payload::Ndp {
             is_rs,
             is_ra,
+            is_ns,
+            is_na,
+            target,
             prefix,
             mac,
-            ..
         } = &ip6.payload
         {
+            // Enforce Junos lo0 IPv6 input filter on local NDP control messages (RS/NS/NA)
+            if *is_rs || *is_ns || *is_na {
+                let lo0_v6 = dev.interfaces.get("lo0").and_then(|i| {
+                    i.filter_input_v6.as_ref().or_else(|| {
+                        i.filter_input.as_ref().filter(|n| {
+                            dev.firewall_filters_v6.contains_key(*n)
+                                || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                        })
+                    })
+                });
+                if let Some(fname) = lo0_v6 {
+                    if let Some(filter) = dev
+                        .firewall_filters_v6
+                        .get(fname)
+                        .or_else(|| dev.firewall_filters.get(fname).filter(|f| f.is_v6))
+                    {
+                        let eval = self.eval_firewall_v6(
+                            topo,
+                            dev,
+                            filter,
+                            ip6.src_ip,
+                            ip6.dst_ip,
+                            &ip6.payload,
+                            tcp_flags,
+                            pkt_bytes_v6,
+                        );
+                        if eval.action != FirewallActionKind::Accept {
+                            let msg = format!(
+                                "Junos lo0 IPv6 firewall '{fname}' {:?} NDP {} -> {}",
+                                eval.action, ip6.src_ip, ip6.dst_ip
+                            );
+                            decisions.push(msg.clone());
+                            *dropped_reason = Some(msg);
+                            return;
+                        }
+                    }
+                }
+            }
+
             if *is_rs && dev.kind.can_forward_ip() {
                 if let Some(iface) = dev.interfaces.get(logical_if) {
-                    if let Some(global) = iface.ipv6.iter().find(|c| !c.addr.is_unicast_link_local()) {
+                    if let Some(global) =
+                        iface.ipv6.iter().find(|c| !c.addr.is_unicast_link_local())
+                    {
                         let s = global.addr.segments();
                         let net = Ipv6Cidr {
                             addr: Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0),
                             prefix_len: 64,
                         };
-                        let dst_mac = mac.unwrap_or(MacAddr::BROADCAST);
-                        let ra_pkt = Ipv6Packet {
-                            src_ip: global.addr,
-                            dst_ip: ip6.src_ip,
-                            hop_limit: 255,
-                            next_header: 58,
-                            payload: L3Payload::Ndp {
+                        let dst_mac = mac.unwrap_or(src_mac);
+                        let ra_pkt = Ipv6Packet::new(
+                            global.addr,
+                            ip6.src_ip,
+                            255,
+                            58,
+                            L3Payload::Ndp {
                                 is_ra: true,
                                 is_rs: false,
                                 is_ns: false,
@@ -6333,7 +8200,13 @@ impl SimEngine {
                                 prefix: Some(net),
                                 mac: Some(iface.mac),
                             },
-                        };
+                        );
+                        if self
+                            .evaluate_lo0_output_filter_v6(topo, dev.id, &ra_pkt, None)
+                            .is_some()
+                        {
+                            return;
+                        }
                         let base_frame = EthernetFrame::new(
                             self.alloc_frame_id(),
                             iface.mac,
@@ -6358,9 +8231,129 @@ impl SimEngine {
                 return;
             }
             if *is_ra {
+                let ra_mac = mac.unwrap_or(src_mac);
+                if ip6.src_ip != Ipv6Addr::UNSPECIFIED {
+                    if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                        mdev.ndp_table.insert(ip6.src_ip, ra_mac);
+                        mdev.ndp_cache_by_if
+                            .insert((logical_if.to_string(), ip6.src_ip), ra_mac);
+                    }
+                }
                 if let Some(pfx) = prefix {
-                    decisions.push(format!("Received IPv6 RA prefix {pfx} from {}", ip6.src_ip));
+                    decisions.push(format!(
+                        "Received IPv6 RA prefix {pfx} from {}",
+                        ip6.src_ip
+                    ));
                     self.captured_ndp_ra.push((dev.id, *pfx, ip6.src_ip));
+                }
+                return;
+            }
+            if *is_ns {
+                let peer_mac = mac.unwrap_or(src_mac);
+                if ip6.src_ip != Ipv6Addr::UNSPECIFIED {
+                    if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                        mdev.ndp_table.insert(ip6.src_ip, peer_mac);
+                        mdev.ndp_cache_by_if
+                            .insert((logical_if.to_string(), ip6.src_ip), peer_mac);
+                    }
+                }
+                let owns_target = dev.interfaces.get(logical_if).is_some_and(|iface| {
+                    iface.ipv6.iter().any(|c| c.addr == *target)
+                        || (!iface.ipv6.is_empty() && link_local_from_mac(local_mac) == *target)
+                });
+                if owns_target {
+                    decisions.push(format!(
+                        "NDP NS for {target} on {logical_if} -> sending NA ({local_mac})"
+                    ));
+                    let na_pkt = Ipv6Packet::new(
+                        *target,
+                        ip6.src_ip,
+                        255,
+                        58,
+                        L3Payload::Ndp {
+                            is_ra: false,
+                            is_rs: false,
+                            is_ns: false,
+                            is_na: true,
+                            target: *target,
+                            prefix: None,
+                            mac: Some(local_mac),
+                        },
+                    );
+                    if self
+                        .evaluate_lo0_output_filter_v6(topo, dev.id, &na_pkt, None)
+                        .is_some()
+                    {
+                        return;
+                    }
+                    let na_frame = EthernetFrame::new(
+                        self.alloc_frame_id(),
+                        local_mac,
+                        peer_mac,
+                        ingress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+                        ETHERTYPE_IPV6,
+                        L2Payload::Ipv6(na_pkt),
+                    );
+                    self.push_reply_to_l2(
+                        topo,
+                        dev,
+                        logical_if,
+                        ingress_vlan,
+                        na_frame,
+                        decisions,
+                        outputs,
+                    );
+                } else {
+                    decisions.push(format!("Ignored NDP NS for {target} (not local on {logical_if})"));
+                }
+                return;
+            }
+            if *is_na {
+                let na_mac = mac.unwrap_or(src_mac);
+                if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                    mdev.ndp_table.insert(*target, na_mac);
+                    mdev.ndp_cache_by_if
+                        .insert((logical_if.to_string(), *target), na_mac);
+                }
+                decisions.push(format!("NDP NA learned: {target} -> {na_mac}"));
+                let mut pending = self
+                    .pending_ndp
+                    .remove(&(dev.id, logical_if.to_string(), *target))
+                    .unwrap_or_default();
+                let phys = physical_if_name(logical_if);
+                if phys != logical_if {
+                    if let Some(more) =
+                        self.pending_ndp
+                            .remove(&(dev.id, phys.to_string(), *target))
+                    {
+                        pending.extend(more);
+                    }
+                }
+                for p in pending {
+                    let mut base = EthernetFrame::new(
+                        self.alloc_frame_id(),
+                        local_mac,
+                        na_mac,
+                        None,
+                        ETHERTYPE_IPV6,
+                        L2Payload::Ipv6(p.ip_packet),
+                    );
+                    base.l3_data_bytes = p.l3_data_bytes;
+                    base.icmp_embedded_v6 = p.icmp_embedded;
+                    if is_svi_if(&p.egress_if) {
+                        self.svi_switch_egress(
+                            topo,
+                            dev.id,
+                            p.egress_vlan.unwrap_or(1),
+                            base,
+                            decisions,
+                            outputs,
+                        );
+                    } else {
+                        let mut out_frame = base;
+                        out_frame.vlan_tag = p.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 });
+                        outputs.push((p.egress_if, out_frame));
+                    }
                 }
                 return;
             }
@@ -6371,11 +8364,12 @@ impl SimEngine {
             topo,
             dev,
             logical_if,
-            None,
+            ingress_vrf,
             data_bytes,
             IpAddr::V6(ip6.src_ip),
             IpAddr::V6(ip6.dst_ip),
             &ip6.payload,
+            tcp_flags,
             decisions,
             dropped_reason,
         ) {
@@ -6383,13 +8377,13 @@ impl SimEngine {
         }
 
         let is_local = dev
-            .primary_l3_ipv6s()
+            .l3_ipv6s_in_vrf(ingress_vrf)
             .iter()
             .any(|(_, c)| c.addr == ip6.dst_ip);
         if is_local {
-            // Enforce SRX zone host-inbound-traffic when configured on this zone/interface
+            // P0-1 (#90 glue): Enforce SRX zone host-inbound-traffic (including denying unbound interfaces on SRX with zones)
             if let Some(svc) = host_inbound_service_for_payload(&ip6.payload) {
-                if !dev.security.allows_host_inbound_service(logical_if, svc) {
+                if !device_allows_host_inbound_service(dev, logical_if, svc) {
                     let msg = format!(
                         "Security zone host-inbound-traffic denied '{svc}' on {logical_if} ({} -> {})",
                         ip6.src_ip, ip6.dst_ip
@@ -6402,12 +8396,10 @@ impl SimEngine {
             // Enforce Junos lo0 IPv6 RE input filter if configured
             let lo0_v6 = dev.interfaces.get("lo0").and_then(|i| {
                 i.filter_input_v6.as_ref().or_else(|| {
-                    i.filter_input
-                        .as_ref()
-                        .filter(|n| {
-                            dev.firewall_filters_v6.contains_key(*n)
-                                || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
-                        })
+                    i.filter_input.as_ref().filter(|n| {
+                        dev.firewall_filters_v6.contains_key(*n)
+                            || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                    })
                 })
             });
             if let Some(fname) = lo0_v6 {
@@ -6416,28 +8408,24 @@ impl SimEngine {
                     .get(fname)
                     .or_else(|| dev.firewall_filters.get(fname).filter(|f| f.is_v6));
                 if let Some(filter) = filter_opt {
-                    let (fp, sp, dp) = classify_l3_for_firewall_proto(&ip6.payload);
-                    let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                        evaluate_junos_firewall_v6(
-                            filter,
-                            &mut mdev.firewall_counters,
-                            ip6.src_ip,
-                            ip6.dst_ip,
-                            fp,
-                            sp,
-                            dp,
-                        )
-                    } else {
-                        FirewallActionKind::Accept
-                    };
-                    if act != FirewallActionKind::Accept {
+                    let eval = self.eval_firewall_v6(
+                        topo,
+                        dev,
+                        filter,
+                        ip6.src_ip,
+                        ip6.dst_ip,
+                        &ip6.payload,
+                        tcp_flags,
+                        pkt_bytes_v6,
+                    );
+                    if eval.action != FirewallActionKind::Accept {
                         let msg = format!(
                             "Junos lo0 IPv6 firewall '{fname}' {:?} {} -> {}",
-                            act, ip6.src_ip, ip6.dst_ip
+                            eval.action, ip6.src_ip, ip6.dst_ip
                         );
                         decisions.push(msg.clone());
                         *dropped_reason = Some(msg);
-                        if act == FirewallActionKind::Reject
+                        if eval.action == FirewallActionKind::Reject
                             && !matches!(
                                 ip6.payload,
                                 L3Payload::Icmp(
@@ -6445,14 +8433,28 @@ impl SimEngine {
                                 )
                             )
                         {
-                            let unreach = Ipv6Packet {
-                                src_ip: ip6.dst_ip,
-                                dst_ip: ip6.src_ip,
-                                hop_limit: 64,
-                                next_header: 58,
-                                payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                            };
-                            self.forward_ipv6_from_device(topo, dev, unreach, decisions, outputs);
+                            let unreach = Ipv6Packet::new(
+                                ip6.dst_ip,
+                                ip6.src_ip,
+                                64,
+                                58,
+                                L3Payload::Icmp(IcmpPacket::DestUnreachable),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v6(topo, dev.id, &unreach, None)
+                                .is_none()
+                            {
+                                self.forward_ipv6_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    ingress_vrf,
+                                    unreach,
+                                    None,
+                                    Some(embedded_flow_v6(ip6)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
                         }
                         return;
                     }
@@ -6485,19 +8487,35 @@ impl SimEngine {
                         "Local ICMPv6 Echo Request ({} -> {}) -> Echo Reply",
                         ip6.src_ip, ip6.dst_ip
                     ));
-                    let reply = Ipv6Packet {
-                        src_ip: ip6.dst_ip,
-                        dst_ip: ip6.src_ip,
-                        hop_limit: 64,
-                        next_header: 58,
-                        payload: L3Payload::Icmp(IcmpPacket::EchoReply { id: *id, seq: *seq }),
-                    };
-                    self.forward_ipv6_from_device(topo, dev, reply, decisions, outputs);
+                    let reply = Ipv6Packet::new(
+                        ip6.dst_ip,
+                        ip6.src_ip,
+                        64,
+                        58,
+                        L3Payload::Icmp(IcmpPacket::EchoReply { id: *id, seq: *seq }),
+                    );
+                    if let Some(reason) =
+                        self.evaluate_lo0_output_filter_v6(topo, dev.id, &reply, data_bytes)
+                    {
+                        decisions.push(reason.clone());
+                        *dropped_reason = Some(reason);
+                        return;
+                    }
+                    self.forward_ipv6_from_device_in_vrf_meta(
+                        topo,
+                        dev,
+                        ingress_vrf,
+                        reply,
+                        data_bytes,
+                        None,
+                        decisions,
+                        outputs,
+                    );
                 }
                 L3Payload::Icmp(icmp) => {
                     decisions.push(format!("Received ICMPv6 {icmp:?} from {}", ip6.src_ip));
                     self.captured_icmpv6_replies
-                        .push((dev.id, ip6.src_ip, icmp.clone()));
+                        .push((dev.id, ip6.src_ip, ip6.hop_limit, icmp.clone()));
                 }
                 _ => {}
             }
@@ -6510,37 +8528,16 @@ impl SimEngine {
             return;
         }
 
-        if ip6.hop_limit <= 1 {
-            decisions.push(format!(
-                "IPv6 Hop Limit expired at {} -> sending ICMPv6 Time Exceeded",
-                dev.name
-            ));
-            let src_ip = dev
-                .interfaces
-                .get(logical_if)
-                .and_then(|i| i.ipv6.first())
-                .map(|c| c.addr)
-                .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
-                .unwrap_or(Ipv6Addr::UNSPECIFIED);
-            let te = Ipv6Packet {
-                src_ip,
-                dst_ip: ip6.src_ip,
-                hop_limit: 64,
-                next_header: 58,
-                payload: L3Payload::Icmp(IcmpPacket::TimeExceeded),
-            };
-            self.forward_ipv6_from_device(topo, dev, te, decisions, outputs);
-            return;
-        }
-
         let mut fwd = ip6.clone();
-        fwd.hop_limit -= 1;
-
+        let is_icmp_err = matches!(
+            fwd.payload,
+            L3Payload::Icmp(IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable)
+        );
         let in_zone = dev
             .security
             .zone_name_for_interface(logical_if)
             .map(str::to_string);
-        let out_if_name = match resolve_route_v6(dev, fwd.dst_ip) {
+        let out_if_name = match resolve_route_v6_in_vrf(dev, ingress_vrf, fwd.dst_ip) {
             Some(RouteResolutionV6::Forward(r)) => Some(r.egress_if),
             _ => None,
         };
@@ -6551,29 +8548,79 @@ impl SimEngine {
         let (fwd_proto, fwd_sp, fwd_dp) = extract_l3_ports_v6(&fwd.payload);
         let mut matched_policy_name = String::from("packet-mode");
         let mut matched_log_close = false;
-        let is_return_session = !is_inbound_request(&fwd.payload)
-            && if let (Some(fz), Some(tz)) = (in_zone.as_deref(), out_zone.as_deref()) {
-                dev.security
-                    .find_matching_flow_session_v6_in_zones(
-                        fz,
-                        tz,
-                        fwd.src_ip,
-                        fwd.dst_ip,
-                        fwd_proto,
-                        fwd_sp,
-                        fwd_dp,
-                    )
-                    .is_some()
-            } else {
-                false
-            };
 
-        // SRX IPv6 Security Policy enforcement (only when `security policies` are configured)
-        if dev.security.has_security_policies {
+        let enforce_security_policies = !filter_packet_mode
+            && dev.security.has_security_enforcement()
+            && !is_explicit_packet_mode(dev, true);
+
+        let matched_return_idx: Option<usize> = if !is_inbound_request(&fwd.payload) {
+            if let (Some(fz), Some(tz)) = (in_zone.as_deref(), out_zone.as_deref()) {
+                if is_icmp_err {
+                    if let Some(emb) = icmp_embedded_v6 {
+                        dev.security.flow_sessions.iter().rposition(|s| {
+                            s.is_ipv6
+                                && s.to_zone == fz
+                                && s.from_zone == tz
+                                && s.protocol == emb.orig_proto
+                                && s.src_ipv6 == Some(emb.orig_src)
+                                && s.dst_ipv6 == Some(emb.orig_dst)
+                        })
+                    } else {
+                        dev.security.flow_sessions.iter().rposition(|s| {
+                            s.is_ipv6
+                                && s.to_zone == fz
+                                && s.from_zone == tz
+                                && s.src_ipv6 == Some(fwd.dst_ip)
+                        })
+                    }
+                } else {
+                    dev.security.find_matching_flow_session_v6_in_zones(
+                        fz, tz, fwd.src_ip, fwd.dst_ip, fwd_proto, fwd_sp, fwd_dp,
+                    )
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let is_return_session = matched_return_idx.is_some();
+
+        let matched_fwd_idx: Option<usize> = if is_inbound_request(&fwd.payload)
+            && (enforce_security_policies || !dev.security.zones.is_empty())
+        {
+            if let (Some(fz), Some(tz)) = (in_zone.as_deref(), out_zone.as_deref()) {
+                dev.security
+                    .find_forward_flow_session_v6(
+                        fz, tz, fwd.src_ip, fwd.dst_ip, fwd_proto, fwd_sp, fwd_dp,
+                    )
+                    .filter(|&idx| {
+                        !enforce_security_policies
+                            || session_policy_still_active(
+                                &dev.security,
+                                &dev.security.flow_sessions[idx],
+                            )
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // SRX IPv6 Security Policy enforcement (Default Deny when zones exist, unless packet-mode)
+        if enforce_security_policies {
             if is_return_session {
                 decisions.push(format!(
                     "Security IPv6 flow session matched return traffic {} -> {}",
                     fwd.src_ip, fwd.dst_ip
+                ));
+            } else if let Some(fidx) = matched_fwd_idx {
+                let s = &dev.security.flow_sessions[fidx];
+                matched_policy_name = s.policy_name.clone();
+                decisions.push(format!(
+                    "Security IPv6 flow session #{} fast-path hit ({} -> {})",
+                    s.id, fwd.src_ip, fwd.dst_ip
                 ));
             } else if let (Some(fz), Some(tz)) = (in_zone.as_deref(), out_zone.as_deref()) {
                 let eval = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
@@ -6617,32 +8664,41 @@ impl SimEngine {
                                 ));
                             }
                         }
-                        if action == SecurityPolicyAction::Reject
-                            && !matches!(
-                                fwd.payload,
-                                L3Payload::Icmp(
-                                    IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded
-                                )
-                            )
-                        {
+                        if action == SecurityPolicyAction::Reject && !is_icmp_err {
                             let src_ip = dev
                                 .interfaces
                                 .get(logical_if)
                                 .and_then(|i| i.ipv6.first())
                                 .map(|c| c.addr)
-                                .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                                .or_else(|| {
+                                    dev.l3_ipv6s_in_vrf(ingress_vrf)
+                                        .first()
+                                        .map(|(_, c)| c.addr)
+                                })
                                 .unwrap_or(Ipv6Addr::UNSPECIFIED);
                             if src_ip != Ipv6Addr::UNSPECIFIED {
-                                let unreach = Ipv6Packet {
+                                let unreach = Ipv6Packet::new(
                                     src_ip,
-                                    dst_ip: fwd.src_ip,
-                                    hop_limit: 64,
-                                    next_header: 58,
-                                    payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                                };
-                                self.forward_ipv6_from_device(
-                                    topo, dev, unreach, decisions, outputs,
+                                    fwd.src_ip,
+                                    64,
+                                    58,
+                                    L3Payload::Icmp(IcmpPacket::DestUnreachable),
                                 );
+                                if self
+                                    .evaluate_lo0_output_filter_v6(topo, dev.id, &unreach, None)
+                                    .is_none()
+                                {
+                                    self.forward_ipv6_from_device_in_vrf_meta(
+                                        topo,
+                                        dev,
+                                        ingress_vrf,
+                                        unreach,
+                                        None,
+                                        Some(embedded_flow_v6(&fwd)),
+                                        decisions,
+                                        outputs,
+                                    );
+                                }
                             }
                         }
                         return;
@@ -6679,86 +8735,135 @@ impl SimEngine {
             }
         }
 
+        // Phase B P1: Check IPv6 Hop Limit AFTER SRX security policy
+        if fwd.hop_limit <= 1 {
+            decisions.push(format!(
+                "IPv6 Hop Limit expired at {} -> sending ICMPv6 Time Exceeded",
+                dev.name
+            ));
+            if !is_icmp_err {
+                let src_ip = dev
+                    .interfaces
+                    .get(logical_if)
+                    .and_then(|i| i.ipv6.first())
+                    .map(|c| c.addr)
+                    .or_else(|| {
+                        dev.l3_ipv6s_in_vrf(ingress_vrf)
+                            .first()
+                            .map(|(_, c)| c.addr)
+                    })
+                    .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                if src_ip != Ipv6Addr::UNSPECIFIED {
+                    let te = Ipv6Packet::new(
+                        src_ip,
+                        fwd.src_ip,
+                        64,
+                        58,
+                        L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                    );
+                    if self
+                        .evaluate_lo0_output_filter_v6(topo, dev.id, &te, None)
+                        .is_none()
+                    {
+                        self.forward_ipv6_from_device_in_vrf_meta(
+                            topo,
+                            dev,
+                            ingress_vrf,
+                            te,
+                            None,
+                            Some(embedded_flow_v6(&fwd)),
+                            decisions,
+                            outputs,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        fwd.hop_limit -= 1;
+
         // Record or update IPv6 security flow session
-        if (dev.security.has_security_policies || !dev.security.zones.is_empty())
-            && out_if_name.is_some()
-        {
+        if (enforce_security_policies || !dev.security.zones.is_empty()) && out_if_name.is_some() {
             if let (Some(fz), Some(tz), Some(oif)) = (
                 in_zone.as_deref(),
                 out_zone.as_deref(),
                 out_if_name.as_deref(),
             ) {
-                if !is_inbound_request(&fwd.payload) {
-                    if is_return_session {
-                        if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                            mdev.security.record_flow_session_v6(
-                                logical_if,
-                                oif,
-                                fz,
-                                tz,
-                                fwd.src_ip,
-                                fwd.dst_ip,
-                                fwd_sp,
-                                fwd_dp,
-                                fwd_proto,
-                                &matched_policy_name,
-                                matched_log_close,
-                            );
+                if let Some(ridx) = matched_return_idx {
+                    if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                        if let Some(s) = mdev.security.flow_sessions.get_mut(ridx) {
+                            s.packets += 1;
+                            s.bytes += pkt_bytes_v6.max(64);
                         }
                     }
-                } else if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                    mdev.security.record_flow_session_v6(
-                        logical_if,
-                        oif,
-                        fz,
-                        tz,
-                        fwd.src_ip,
-                        fwd.dst_ip,
-                        fwd_sp,
-                        fwd_dp,
-                        fwd_proto,
-                        &matched_policy_name,
-                        matched_log_close,
-                    );
+                } else if let Some(fidx) = matched_fwd_idx {
+                    if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                        if let Some(s) = mdev.security.flow_sessions.get_mut(fidx) {
+                            s.packets += 1;
+                            s.bytes += pkt_bytes_v6.max(64);
+                        }
+                    }
+                } else if is_inbound_request(&fwd.payload) {
+                    if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                        mdev.security.record_flow_session_v6(
+                            logical_if,
+                            oif,
+                            fz,
+                            tz,
+                            fwd.src_ip,
+                            fwd.dst_ip,
+                            fwd_sp,
+                            fwd_dp,
+                            fwd_proto,
+                            &matched_policy_name,
+                            matched_log_close,
+                        );
+                    }
                 }
             }
         }
 
         decisions.push(format!(
-            "IPv6 routing lookup for {} (Hop Limit={})",
-            fwd.dst_ip, fwd.hop_limit
+            "IPv6 routing lookup{} for {} (Hop Limit={})",
+            ingress_vrf
+                .map(|v| format!(" [VRF {v}]"))
+                .unwrap_or_default(),
+            fwd.dst_ip,
+            fwd.hop_limit
         ));
-        if !self.forward_ipv6_from_device_with_size(
-            topo, dev, fwd, data_bytes, decisions, outputs,
+        if !self.forward_ipv6_from_device_in_vrf_meta(
+            topo,
+            dev,
+            ingress_vrf,
+            fwd,
+            data_bytes,
+            icmp_embedded_v6,
+            decisions,
+            outputs,
         ) {
             *dropped_reason = Some(format!("No IPv6 route to {}", ip6.dst_ip));
         }
     }
 
-    fn forward_ipv6_from_device(
+    #[allow(clippy::too_many_arguments)]
+    fn forward_ipv6_from_device_in_vrf_meta(
         &mut self,
         topo: &mut Topology,
         dev: &Device,
-        pkt: Ipv6Packet,
-        decisions: &mut Vec<String>,
-        outputs: &mut Vec<(String, EthernetFrame)>,
-    ) -> bool {
-        self.forward_ipv6_from_device_with_size(topo, dev, pkt, None, decisions, outputs)
-    }
-
-    fn forward_ipv6_from_device_with_size(
-        &mut self,
-        topo: &mut Topology,
-        dev: &Device,
+        vrf: Option<&str>,
         pkt: Ipv6Packet,
         data_bytes: Option<u16>,
+        icmp_embedded: Option<EmbeddedFlowV6>,
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
     ) -> bool {
-        let route = match resolve_route_v6(dev, pkt.dst_ip) {
+        let route = match resolve_route_v6_in_vrf(dev, vrf, pkt.dst_ip) {
             Some(RouteResolutionV6::Forward(r)) => r,
             Some(RouteResolutionV6::Discard) => {
-                decisions.push(format!("IPv6 static discard route matched for {}", pkt.dst_ip));
+                decisions.push(format!(
+                    "IPv6 static discard route matched for {}",
+                    pkt.dst_ip
+                ));
                 return false;
             }
             Some(RouteResolutionV6::Reject) => {
@@ -6771,19 +8876,34 @@ impl SimEngine {
                     L3Payload::Icmp(IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded)
                 ) {
                     let src_ip = dev
-                        .primary_l3_ipv6s()
+                        .l3_ipv6s_in_vrf(vrf)
                         .first()
                         .map(|(_, c)| c.addr)
+                        .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
                         .unwrap_or(Ipv6Addr::UNSPECIFIED);
                     if src_ip != Ipv6Addr::UNSPECIFIED {
-                        let unreach = Ipv6Packet {
+                        let unreach = Ipv6Packet::new(
                             src_ip,
-                            dst_ip: pkt.src_ip,
-                            hop_limit: 64,
-                            next_header: 58,
-                            payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                        };
-                        self.forward_ipv6_from_device(topo, dev, unreach, decisions, outputs);
+                            pkt.src_ip,
+                            64,
+                            58,
+                            L3Payload::Icmp(IcmpPacket::DestUnreachable),
+                        );
+                        if self
+                            .evaluate_lo0_output_filter_v6(topo, dev.id, &unreach, None)
+                            .is_none()
+                        {
+                            self.forward_ipv6_from_device_in_vrf_meta(
+                                topo,
+                                dev,
+                                vrf,
+                                unreach,
+                                None,
+                                Some(embedded_flow_v6(&pkt)),
+                                decisions,
+                                outputs,
+                            );
+                        }
                     }
                 }
                 return false;
@@ -6793,14 +8913,18 @@ impl SimEngine {
                 return false;
             }
         };
+
+        if let Some(mtu_err) = check_interface_mtu_v6(dev, &route.egress_if, data_bytes) {
+            decisions.push(mtu_err);
+            return false;
+        }
+
         let v6_out_name = dev.interfaces.get(&route.egress_if).and_then(|i| {
             i.filter_output_v6.as_ref().or_else(|| {
-                i.filter_output
-                    .as_ref()
-                    .filter(|n| {
-                        dev.firewall_filters_v6.contains_key(*n)
-                            || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
-                    })
+                i.filter_output.as_ref().filter(|n| {
+                    dev.firewall_filters_v6.contains_key(*n)
+                        || dev.firewall_filters.get(*n).is_some_and(|f| f.is_v6)
+                })
             })
         });
         if let Some(fname) = v6_out_name {
@@ -6809,27 +8933,24 @@ impl SimEngine {
                 .get(fname)
                 .or_else(|| dev.firewall_filters.get(fname).filter(|f| f.is_v6));
             if let Some(filter) = filter_opt {
-                let (fp, sp, dp) = classify_l3_for_firewall_proto(&pkt.payload);
-                let act = if let Some(mdev) = topo.devices.get_mut(&dev.id) {
-                    evaluate_junos_firewall_v6(
-                        filter,
-                        &mut mdev.firewall_counters,
-                        pkt.src_ip,
-                        pkt.dst_ip,
-                        fp,
-                        sp,
-                        dp,
-                    )
-                } else {
-                    FirewallActionKind::Accept
-                };
-                if act != FirewallActionKind::Accept {
+                let pkt_bytes = u64::from(data_bytes.unwrap_or(56)) + 48;
+                let eval = self.eval_firewall_v6(
+                    topo,
+                    dev,
+                    filter,
+                    pkt.src_ip,
+                    pkt.dst_ip,
+                    &pkt.payload,
+                    None,
+                    pkt_bytes,
+                );
+                if eval.action != FirewallActionKind::Accept {
                     let msg = format!(
                         "Junos egress IPv6 firewall '{fname}' on {} {:?} {} -> {}",
-                        route.egress_if, act, pkt.src_ip, pkt.dst_ip
+                        route.egress_if, eval.action, pkt.src_ip, pkt.dst_ip
                     );
                     decisions.push(msg);
-                    if act == FirewallActionKind::Reject
+                    if eval.action == FirewallActionKind::Reject
                         && !matches!(
                             pkt.payload,
                             L3Payload::Icmp(
@@ -6842,16 +8963,32 @@ impl SimEngine {
                             .get(&route.egress_if)
                             .and_then(|i| i.ipv6.first())
                             .map(|c| c.addr)
-                            .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                            .or_else(|| dev.l3_ipv6s_in_vrf(vrf).first().map(|(_, c)| c.addr))
                             .unwrap_or(Ipv6Addr::UNSPECIFIED);
-                        let unreach = Ipv6Packet {
-                            src_ip,
-                            dst_ip: pkt.src_ip,
-                            hop_limit: 64,
-                            next_header: 58,
-                            payload: L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                        };
-                        self.forward_ipv6_from_device(topo, dev, unreach, decisions, outputs);
+                        if src_ip != Ipv6Addr::UNSPECIFIED {
+                            let unreach = Ipv6Packet::new(
+                                src_ip,
+                                pkt.src_ip,
+                                64,
+                                58,
+                                L3Payload::Icmp(IcmpPacket::DestUnreachable),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v6(topo, dev.id, &unreach, None)
+                                .is_none()
+                            {
+                                self.forward_ipv6_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    vrf,
+                                    unreach,
+                                    None,
+                                    Some(embedded_flow_v6(&pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
                     }
                     return false;
                 }
@@ -6864,55 +9001,103 @@ impl SimEngine {
                 .get(&route.egress_if)
                 .map(|i| i.mac)
                 .unwrap_or(MacAddr::ZERO);
-            let dst_mac = resolve_next_hop_mac_v6(
-                topo,
-                dev.id,
-                &route.egress_if,
-                Some(vid),
-                route.next_hop_ip,
-            );
-            let mut base = EthernetFrame::new(
-                self.alloc_frame_id(),
-                svi_mac,
-                dst_mac,
-                None,
-                ETHERTYPE_IPV6,
-                L2Payload::Ipv6(pkt),
-            );
-            base.l3_data_bytes = data_bytes;
-            self.svi_switch_egress(topo, dev.id, vid, base, decisions, outputs);
+            if let Some(dst_mac) =
+                lookup_ndp_for_egress(dev, &route.egress_if, vrf, route.next_hop_ip)
+            {
+                let mut base = EthernetFrame::new(
+                    self.alloc_frame_id(),
+                    svi_mac,
+                    dst_mac,
+                    None,
+                    ETHERTYPE_IPV6,
+                    L2Payload::Ipv6(pkt),
+                );
+                base.l3_data_bytes = data_bytes;
+                base.icmp_embedded_v6 = icmp_embedded;
+                self.svi_switch_egress(topo, dev.id, vid, base, decisions, outputs);
+            } else {
+                let ns_base = self.build_ndp_ns_frame(
+                    svi_mac,
+                    None,
+                    route.src_ip,
+                    route.next_hop_ip,
+                );
+                self.svi_switch_egress_with_pending_v6(
+                    topo,
+                    dev.id,
+                    &route.egress_if,
+                    vid,
+                    ns_base,
+                    route.next_hop_ip,
+                    pkt,
+                    data_bytes,
+                    icmp_embedded,
+                    decisions,
+                    outputs,
+                );
+            }
             return true;
         }
         let phys = physical_if_name(&route.egress_if).to_string();
         let Some(iface) = dev.interfaces.get(&phys) else {
             return false;
         };
-        let dst_mac = if phys.starts_with("st0.") {
-            MacAddr::BROADCAST
+        if phys.starts_with("st0.") {
+            let mut frame = EthernetFrame::new(
+                self.alloc_frame_id(),
+                iface.mac,
+                MacAddr::BROADCAST,
+                None,
+                ETHERTYPE_IPV6,
+                L2Payload::Ipv6(pkt),
+            );
+            frame.l3_data_bytes = data_bytes;
+            frame.icmp_embedded_v6 = icmp_embedded;
+            outputs.push((phys, frame));
+            return true;
+        }
+        if let Some(dst_mac) = lookup_ndp_for_egress(dev, &route.egress_if, vrf, route.next_hop_ip)
+        {
+            let mut frame = EthernetFrame::new(
+                self.alloc_frame_id(),
+                iface.mac,
+                dst_mac,
+                route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+                ETHERTYPE_IPV6,
+                L2Payload::Ipv6(pkt),
+            );
+            frame.l3_data_bytes = data_bytes;
+            frame.icmp_embedded_v6 = icmp_embedded;
+            outputs.push((phys, frame));
         } else {
-            resolve_next_hop_mac_v6(topo, dev.id, &phys, route.egress_vlan, route.next_hop_ip)
-        };
-        let fid = self.alloc_frame_id();
-        let mut frame = EthernetFrame::new(
-            fid,
-            iface.mac,
-            dst_mac,
-            if phys.starts_with("st0.") {
-                None
-            } else {
-                route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 })
-            },
-            ETHERTYPE_IPV6,
-            L2Payload::Ipv6(pkt),
-        );
-        frame.l3_data_bytes = data_bytes;
-        outputs.push((phys, frame));
+            decisions.push(format!(
+                "IPv6 NDP miss for {} on {} -> queuing packet & sending NDP NS",
+                route.next_hop_ip, route.egress_if
+            ));
+            self.pending_ndp
+                .entry((dev.id, route.egress_if.clone(), route.next_hop_ip))
+                .or_default()
+                .push(PendingIpv6Packet {
+                    egress_if: phys.clone(),
+                    egress_vlan: route.egress_vlan,
+                    ip_packet: pkt,
+                    l3_data_bytes: data_bytes,
+                    icmp_embedded,
+                });
+            let ns_frame = self.build_ndp_ns_frame(
+                iface.mac,
+                route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+                route.src_ip,
+                route.next_hop_ip,
+            );
+            outputs.push((phys, ns_frame));
+        }
         true
     }
 
     #[allow(clippy::too_many_arguments)]
     fn evaluate_zone_screen(
-        &self,
+        &mut self,
         topo: &mut Topology,
         dev: &Device,
         logical_if: &str,
@@ -6921,6 +9106,7 @@ impl SimEngine {
         src_ip: IpAddr,
         dst_ip: IpAddr,
         payload: &L3Payload,
+        tcp_flags: Option<TcpFlags>,
         decisions: &mut Vec<String>,
         dropped_reason: &mut Option<String>,
     ) -> bool {
@@ -6934,6 +9120,26 @@ impl SimEngine {
             return true;
         };
         let zone_name = zone.name.as_str();
+
+        // Automatic wall-clock per-second flood counter decay
+        let now = Instant::now();
+        let win_key = (dev.id, zone_name.to_string());
+        let expired = self
+            .screen_window_start
+            .get(&win_key)
+            .is_some_and(|t| now.duration_since(*t).as_secs_f32() >= 1.0);
+        if expired {
+            self.screen_window_start.insert(win_key.clone(), now);
+            self.screen_window_elapsed.insert(win_key, 0.0);
+            if let Some(mdev) = topo.devices.get_mut(&dev.id) {
+                mdev.security.screen_icmp_hits.remove(zone_name);
+                mdev.security.screen_udp_hits.remove(zone_name);
+                mdev.security.screen_syn_hits.remove(zone_name);
+            }
+        } else {
+            self.screen_window_start.entry(win_key).or_insert(now);
+        }
+
         let (proto, _, _) = match src_ip {
             IpAddr::V4(_) => extract_l3_ports(payload),
             IpAddr::V6(_) => extract_l3_ports_v6(payload),
@@ -6941,31 +9147,42 @@ impl SimEngine {
 
         let mut triggered: Option<&'static str> = None;
 
+        // ECMP-aware ip spoofing check: allow if ANY best-match / ECMP reverse path matches logical_if;
+        // reject unreachable/discard/reject source IPs as well as reverse-path mismatches!
         if screen.ip_spoofing {
             let skip_dhcp_unspec = matches!(payload, L3Payload::Dhcp(_))
                 && matches!(src_ip, IpAddr::V4(v4) if v4.is_unspecified());
             if !skip_dhcp_unspec {
                 let spoofed = match src_ip {
                     IpAddr::V4(v4) => {
-                        v4.is_unspecified()
+                        if v4.is_unspecified()
                             || v4.is_broadcast()
                             || v4.is_multicast()
                             || v4.octets()[0] == 127
                             || dev.l3_ips_in_vrf(ingress_vrf).iter().any(|(_, c)| c.addr == v4)
-                            || matches!(
-                                resolve_route(dev, ingress_vrf, v4),
-                                Some(RouteResolution::Forward(r)) if !zone_if_matches(&r.egress_if, logical_if)
-                            )
+                        {
+                            true
+                        } else {
+                            let valid_ifs = resolve_all_best_egress_ifs_v4(dev, ingress_vrf, v4);
+                            valid_ifs.is_empty()
+                                || !valid_ifs.iter().any(|eif| zone_if_matches(eif, logical_if))
+                        }
                     }
                     IpAddr::V6(v6) => {
-                        v6.is_unspecified()
+                        if v6.is_unspecified()
                             || v6.is_multicast()
                             || v6.is_loopback()
-                            || dev.primary_l3_ipv6s().iter().any(|(_, c)| c.addr == v6)
-                            || matches!(
-                                resolve_route_v6(dev, v6),
-                                Some(RouteResolutionV6::Forward(r)) if !zone_if_matches(&r.egress_if, logical_if)
-                            )
+                            || dev
+                                .l3_ipv6s_in_vrf(ingress_vrf)
+                                .iter()
+                                .any(|(_, c)| c.addr == v6)
+                        {
+                            true
+                        } else {
+                            let valid_ifs = resolve_all_best_egress_ifs_v6(dev, ingress_vrf, v6);
+                            valid_ifs.is_empty()
+                                || !valid_ifs.iter().any(|eif| zone_if_matches(eif, logical_if))
+                        }
                     }
                 };
                 if spoofed {
@@ -7044,6 +9261,32 @@ impl SimEngine {
 
         if triggered.is_none() && screen.tcp_land && proto == 6 && src_ip == dst_ip {
             triggered = Some("tcp land");
+        }
+
+        // Additional TCP flag anomaly screen options
+        if triggered.is_none() && proto == 6 {
+            if let Some(tf) = tcp_flags {
+                let has_opt = |needle: &str| {
+                    screen
+                        .options
+                        .iter()
+                        .any(|o| o.eq_ignore_ascii_case(needle))
+                };
+                if tf.syn && tf.fin && has_opt("tcp syn-fin") {
+                    triggered = Some("tcp syn-fin");
+                } else if tf.fin && !tf.ack && has_opt("tcp fin-no-ack") {
+                    triggered = Some("tcp fin-no-ack");
+                } else if !tf.syn
+                    && !tf.ack
+                    && !tf.fin
+                    && !tf.rst
+                    && !tf.psh
+                    && !tf.urg
+                    && has_opt("tcp tcp-no-flag")
+                {
+                    triggered = Some("tcp tcp-no-flag");
+                }
+            }
         }
 
         let Some(opt_name) = triggered else {
@@ -7245,14 +9488,20 @@ fn evaluate_service_port(dev: &Device, proto: ServiceProto, port: u16) -> (bool,
     match proto {
         ServiceProto::Ssh => {
             if dev.kind.is_junos() && port == 22 {
-                (true, format!("SSH server ready on {}", dev.name))
+                match crate::host::junos_service_enabled(dev, proto) {
+                    Ok(()) => (true, format!("SSH server ready on {}", dev.name)),
+                    Err(msg) => (false, msg),
+                }
             } else {
                 (false, format!("SSH port {port} closed on {}", dev.name))
             }
         }
         ServiceProto::Telnet => {
             if dev.kind.is_junos() && port == 23 {
-                (true, format!("Telnet ready on {}", dev.name))
+                match crate::host::junos_service_enabled(dev, proto) {
+                    Ok(()) => (true, format!("Telnet ready on {}", dev.name)),
+                    Err(msg) => (false, msg),
+                }
             } else {
                 (false, format!("Telnet port {port} closed on {}", dev.name))
             }
@@ -7298,20 +9547,31 @@ fn evaluate_service_port(dev: &Device, proto: ServiceProto, port: u16) -> (bool,
     }
 }
 
-fn resolve_route_v6(dev: &Device, dst_ip: Ipv6Addr) -> Option<RouteResolutionV6> {
-    let mut best: Option<(u8, u32, RouteResolutionV6)> = None;
+fn resolve_route_v6_in_vrf(
+    dev: &Device,
+    vrf: Option<&str>,
+    dst_ip: Ipv6Addr,
+) -> Option<RouteResolutionV6> {
+    let mut best: Option<(u8, u32, u32, RouteResolutionV6)> = None;
+    let is_better = |cur: &Option<(u8, u32, u32, RouteResolutionV6)>,
+                     plen: u8,
+                     pref: u32,
+                     metric: u32|
+     -> bool {
+        cur.as_ref().is_none_or(|(p, pr, m, _)| {
+            plen > *p || (plen == *p && (pref < *pr || (pref == *pr && metric < *m)))
+        })
+    };
+
     for iface in dev.interfaces.values() {
-        if !iface.is_up() {
+        if !iface.is_up() || iface.routing_instance.as_deref() != vrf {
             continue;
         }
         for cidr in &iface.ipv6 {
-            if cidr.contains(dst_ip)
-                && best
-                    .as_ref()
-                    .is_none_or(|(p, pref, _)| cidr.prefix_len > *p || (cidr.prefix_len == *p && 0 < *pref))
-            {
+            if cidr.contains(dst_ip) && is_better(&best, cidr.prefix_len, 0, 0) {
                 best = Some((
                     cidr.prefix_len,
+                    0,
                     0,
                     RouteResolutionV6::Forward(RouteMatchV6 {
                         egress_if: iface.name.clone(),
@@ -7324,7 +9584,15 @@ fn resolve_route_v6(dev: &Device, dst_ip: Ipv6Addr) -> Option<RouteResolutionV6>
         }
     }
 
-    for r in &dev.static_routes_v6 {
+    let is_fwd_ri = vrf.is_some_and(|v| is_forwarding_instance(dev, v));
+    let vrf_statics = vrf.map(|v| vrf_static_routes_v6(dev, v)).unwrap_or_default();
+    let static_slice: &[StaticRouteV6] = if vrf.is_some() {
+        &vrf_statics
+    } else {
+        &dev.static_routes_v6
+    };
+
+    for r in static_slice {
         if !r.prefix.contains(dst_ip) {
             continue;
         }
@@ -7333,6 +9601,11 @@ fn resolve_route_v6(dev: &Device, dst_ip: Ipv6Addr) -> Option<RouteResolutionV6>
                 let mut found = None;
                 for iface in dev.interfaces.values() {
                     if !iface.is_up() {
+                        continue;
+                    }
+                    let vrf_ok = iface.routing_instance.as_deref() == vrf
+                        || (is_fwd_ri && iface.routing_instance.is_none());
+                    if !vrf_ok {
                         continue;
                     }
                     if let Some(cidr) = iface.ipv6.iter().find(|c| c.contains(nh_ip)) {
@@ -7353,37 +9626,84 @@ fn resolve_route_v6(dev: &Device, dst_ip: Ipv6Addr) -> Option<RouteResolutionV6>
             RouteNextHopV6::Discard => RouteResolutionV6::Discard,
             RouteNextHopV6::Reject => RouteResolutionV6::Reject,
         };
-        if best.as_ref().is_none_or(|(p, pref, _)| {
-            r.prefix.prefix_len > *p || (r.prefix.prefix_len == *p && r.preference < *pref)
-        }) {
-            best = Some((r.prefix.prefix_len, r.preference, cand));
+        if is_better(&best, r.prefix.prefix_len, r.preference, 0) {
+            best = Some((r.prefix.prefix_len, r.preference, 0, cand));
         }
     }
 
-    if let Some((_, _, res)) = best {
+    for dr in &dev.dynamic_routes_v6 {
+        if dr.vrf.as_deref() != vrf || !dr.prefix.contains(dst_ip) {
+            continue;
+        }
+        let resolved = dev
+            .interfaces
+            .get(&dr.egress_if)
+            .filter(|i| i.is_up() && i.routing_instance.as_deref() == vrf)
+            .map(|iface| RouteMatchV6 {
+                egress_if: iface.name.clone(),
+                next_hop_ip: dr.next_hop_ip,
+                egress_vlan: iface_egress_vlan(dev, iface),
+                src_ip: iface
+                    .ipv6
+                    .iter()
+                    .find(|c| !c.addr.is_unicast_link_local())
+                    .or_else(|| iface.ipv6.first())
+                    .map(|c| c.addr)
+                    .unwrap_or(Ipv6Addr::UNSPECIFIED),
+            })
+            .or_else(|| {
+                dev.interfaces.values().find_map(|iface| {
+                    if !iface.is_up() || iface.routing_instance.as_deref() != vrf {
+                        return None;
+                    }
+                    iface.ipv6.iter().find(|c| c.contains(dr.next_hop_ip)).map(|c| RouteMatchV6 {
+                        egress_if: iface.name.clone(),
+                        next_hop_ip: dr.next_hop_ip,
+                        egress_vlan: iface_egress_vlan(dev, iface),
+                        src_ip: c.addr,
+                    })
+                })
+            });
+        if let Some(m) = resolved {
+            if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
+                best = Some((
+                    dr.prefix.prefix_len,
+                    dr.preference,
+                    dr.metric,
+                    RouteResolutionV6::Forward(m),
+                ));
+            }
+        }
+    }
+
+    if let Some((_, _, _, res)) = best {
         return Some(res);
     }
 
-    if let Some(gw) = dev.default_ipv6_gateway() {
-        if gw != dst_ip {
-            for iface in dev.interfaces.values() {
-                if !iface.is_up() {
-                    continue;
-                }
-                for cidr in &iface.ipv6 {
-                    if cidr.contains(gw) || (gw.is_unicast_link_local() && !iface.ipv6.is_empty()) {
-                        return Some(RouteResolutionV6::Forward(RouteMatchV6 {
-                            egress_if: iface.name.clone(),
-                            next_hop_ip: gw,
-                            egress_vlan: None,
-                            src_ip: iface
-                                .ipv6
-                                .iter()
-                                .find(|c| !c.addr.is_unicast_link_local())
-                                .or_else(|| iface.ipv6.first())
-                                .map(|c| c.addr)
-                                .unwrap_or(cidr.addr),
-                        }));
+    if vrf.is_none() {
+        if let Some(gw) = dev.default_ipv6_gateway() {
+            if gw != dst_ip {
+                for iface in dev.interfaces.values() {
+                    if !iface.is_up() || iface.routing_instance.is_some() {
+                        continue;
+                    }
+                    for cidr in &iface.ipv6 {
+                        if cidr.contains(gw)
+                            || (gw.is_unicast_link_local() && !iface.ipv6.is_empty())
+                        {
+                            return Some(RouteResolutionV6::Forward(RouteMatchV6 {
+                                egress_if: iface.name.clone(),
+                                next_hop_ip: gw,
+                                egress_vlan: None,
+                                src_ip: iface
+                                    .ipv6
+                                    .iter()
+                                    .find(|c| !c.addr.is_unicast_link_local())
+                                    .or_else(|| iface.ipv6.first())
+                                    .map(|c| c.addr)
+                                    .unwrap_or(cidr.addr),
+                            }));
+                        }
                     }
                 }
             }
@@ -7490,285 +9810,640 @@ fn rewrite_l3_nat_dst_port(payload: &mut L3Payload, new_dp: u16) {
     }
 }
 
-fn resolve_next_hop_mac_v6(
-    topo: &Topology,
-    from_dev: DeviceId,
-    from_if: &str,
-    egress_vlan: Option<u16>,
-    target_ip: Ipv6Addr,
-) -> MacAddr {
-    // BFS through L2 switches/LAGs/VLANs from (from_dev, from_if) to locate the L3 neighbor holding target_ip
-    let mut visited = std::collections::BTreeSet::new();
-    let mut q: VecDeque<(DeviceId, String, Option<u16>)> = VecDeque::new();
-    if is_svi_if(from_if) {
-        if let Some(sdev) = topo.devices.get(&from_dev) {
-            let vid = egress_vlan.or_else(|| sdev.svi_vlan_id(from_if)).unwrap_or(1);
-            for cand in sdev.interfaces.values() {
-                if !cand.is_logical && cand.is_up() {
-                    if sdev
-                        .stp_ports
-                        .get(&cand.name)
-                        .is_some_and(|s| s.state == StpState::Blocking)
-                    {
-                        continue;
-                    }
-                    let eff = sdev
-                        .lag_members
-                        .get(&cand.name)
-                        .and_then(|ae| sdev.interfaces.get(ae))
-                        .unwrap_or(cand);
-                    if !eff.is_up() {
-                        continue;
-                    }
-                    let out_vid = match &eff.port_mode {
-                        SwitchPortMode::Access { vlan_id } if *vlan_id == vid => Some(None),
-                        SwitchPortMode::Trunk {
-                            allowed_vlans,
-                            native_vlan,
-                        } if allowed_vlans.contains(&vid) || *native_vlan == Some(vid) => {
-                            if *native_vlan == Some(vid) {
-                                Some(None)
-                            } else {
-                                Some(Some(vid))
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(wire_vid) = out_vid {
-                        if let Some((_, pd, pif)) = topo.peer_of(from_dev, &cand.name) {
-                            q.push_back((pd, pif, wire_vid));
-                        }
-                    }
-                }
-            }
-        }
-    } else if from_if == "wlan0" {
-        if let Some(sdev) = topo.devices.get(&from_dev) {
-            if let Some(ap_id) = sdev.host.as_ref().and_then(|h| h.wlan_connected_ap) {
-                q.push_back((ap_id, "wlan0".into(), None));
-            }
-        }
-    } else if from_if.starts_with("ae") {
-        if let Some(sdev) = topo.devices.get(&from_dev) {
-            if sdev.interfaces.get(from_if).is_some_and(|i| i.is_up()) {
-                for (phys, ae) in &sdev.lag_members {
-                    if ae == from_if
-                        && sdev.interfaces.get(phys).is_some_and(|i| i.is_up())
-                        && sdev
-                            .stp_ports
-                            .get(phys)
-                            .is_none_or(|s| s.state == StpState::Forwarding)
-                    {
-                        if let Some((_, pd, pif)) = topo.peer_of(from_dev, phys) {
-                            q.push_back((pd, pif, egress_vlan));
-                        }
-                    }
-                }
-            }
-        }
-    } else if let Some((_, peer_dev, peer_if)) = topo.peer_of(from_dev, from_if) {
-        q.push_back((peer_dev, peer_if, egress_vlan));
-    }
+fn mpls_no_propagate_ttl(dev: &Device) -> bool {
+    dev.junos.as_ref().is_some_and(|j| {
+        j.active
+            .get_path(&[
+                "protocols".into(),
+                "mpls".into(),
+                "no-propagate-ttl".into(),
+            ])
+            .is_some_and(|n| n.active)
+    })
+}
 
-    while let Some((did, ifn, wire_vid)) = q.pop_front() {
-        if !visited.insert((did, ifn.clone(), wire_vid)) {
+fn is_explicit_packet_mode(dev: &Device, is_v6: bool) -> bool {
+    let Some(junos) = &dev.junos else {
+        return false;
+    };
+    let family = if is_v6 { "inet6" } else { "inet" };
+    let checks: [&[&str]; 2] = [
+        &["security", "forwarding-options", "family", family, "mode"],
+        &["security", "forwarding-options", "family", "mpls", "mode"],
+    ];
+    for path in checks {
+        if path[3] == "mpls" && !is_v6 {
             continue;
         }
-        let Some(d) = topo.devices.get(&did) else {
-            continue;
-        };
-        if d.kind == crate::model::DeviceKind::WirelessAp {
-            let ac_ref = d
-                .ap
-                .as_ref()
-                .and_then(|ap| ap.adopted_by)
-                .and_then(|ac_id| topo.devices.get(&ac_id))
-                .and_then(|ac_d| ac_d.ac.as_ref());
-            if ifn == "wlan0" {
-                let mut client_vid = 1u16;
-                if let Some(src_dev) = topo.devices.get(&from_dev) {
-                    if let Some(ssid) = src_dev.host.as_ref().and_then(|h| h.wlan_ssid.as_ref()) {
-                        if let Some(w) = ac_ref.and_then(|ac| ac.wlans.iter().find(|w| &w.ssid == ssid)) {
-                            client_vid = w.vlan_id;
-                        }
-                    }
-                }
-                for client in topo.devices.values() {
-                    if client.id == from_dev {
-                        continue;
-                    }
-                    let Some(h) = &client.host else { continue };
-                    if h.wlan_connected_ap != Some(did) {
-                        continue;
-                    }
-                    let c_vid = h
-                        .wlan_ssid
-                        .as_ref()
-                        .and_then(|s| ac_ref.and_then(|ac| ac.wlans.iter().find(|w| &w.ssid == s)))
-                        .map(|w| w.vlan_id)
-                        .unwrap_or(1);
-                    if c_vid == client_vid {
-                        if let Some(w_if) = client.interfaces.get("wlan0").filter(|i| i.is_up()) {
-                            if w_if.ipv6.iter().any(|c| c.addr == target_ip) {
-                                return w_if.mac;
-                            }
-                        }
-                    }
-                }
-                if let Some((_, pd, pif)) = topo.peer_of(did, "ge-0/0/0") {
-                    q.push_back((pd, pif, Some(client_vid)));
-                }
-            } else {
-                for client in topo.devices.values() {
-                    let Some(h) = &client.host else { continue };
-                    if h.wlan_connected_ap != Some(did) {
-                        continue;
-                    }
-                    let c_vid = h
-                        .wlan_ssid
-                        .as_ref()
-                        .and_then(|s| ac_ref.and_then(|ac| ac.wlans.iter().find(|w| &w.ssid == s)))
-                        .map(|w| w.vlan_id)
-                        .unwrap_or(1);
-                    let vlan_ok = match wire_vid {
-                        Some(v) => c_vid == v,
-                        None => c_vid == 1 || ac_ref.is_some_and(|ac| ac.mgmt_vlan == c_vid),
-                    };
-                    if vlan_ok {
-                        if let Some(w_if) = client.interfaces.get("wlan0").filter(|i| i.is_up()) {
-                            if w_if.ipv6.iter().any(|c| c.addr == target_ip) {
-                                return w_if.mac;
-                            }
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        let Some(phys_iface) = d.interfaces.get(&ifn) else {
-            continue;
-        };
-        if !phys_iface.is_up() {
-            continue;
-        }
-        let logical_in = d
-            .lag_members
-            .get(&ifn)
-            .cloned()
-            .unwrap_or_else(|| ifn.clone());
-        let Some(eff_in_if) = d.interfaces.get(&logical_in) else {
-            continue;
-        };
-        if !eff_in_if.is_up() {
-            continue;
-        }
-
-        // Check direct L3 match on this interface / LAG / ROAS sub-interface
-        if let Some(vid) = wire_vid {
-            if let Some(roas_if_name) = resolve_roas_tagged_interface(d, &logical_in, vid) {
-                if let Some(rif) = d.interfaces.get(&roas_if_name).filter(|i| i.is_up()) {
-                    if rif.ipv6.iter().any(|c| c.addr == target_ip) {
-                        return rif.mac;
-                    }
-                }
-            }
-        } else if eff_in_if.ipv6.iter().any(|c| c.addr == target_ip) {
-            return eff_in_if.mac;
-        } else if phys_iface.ipv6.iter().any(|c| c.addr == target_ip) {
-            return phys_iface.mac;
-        }
-
-        let in_is_switched = d.kind.supports_ethernet_switching()
-            && !matches!(eff_in_if.port_mode, SwitchPortMode::Routed)
-            && !(wire_vid.is_some() && is_roas_interface(d, &logical_in));
-        if in_is_switched {
-            if d.stp_ports
-                .get(&ifn)
-                .is_some_and(|s| s.state == StpState::Blocking)
+        let segs: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+        if let Some(node) = junos.active.get_path(&segs).filter(|n| n.active) {
+            if node
+                .children
+                .get("packet-based")
+                .is_some_and(|c| c.active)
             {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn device_allows_host_inbound_service(dev: &Device, logical_if: &str, svc: &str) -> bool {
+    if dev.security.zones.is_empty() {
+        return true;
+    }
+    dev.security
+        .allows_host_inbound_service_for_kind(dev.kind, logical_if, svc)
+}
+
+fn session_policy_still_active(
+    sec: &crate::protocols::security::SecurityState,
+    s: &crate::protocols::security::SecurityFlowSession,
+) -> bool {
+    if s.policy_name == "packet-mode" {
+        return false;
+    }
+    if s.policy_name == "default-policy" {
+        return sec.default_policy_permit;
+    }
+    sec.policies.iter().any(|p| {
+        p.from_zone == s.from_zone
+            && p.to_zone == s.to_zone
+            && p.name == s.policy_name
+            && p.action == SecurityPolicyAction::Permit
+    }) || sec
+        .global_policies
+        .iter()
+        .any(|p| p.name == s.policy_name && p.action == SecurityPolicyAction::Permit)
+}
+
+fn matches_iface_proxy_arp(dev: &Device, logical_if: &str, target_ip: Ipv4Addr) -> bool {
+    let Some(iface) = dev.interfaces.get(logical_if) else {
+        return false;
+    };
+    if !iface.proxy_arp {
+        return false;
+    }
+    let nat_owns = dev.nat_rules.iter().any(|n| {
+        (matches!(
+            n.kind,
+            NatKind::SourcePat | NatKind::InterfacePat | NatKind::StaticOneToOne
+        ) && n.translated_ip == target_ip)
+            || (matches!(n.kind, NatKind::Destination | NatKind::StaticOneToOne)
+                && n.dst_match.is_some_and(|dm| dm.contains(target_ip)))
+    });
+    if nat_owns {
+        return true;
+    }
+    let vrf = iface.routing_instance.as_deref();
+    matches!(
+        resolve_route(dev, vrf, target_ip),
+        Some(RouteResolution::Forward(r)) if !zone_if_matches(&r.egress_if, logical_if)
+    )
+}
+
+fn check_interface_mtu_v4(
+    dev: &Device,
+    if_name: &str,
+    data_bytes: Option<u16>,
+    mpls_depth: usize,
+) -> Option<String> {
+    let mtu = dev
+        .interfaces
+        .get(if_name)
+        .and_then(|i| i.mtu)
+        .or_else(|| dev.interfaces.get(physical_if_name(if_name)).and_then(|i| i.mtu))?;
+    let payload_len = u32::from(data_bytes.unwrap_or(56));
+    let total_l3 = 20u32 + 8 + payload_len + (mpls_depth as u32) * 4;
+    if total_l3 > u32::from(mtu) {
+        Some(format!(
+            "Packet size ({total_l3} bytes) exceeds MTU ({mtu}) on {if_name} -> dropped"
+        ))
+    } else {
+        None
+    }
+}
+
+fn check_interface_mtu_v6(
+    dev: &Device,
+    if_name: &str,
+    data_bytes: Option<u16>,
+) -> Option<String> {
+    let mtu = dev
+        .interfaces
+        .get(if_name)
+        .and_then(|i| i.mtu)
+        .or_else(|| dev.interfaces.get(physical_if_name(if_name)).and_then(|i| i.mtu))?;
+    let payload_len = u32::from(data_bytes.unwrap_or(32));
+    let total_l3 = 40u32 + 8 + payload_len;
+    if total_l3 > u32::from(mtu) {
+        Some(format!(
+            "IPv6 packet size ({total_l3} bytes) exceeds MTU ({mtu}) on {if_name} -> dropped"
+        ))
+    } else {
+        None
+    }
+}
+
+fn check_frame_ingress_mtu(dev: &Device, if_name: &str, frame: &EthernetFrame) -> Option<String> {
+    match &frame.payload {
+        L2Payload::Ipv4(_) => {
+            check_interface_mtu_v4(dev, if_name, frame.l3_data_bytes, frame.mpls_labels.len())
+        }
+        L2Payload::Ipv6(ip6) => {
+            if matches!(ip6.payload, L3Payload::Ndp { .. }) {
+                None
+            } else {
+                check_interface_mtu_v6(dev, if_name, frame.l3_data_bytes)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn lookup_arp_for_egress(
+    dev: &Device,
+    egress_if: &str,
+    vrf: Option<&str>,
+    next_hop_ip: Ipv4Addr,
+) -> Option<MacAddr> {
+    if let Some(&mac) = dev.arp_cache_by_if.get(&(egress_if.to_string(), next_hop_ip)) {
+        return Some(mac);
+    }
+    let phys = physical_if_name(egress_if);
+    if phys != egress_if {
+        if let Some(&mac) = dev.arp_cache_by_if.get(&(phys.to_string(), next_hop_ip)) {
+            return Some(mac);
+        }
+    }
+    dev.arp_table.get(&next_hop_ip).and_then(|entry| {
+        if entry.interface == egress_if || physical_if_name(&entry.interface) == phys {
+            Some(entry.mac)
+        } else if vrf.is_none()
+            && dev
+                .interfaces
+                .get(&entry.interface)
+                .is_none_or(|i| i.routing_instance.is_none())
+            && dev
+                .interfaces
+                .get(egress_if)
+                .is_none_or(|i| i.routing_instance.is_none())
+        {
+            // Only reuse global ARP cache entry if it was learned on the same egress interface
+            None
+        } else {
+            None
+        }
+    })
+}
+
+fn lookup_ndp_for_egress(
+    dev: &Device,
+    egress_if: &str,
+    _vrf: Option<&str>,
+    next_hop_ip: Ipv6Addr,
+) -> Option<MacAddr> {
+    if let Some(&mac) = dev
+        .ndp_cache_by_if
+        .get(&(egress_if.to_string(), next_hop_ip))
+    {
+        return Some(mac);
+    }
+    let phys = physical_if_name(egress_if);
+    if phys != egress_if {
+        if let Some(&mac) = dev.ndp_cache_by_if.get(&(phys.to_string(), next_hop_ip)) {
+            return Some(mac);
+        }
+    }
+    // Fallback to ndp_table ONLY if ndp_cache_by_if is completely empty (e.g. manually seeded in a unit test)
+    if dev.ndp_cache_by_if.is_empty() {
+        dev.ndp_table.get(&next_hop_ip).copied()
+    } else {
+        None
+    }
+}
+
+fn embedded_flow_v4(pkt: &Ipv4Packet) -> EmbeddedFlowV4 {
+    let (proto, sp, dp) = extract_l3_nat_tuple(&pkt.payload);
+    EmbeddedFlowV4 {
+        orig_src: pkt.src_ip,
+        orig_dst: pkt.dst_ip,
+        orig_proto: proto,
+        orig_src_port: sp,
+        orig_dst_port: dp,
+    }
+}
+
+fn embedded_flow_v6(pkt: &Ipv6Packet) -> EmbeddedFlowV6 {
+    let (proto, sp, dp) = extract_l3_ports_v6(&pkt.payload);
+    EmbeddedFlowV6 {
+        orig_src: pkt.src_ip,
+        orig_dst: pkt.dst_ip,
+        orig_proto: proto,
+        orig_src_port: sp,
+        orig_dst_port: dp,
+    }
+}
+
+fn icmp_type_for_payload(payload: &L3Payload, is_v6: bool) -> Option<u8> {
+    match payload {
+        L3Payload::Icmp(IcmpPacket::EchoRequest { .. }) => Some(if is_v6 { 128 } else { 8 }),
+        L3Payload::Icmp(IcmpPacket::EchoReply { .. }) => Some(if is_v6 { 129 } else { 0 }),
+        L3Payload::Icmp(IcmpPacket::DestUnreachable) => Some(if is_v6 { 1 } else { 3 }),
+        L3Payload::Icmp(IcmpPacket::TimeExceeded) => Some(if is_v6 { 3 } else { 11 }),
+        L3Payload::Ndp {
+            is_rs,
+            is_ra,
+            is_ns,
+            is_na,
+            ..
+        } => {
+            if *is_rs {
+                Some(133)
+            } else if *is_ra {
+                Some(134)
+            } else if *is_ns {
+                Some(135)
+            } else if *is_na {
+                Some(136)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn solicited_node_multicast_ip(target: Ipv6Addr) -> Ipv6Addr {
+    let b = target.octets();
+    Ipv6Addr::from([
+        0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xff, b[13], b[14],
+        b[15],
+    ])
+}
+
+fn solicited_node_multicast_mac(target: Ipv6Addr) -> MacAddr {
+    let b = target.octets();
+    MacAddr([0x33, 0x33, 0xff, b[13], b[14], b[15]])
+}
+
+fn link_local_from_mac(mac: MacAddr) -> Ipv6Addr {
+    let m = mac.0;
+    Ipv6Addr::new(
+        0xfe80,
+        0,
+        0,
+        0,
+        u16::from_be_bytes([m[0] ^ 0x02, m[1]]),
+        u16::from_be_bytes([m[2], 0xff]),
+        u16::from_be_bytes([0xfe, m[3]]),
+        u16::from_be_bytes([m[4], m[5]]),
+    )
+}
+
+fn is_forwarding_instance(dev: &Device, ri_name: &str) -> bool {
+    dev.junos.as_ref().is_some_and(|j| {
+        j.active
+            .get_path(&[
+                "routing-instances".into(),
+                ri_name.into(),
+                "instance-type".into(),
+                "forwarding".into(),
+            ])
+            .is_some_and(|n| n.active)
+    })
+}
+
+fn forwarding_instance_static_routes(dev: &Device, ri_name: &str) -> Vec<StaticRoute> {
+    let mut out = Vec::new();
+    let Some(junos) = &dev.junos else {
+        return out;
+    };
+    let Some(snode) = junos
+        .active
+        .get_path(&[
+            "routing-instances".into(),
+            ri_name.into(),
+            "routing-options".into(),
+            "static".into(),
+            "route".into(),
+        ])
+        .filter(|n| n.active)
+    else {
+        return out;
+    };
+    for (pfx_str, rnode) in snode.ordered_children() {
+        if !rnode.active {
+            continue;
+        }
+        let Ok(prefix) = pfx_str.parse::<Ipv4Cidr>() else {
+            continue;
+        };
+        let pref = rnode
+            .children
+            .get("preference")
+            .filter(|n| n.active)
+            .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+            .and_then(|(k, _)| k.parse::<u32>().ok())
+            .unwrap_or(5);
+        if rnode.children.get("discard").is_some_and(|n| n.active) {
+            out.push(StaticRoute {
+                prefix,
+                next_hop: RouteNextHop::Discard,
+                preference: pref,
+            });
+            continue;
+        }
+        if rnode.children.get("reject").is_some_and(|n| n.active) {
+            out.push(StaticRoute {
+                prefix,
+                next_hop: RouteNextHop::Reject,
+                preference: pref,
+            });
+            continue;
+        }
+        if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
+            for (nh_str, c) in nh_node.ordered_children() {
+                if !c.active {
+                    continue;
+                }
+                let next_hop = if let Ok(ip) = nh_str.parse::<Ipv4Addr>() {
+                    RouteNextHop::Ip(ip)
+                } else {
+                    RouteNextHop::Interface(nh_str.clone())
+                };
+                out.push(StaticRoute {
+                    prefix,
+                    next_hop,
+                    preference: pref,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn vrf_static_routes_v6(dev: &Device, vrf: &str) -> Vec<StaticRouteV6> {
+    let mut out = Vec::new();
+    let Some(junos) = &dev.junos else {
+        return out;
+    };
+    let rib_name = format!("{vrf}.inet6.0");
+    let candidate_paths: [Vec<String>; 2] = [
+        vec![
+            "routing-instances".into(),
+            vrf.into(),
+            "routing-options".into(),
+            "rib".into(),
+            rib_name,
+            "static".into(),
+            "route".into(),
+        ],
+        vec![
+            "routing-instances".into(),
+            vrf.into(),
+            "routing-options".into(),
+            "static".into(),
+            "route".into(),
+        ],
+    ];
+    for path in &candidate_paths {
+        let Some(snode) = junos.active.get_path(path).filter(|n| n.active) else {
+            continue;
+        };
+        for (pfx_str, rnode) in snode.ordered_children() {
+            if !rnode.active {
                 continue;
             }
-            let vlan_id = match &eff_in_if.port_mode {
-                SwitchPortMode::Access { vlan_id } => {
-                    if wire_vid.is_some() {
+            let Ok(prefix) = pfx_str.parse::<Ipv6Cidr>() else {
+                continue;
+            };
+            let pref = rnode
+                .children
+                .get("preference")
+                .filter(|n| n.active)
+                .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+                .and_then(|(k, _)| k.parse::<u32>().ok())
+                .unwrap_or(5);
+            if rnode.children.get("discard").is_some_and(|n| n.active) {
+                out.push(StaticRouteV6 {
+                    prefix,
+                    next_hop: RouteNextHopV6::Discard,
+                    preference: pref,
+                });
+                continue;
+            }
+            if rnode.children.get("reject").is_some_and(|n| n.active) {
+                out.push(StaticRouteV6 {
+                    prefix,
+                    next_hop: RouteNextHopV6::Reject,
+                    preference: pref,
+                });
+                continue;
+            }
+            if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
+                for (nh_str, c) in nh_node.ordered_children() {
+                    if !c.active {
                         continue;
                     }
-                    *vlan_id
-                }
-                SwitchPortMode::Trunk {
-                    allowed_vlans,
-                    native_vlan,
-                } => match wire_vid {
-                    Some(v) if allowed_vlans.contains(&v) => v,
-                    None => match *native_vlan {
-                        Some(nv) => nv,
-                        None => continue,
-                    },
-                    _ => continue,
-                },
-                SwitchPortMode::Routed => continue,
-            };
-
-            if let Some(svi) = d
-                .vlans
-                .get(&vlan_id)
-                .and_then(|v| v.l3_interface.as_ref())
-                .and_then(|name| d.interfaces.get(name))
-                .filter(|i| i.is_up())
-            {
-                if svi.ipv6.iter().any(|c| c.addr == target_ip) {
-                    return svi.mac;
-                }
-            }
-
-            for cand_if in d.interfaces.values() {
-                if cand_if.is_logical || cand_if.name == ifn || !cand_if.is_up() {
-                    continue;
-                }
-                if d.stp_ports
-                    .get(&cand_if.name)
-                    .is_some_and(|s| s.state == StpState::Blocking)
-                {
-                    continue;
-                }
-                let cand_logical = d
-                    .lag_members
-                    .get(&cand_if.name)
-                    .cloned()
-                    .unwrap_or_else(|| cand_if.name.clone());
-                if cand_logical == logical_in {
-                    continue;
-                }
-                let Some(cand_eff) = d.interfaces.get(&cand_logical) else {
-                    continue;
-                };
-                if !cand_eff.is_up() {
-                    continue;
-                }
-                let out_vid = match &cand_eff.port_mode {
-                    SwitchPortMode::Access { vlan_id: acc_vid } if *acc_vid == vlan_id => {
-                        Some(None)
-                    }
-                    SwitchPortMode::Trunk {
-                        allowed_vlans,
-                        native_vlan,
-                    } if allowed_vlans.contains(&vlan_id) || *native_vlan == Some(vlan_id) => {
-                        if *native_vlan == Some(vlan_id) {
-                            Some(None)
-                        } else {
-                            Some(Some(vlan_id))
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(next_wire_vid) = out_vid {
-                    if let Some((_, nd, nif)) = topo.peer_of(did, &cand_if.name) {
-                        q.push_back((nd, nif, next_wire_vid));
+                    if let Ok(ip) = nh_str.parse::<Ipv6Addr>() {
+                        out.push(StaticRouteV6 {
+                            prefix,
+                            next_hop: RouteNextHopV6::Ip(ip),
+                            preference: pref,
+                        });
                     }
                 }
             }
         }
     }
-    MacAddr::BROADCAST
+    out
+}
+
+fn resolve_all_best_egress_ifs_v4(dev: &Device, vrf: Option<&str>, ip: Ipv4Addr) -> Vec<String> {
+    let mut best_key: Option<(u8, u32, u32)> = None;
+    let mut best_ifs: Vec<String> = Vec::new();
+    let mut consider = |plen: u8, pref: u32, metric: u32, eifs: Vec<String>| {
+        let key = (plen, pref, metric);
+        let cmp = match best_key {
+            None => std::cmp::Ordering::Greater,
+            Some((bp, bpr, bm)) => {
+                if plen != bp {
+                    plen.cmp(&bp)
+                } else if pref != bpr {
+                    bpr.cmp(&pref)
+                } else {
+                    bm.cmp(&metric)
+                }
+            }
+        };
+        match cmp {
+            std::cmp::Ordering::Greater => {
+                best_key = Some(key);
+                best_ifs = eifs;
+            }
+            std::cmp::Ordering::Equal => {
+                for e in eifs {
+                    if !best_ifs.contains(&e) {
+                        best_ifs.push(e);
+                    }
+                }
+            }
+            std::cmp::Ordering::Less => {}
+        }
+    };
+
+    for iface in dev.interfaces.values() {
+        if !iface.is_up() || iface.routing_instance.as_deref() != vrf {
+            continue;
+        }
+        for cidr in &iface.ipv4 {
+            if cidr.contains(ip) {
+                consider(cidr.prefix_len, 0, 0, vec![iface.name.clone()]);
+            }
+        }
+    }
+
+    let static_list: &[StaticRoute] = if let Some(vname) = vrf {
+        dev.routing_instances
+            .get(vname)
+            .map(|r| r.static_routes.as_slice())
+            .unwrap_or(&[])
+    } else {
+        dev.static_routes.as_slice()
+    };
+    for r in static_list {
+        if !r.prefix.contains(ip) {
+            continue;
+        }
+        match &r.next_hop {
+            RouteNextHop::Ip(nh) => {
+                if let Some(m) = resolve_direct_only(dev, vrf, *nh) {
+                    consider(r.prefix.prefix_len, r.preference, 0, vec![m.egress_if]);
+                }
+            }
+            RouteNextHop::Interface(ifn) => {
+                let norm = ifn.strip_suffix(".0").unwrap_or(ifn.as_str());
+                if let Some(iface) = dev
+                    .interfaces
+                    .get(ifn)
+                    .or_else(|| dev.interfaces.get(norm))
+                    .filter(|i| i.is_up() && i.routing_instance.as_deref() == vrf)
+                {
+                    consider(r.prefix.prefix_len, r.preference, 0, vec![iface.name.clone()]);
+                }
+            }
+            RouteNextHop::Discard | RouteNextHop::Reject => {
+                consider(r.prefix.prefix_len, r.preference, 0, Vec::new());
+            }
+        }
+    }
+
+    for dr in &dev.dynamic_routes {
+        if dr.protocol == RoutingProtocol::Ldp
+            || dr.vrf.as_deref() == Some("inet.3")
+            || dr.vrf.as_deref() != vrf
+            || !dr.prefix.contains(ip)
+        {
+            continue;
+        }
+        let mut hops = vec![dr.egress_if.clone()];
+        for (_, eif) in &dr.ecmp_next_hops {
+            if !hops.contains(eif) {
+                hops.push(eif.clone());
+            }
+        }
+        consider(dr.prefix.prefix_len, dr.preference, dr.metric, hops);
+    }
+
+    best_ifs
+}
+
+fn resolve_all_best_egress_ifs_v6(dev: &Device, vrf: Option<&str>, ip: Ipv6Addr) -> Vec<String> {
+    let mut best_key: Option<(u8, u32, u32)> = None;
+    let mut best_ifs: Vec<String> = Vec::new();
+    let mut consider = |plen: u8, pref: u32, metric: u32, eifs: Vec<String>| {
+        let key = (plen, pref, metric);
+        let cmp = match best_key {
+            None => std::cmp::Ordering::Greater,
+            Some((bp, bpr, bm)) => {
+                if plen != bp {
+                    plen.cmp(&bp)
+                } else if pref != bpr {
+                    bpr.cmp(&pref)
+                } else {
+                    bm.cmp(&metric)
+                }
+            }
+        };
+        match cmp {
+            std::cmp::Ordering::Greater => {
+                best_key = Some(key);
+                best_ifs = eifs;
+            }
+            std::cmp::Ordering::Equal => {
+                for e in eifs {
+                    if !best_ifs.contains(&e) {
+                        best_ifs.push(e);
+                    }
+                }
+            }
+            std::cmp::Ordering::Less => {}
+        }
+    };
+
+    for iface in dev.interfaces.values() {
+        if !iface.is_up() || iface.routing_instance.as_deref() != vrf {
+            continue;
+        }
+        for cidr in &iface.ipv6 {
+            if cidr.contains(ip) {
+                consider(cidr.prefix_len, 0, 0, vec![iface.name.clone()]);
+            }
+        }
+    }
+
+    let vrf_statics = vrf.map(|v| vrf_static_routes_v6(dev, v)).unwrap_or_default();
+    let static_slice: &[StaticRouteV6] = if vrf.is_some() {
+        &vrf_statics
+    } else {
+        &dev.static_routes_v6
+    };
+    for r in static_slice {
+        if !r.prefix.contains(ip) {
+            continue;
+        }
+        match r.next_hop {
+            RouteNextHopV6::Ip(nh) => {
+                for iface in dev.interfaces.values() {
+                    if iface.is_up()
+                        && iface.routing_instance.as_deref() == vrf
+                        && iface.ipv6.iter().any(|c| c.contains(nh))
+                    {
+                        consider(r.prefix.prefix_len, r.preference, 0, vec![iface.name.clone()]);
+                        break;
+                    }
+                }
+            }
+            RouteNextHopV6::Discard | RouteNextHopV6::Reject => {
+                consider(r.prefix.prefix_len, r.preference, 0, Vec::new());
+            }
+        }
+    }
+
+    for dr in &dev.dynamic_routes_v6 {
+        if dr.vrf.as_deref() != vrf || !dr.prefix.contains(ip) {
+            continue;
+        }
+        let mut hops = vec![dr.egress_if.clone()];
+        for (_, eif) in &dr.ecmp_next_hops {
+            if !hops.contains(eif) {
+                hops.push(eif.clone());
+            }
+        }
+        consider(dr.prefix.prefix_len, dr.preference, dr.metric, hops);
+    }
+
+    best_ifs
 }

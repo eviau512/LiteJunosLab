@@ -591,6 +591,7 @@ fn test_p1_5_service_probe_resolves_dnat_and_static_nat_responder_id() {
             "set security policies from-zone untrust to-zone trust policy allow-srv match application any",
             "set security policies from-zone untrust to-zone trust policy allow-srv then permit",
             // Floating Static 1:1 VIP 203.0.113.50 <-> 10.0.10.20
+            "set security nat proxy-arp interface ge-0/0/0.0 address 203.0.113.50/32",
             "set security nat static rule-set rs-st from zone untrust",
             "set security nat static rule-set rs-st rule r1 match destination-address 203.0.113.50/32",
             "set security nat static rule-set rs-st rule r1 then static-nat prefix 10.0.10.20/32",
@@ -1401,9 +1402,11 @@ fn test_p2_12_to_19_regressions() {
                 },
             },
         );
+        // P0-9: LDP lives in `inet.3` and BGP resolves its transport label from `inet.3`
+        let pe2_lo: Ipv4Cidr = "10.255.0.2/32".parse().unwrap();
         topo.devices.get_mut(&pe1).unwrap().dynamic_routes.push(DynamicRoute {
             protocol: RoutingProtocol::Ldp,
-            prefix: pfx,
+            prefix: pe2_lo,
             next_hop_ip: "10.0.12.2".parse().unwrap(),
             egress_if: "ge-0/0/0".into(),
             preference: 9,
@@ -1413,6 +1416,20 @@ fn test_p2_12_to_19_regressions() {
             med: 0,
             vrf: None,
             mpls_push_labels: vec![300],
+            ecmp_next_hops: Vec::new(),
+        });
+        topo.devices.get_mut(&pe1).unwrap().dynamic_routes.push(DynamicRoute {
+            protocol: RoutingProtocol::Bgp,
+            prefix: pfx,
+            next_hop_ip: "10.255.0.2".parse().unwrap(),
+            egress_if: "ge-0/0/0".into(),
+            preference: 170,
+            metric: 1,
+            as_path: vec![65002],
+            local_pref: 100,
+            med: 0,
+            vrf: None,
+            mpls_push_labels: Vec::new(),
             ecmp_next_hops: Vec::new(),
         });
         let mut engine = SimEngine::new();
@@ -1806,6 +1823,7 @@ fn test_glue_2_protocol_scoped_dnat_reverse_preserve_and_clear() {
             "set security policies from-zone untrust to-zone trust policy allow-web match destination-address any",
             "set security policies from-zone untrust to-zone trust policy allow-web match application any",
             "set security policies from-zone untrust to-zone trust policy allow-web then permit",
+            "set security nat proxy-arp interface ge-0/0/1.0 address 203.0.113.10/32",
             "set security nat destination pool web-pool address 10.1.0.10/32 port 80",
             "set security nat destination rule-set dnat-in from zone untrust",
             "set security nat destination rule-set dnat-in rule r-web match destination-address 203.0.113.10/32",

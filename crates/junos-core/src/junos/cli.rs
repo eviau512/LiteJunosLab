@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::SimEngine;
 use crate::junos::cli_help::{
     configuration_candidates, matches_prefix, operational_candidates, pipe_candidates_for_mode,
-    validate_edit_path,
+    resolve_config_path, validate_edit_path, ConfigPathMode,
 };
 use crate::junos::cli_show::execute_show;
 use crate::junos::config_tree::{apply_junos_config, diff_configs, ConfigNode, JunosConfigState};
@@ -91,7 +91,17 @@ pub struct CliSession {
     #[serde(default)]
     pub loading_relative: bool,
     #[serde(default)]
+    pub loading_replace: bool,
+    #[serde(default)]
+    pub loading_patch: bool,
+    #[serde(default)]
+    pub loading_update: bool,
+    #[serde(default)]
     pub loading_buffer: Vec<String>,
+    #[serde(default)]
+    pub screen_length_explicit: bool,
+    #[serde(default)]
+    pub monitored_logs: Vec<String>,
 }
 
 impl Default for CliSession {
@@ -112,7 +122,12 @@ impl Default for CliSession {
             custom_prompt: None,
             loading_hierarchical: false,
             loading_relative: false,
+            loading_replace: false,
+            loading_patch: false,
+            loading_update: false,
             loading_buffer: Vec::new(),
+            screen_length_explicit: false,
+            monitored_logs: Vec::new(),
         }
     }
 }
@@ -169,6 +184,9 @@ fn reset_loading_state(session: &mut CliSession) {
     session.loading_override = false;
     session.loading_hierarchical = false;
     session.loading_relative = false;
+    session.loading_replace = false;
+    session.loading_patch = false;
+    session.loading_update = false;
     session.loading_buffer.clear();
 }
 
@@ -177,12 +195,21 @@ fn finish_load_session(
     dev_id: DeviceId,
     session: &mut CliSession,
 ) -> CliOutput {
-    if session.loading_hierarchical {
+    if session.loading_patch {
         let buffered = std::mem::take(&mut session.loading_buffer);
         let refs: Vec<&str> = buffered.iter().map(String::as_str).collect();
-        let res = load_hierarchical_block(topo, dev_id, session, &refs);
+        let res = load_patch_block(topo, dev_id, session, &refs);
         reset_loading_state(session);
         return res;
+    }
+    if session.loading_hierarchical || session.loading_replace || session.loading_update {
+        let buffered = std::mem::take(&mut session.loading_buffer);
+        if !buffered.is_empty() {
+            let refs: Vec<&str> = buffered.iter().map(String::as_str).collect();
+            let res = load_hierarchical_block(topo, dev_id, session, &refs);
+            reset_loading_state(session);
+            return res;
+        }
     }
     reset_loading_state(session);
     CliOutput::ok("load complete")
@@ -256,7 +283,14 @@ pub fn execute_cli_line(
                 continue;
             }
             if session.loading_set {
-                if session.loading_hierarchical || looks_like_hierarchical_line(trimmed) {
+                if session.loading_patch {
+                    session.loading_buffer.push(trimmed.to_string());
+                    continue;
+                }
+                if session.loading_hierarchical
+                    || session.loading_replace
+                    || looks_like_hierarchical_line(trimmed)
+                {
                     session.loading_hierarchical = true;
                     session.loading_buffer.push(trimmed.to_string());
                     continue;
@@ -299,6 +333,7 @@ struct HierarchicalStmt {
     flag_path: Vec<String>,
     inactive: bool,
     protected: bool,
+    replace: bool,
 }
 
 fn strip_hierarchical_comments(line: &str, in_block_comment: &mut bool) -> String {
@@ -432,6 +467,7 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
             }
             let mut inactive = false;
             let mut protected = false;
+            let mut replace = false;
             let mut rest = line;
             loop {
                 if let Some(r) = rest.strip_prefix("inactive:") {
@@ -439,6 +475,9 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
                     rest = r.trim();
                 } else if let Some(r) = rest.strip_prefix("protect:") {
                     protected = true;
+                    rest = r.trim();
+                } else if let Some(r) = rest.strip_prefix("replace:") {
+                    replace = true;
                     rest = r.trim();
                 } else {
                     break;
@@ -450,13 +489,14 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
                     return Err("error: empty block header before '{'".into());
                 }
                 stack.push(toks);
-                if inactive || protected {
+                if inactive || protected || replace {
                     let path: Vec<String> = stack.iter().flatten().cloned().collect();
                     stmts.push(HierarchicalStmt {
                         flag_path: path.clone(),
                         path,
                         inactive,
                         protected,
+                        replace,
                     });
                 }
             } else if let Some(stmt_body) = rest.strip_suffix(';') {
@@ -493,6 +533,7 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
                     flag_path,
                     inactive,
                     protected,
+                    replace,
                 });
             } else {
                 return Err(format!("syntax error in hierarchical input: '{line}'"));
@@ -509,10 +550,11 @@ fn parse_hierarchical_lines(lines: &[&str]) -> Result<(Vec<HierarchicalStmt>, bo
     Ok((stmts, saw_eof))
 }
 
-fn apply_parsed_hierarchical_stmts_with_base(
+fn apply_parsed_hierarchical_stmts_full(
     candidate: &mut ConfigNode,
     base_path: &[String],
     stmts: Vec<HierarchicalStmt>,
+    is_replace_mode: bool,
 ) {
     let resolved: Vec<HierarchicalStmt> = if base_path.is_empty() {
         stmts
@@ -529,13 +571,27 @@ fn apply_parsed_hierarchical_stmts_with_base(
                     flag_path: fp,
                     inactive: s.inactive,
                     protected: s.protected,
+                    replace: s.replace,
                 }
             })
             .collect()
     };
 
+    // Pass 0 (load replace): remove stanzas tagged with `replace:` before repopulating
+    if is_replace_mode {
+        for stmt in &resolved {
+            if stmt.replace && !candidate.is_path_or_descendant_protected(&stmt.flag_path) {
+                candidate.delete(&stmt.flag_path);
+            }
+        }
+    }
+
     // Pass 1: populate all paths against pre-existing protection state
     for stmt in &resolved {
+        if stmt.replace && stmt.path == stmt.flag_path && !stmt.inactive && !stmt.protected {
+            // Pure block-level `replace:` marker; child statements populate the block
+            continue;
+        }
         let path = &stmt.path;
         if !candidate.would_clobber_protected(path)
             && ((!path.is_empty() && candidate.get_path(path).is_none())
@@ -556,10 +612,6 @@ fn apply_parsed_hierarchical_stmts_with_base(
             candidate.set_protected(&stmt.flag_path, true);
         }
     }
-}
-
-fn apply_parsed_hierarchical_stmts(candidate: &mut ConfigNode, stmts: Vec<HierarchicalStmt>) {
-    apply_parsed_hierarchical_stmts_with_base(candidate, &[], stmts);
 }
 
 fn has_any_protected(node: &ConfigNode) -> bool {
@@ -642,6 +694,8 @@ fn load_hierarchical_block(
     };
 
     let is_override = session.loading_override;
+    let is_replace = session.loading_replace;
+    let is_update = session.loading_update;
     let base_path = if session.loading_relative {
         match &session.mode {
             CliMode::Configuration { edit_path } => edit_path.clone(),
@@ -656,14 +710,223 @@ fn load_hierarchical_block(
             return CliOutput::err("error: cannot override protected configuration");
         }
         *cand = ConfigNode::new();
+    } else if is_update {
+        let mut target = ConfigNode::new();
+        apply_parsed_hierarchical_stmts_full(&mut target, &base_path, stmts, false);
+        if cand.rollback_alters_protected(&target) {
+            return CliOutput::err("error: cannot update protected configuration");
+        }
+        *cand = target;
+        if saw_eof {
+            reset_loading_state(session);
+        } else {
+            session.loading_update = false;
+        }
+        return CliOutput::ok("load complete");
     }
-    apply_parsed_hierarchical_stmts_with_base(cand, &base_path, stmts);
+    if is_replace {
+        for s in &stmts {
+            if s.replace {
+                let mut fp = base_path.clone();
+                fp.extend_from_slice(&s.flag_path);
+                if cand.is_path_or_descendant_protected(&fp) {
+                    return CliOutput::err("error: cannot replace protected configuration");
+                }
+            }
+        }
+    }
+    apply_parsed_hierarchical_stmts_full(cand, &base_path, stmts, is_replace);
     if saw_eof {
         reset_loading_state(session);
     } else {
         session.loading_override = false;
+        session.loading_replace = false;
     }
     CliOutput::ok("load complete")
+}
+
+fn apply_patch_lines_to_candidate(
+    dev: &Device,
+    cand: &mut ConfigNode,
+    base_path: &[String],
+    lines: &[&str],
+) -> Result<(), String> {
+    let mut staged = cand.clone();
+    let mut cur_section = base_path.to_vec();
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || is_load_eof(trimmed) {
+            continue;
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix("[edit")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            cur_section = base_path.to_vec();
+            let extra = split_shell_tokens_checked(inner.trim())?;
+            cur_section.extend(extra);
+            continue;
+        }
+        let (is_add, body) = if let Some(rest) = trimmed.strip_prefix('+') {
+            (true, rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix('-') {
+            (false, rest.trim())
+        } else {
+            continue;
+        };
+        if body.is_empty() {
+            continue;
+        }
+        let body_clean = body.trim_end_matches(';').trim();
+        let toks = split_shell_tokens_checked(body_clean)?;
+        if toks.is_empty() {
+            continue;
+        }
+        let first = toks[0].to_ascii_lowercase();
+        let (op, path_toks) = if matches!(
+            first.as_str(),
+            "set" | "delete" | "activate" | "deactivate" | "protect" | "unprotect" | "annotate"
+        ) {
+            (first.as_str(), &toks[1..])
+        } else if is_add {
+            ("set", toks.as_slice())
+        } else {
+            ("delete", toks.as_slice())
+        };
+        if path_toks.is_empty() {
+            continue;
+        }
+        match (is_add, op) {
+            (true, "set") => {
+                validate_set_syntax(path_toks)?;
+                let full = resolve_config_path(dev, &staged, &cur_section, path_toks, ConfigPathMode::Set)
+                    .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                if staged.would_clobber_protected(&full) {
+                    return Err(format!("error: line {}: statement is protected", idx + 1));
+                }
+                staged.set(&full);
+            }
+            (false, "set") | (_, "delete") => {
+                let full = resolve_config_path(
+                    dev,
+                    &staged,
+                    &cur_section,
+                    path_toks,
+                    ConfigPathMode::Existing,
+                )
+                .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                if staged.is_path_or_descendant_protected(&full) {
+                    return Err(format!("error: line {}: statement is protected", idx + 1));
+                }
+                staged.delete(&full);
+            }
+            (true, "deactivate") | (false, "activate") => {
+                let full = resolve_config_path(
+                    dev,
+                    &staged,
+                    &cur_section,
+                    path_toks,
+                    ConfigPathMode::Existing,
+                )
+                .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                if staged.is_path_or_descendant_protected(&full) {
+                    return Err(format!("error: line {}: statement is protected", idx + 1));
+                }
+                staged.set_active(&full, false);
+            }
+            (true, "activate") | (false, "deactivate") => {
+                let full = resolve_config_path(
+                    dev,
+                    &staged,
+                    &cur_section,
+                    path_toks,
+                    ConfigPathMode::Existing,
+                )
+                .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                if staged.is_path_or_descendant_protected(&full) {
+                    return Err(format!("error: line {}: statement is protected", idx + 1));
+                }
+                staged.set_active(&full, true);
+            }
+            (true, "protect") => {
+                let full = resolve_config_path(
+                    dev,
+                    &staged,
+                    &cur_section,
+                    path_toks,
+                    ConfigPathMode::Existing,
+                )
+                .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                staged.set_protected(&full, true);
+            }
+            (false, "protect") | (true, "unprotect") => {
+                let full = resolve_config_path(
+                    dev,
+                    &staged,
+                    &cur_section,
+                    path_toks,
+                    ConfigPathMode::Existing,
+                )
+                .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                staged.set_protected(&full, false);
+            }
+            (true, "annotate") if path_toks.len() >= 2 => {
+                let full = resolve_config_path(
+                    dev,
+                    &staged,
+                    &cur_section,
+                    &path_toks[..path_toks.len() - 1],
+                    ConfigPathMode::Existing,
+                )
+                .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                staged.annotate(&full, path_toks[path_toks.len() - 1].clone());
+            }
+            (false, "annotate") if path_toks.len() >= 2 => {
+                let full = resolve_config_path(
+                    dev,
+                    &staged,
+                    &cur_section,
+                    &path_toks[..path_toks.len() - 1],
+                    ConfigPathMode::Existing,
+                )
+                .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                staged.annotate(&full, String::new());
+            }
+            _ => {}
+        }
+    }
+    *cand = staged;
+    Ok(())
+}
+
+fn load_patch_block(
+    topo: &mut Topology,
+    dev_id: DeviceId,
+    session: &mut CliSession,
+    lines: &[&str],
+) -> CliOutput {
+    let Some(dev_snap) = topo.devices.get(&dev_id).cloned() else {
+        return CliOutput::err("error: device not found");
+    };
+    let Some(dev) = topo.devices.get_mut(&dev_id) else {
+        return CliOutput::err("error: device not found");
+    };
+    let Some(junos) = &mut dev.junos else {
+        return CliOutput::err("error: device does not run Junos OS");
+    };
+    let base_path = if session.loading_relative {
+        match &session.mode {
+            CliMode::Configuration { edit_path } => edit_path.clone(),
+            CliMode::Operational => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let cand = effective_candidate_mut(junos, session);
+    match apply_patch_lines_to_candidate(&dev_snap, cand, &base_path, lines) {
+        Ok(()) => CliOutput::ok("load complete"),
+        Err(e) => CliOutput::err(e),
+    }
 }
 
 fn is_load_eof(trimmed: &str) -> bool {
@@ -673,6 +936,10 @@ fn is_load_eof(trimmed: &str) -> bool {
 #[derive(Debug, Clone)]
 pub(super) enum PipeStage {
     DisplaySet,
+    DisplaySetRelative,
+    DisplayDetail,
+    DisplayOmit,
+    DisplayJson,
     DisplayInheritance,
     DisplayXml,
     Compare(Option<usize>),
@@ -683,6 +950,7 @@ pub(super) enum PipeStage {
     Last(usize),
     Trim(usize),
     NoMore,
+    Save(String),
 }
 
 pub(super) fn has_config_only_pipe_stage(stages: Option<&[PipeStage]>) -> bool {
@@ -691,6 +959,10 @@ pub(super) fn has_config_only_pipe_stage(stages: Option<&[PipeStage]>) -> bool {
             matches!(
                 s,
                 PipeStage::DisplaySet
+                    | PipeStage::DisplaySetRelative
+                    | PipeStage::DisplayDetail
+                    | PipeStage::DisplayOmit
+                    | PipeStage::DisplayJson
                     | PipeStage::DisplayInheritance
                     | PipeStage::DisplayXml
                     | PipeStage::Compare(_)
@@ -816,7 +1088,8 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
         let rest = stage[first_end..].trim();
         let first = first_raw.to_ascii_lowercase();
         const PIPE_CMDS: &[&str] = &[
-            "compare", "count", "display", "except", "find", "last", "match", "no-more", "trim",
+            "compare", "count", "display", "except", "find", "last", "match", "no-more", "save",
+            "trim",
         ];
         let matched = resolve_command_name(&first, PIPE_CMDS)?;
         match matched {
@@ -845,16 +1118,63 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
                 let Some(sub) = toks.get(1).map(|s| s.to_ascii_lowercase()) else {
                     return Err("syntax error: missing argument after 'display'".into());
                 };
+                let sub_m = resolve_command_name(
+                    &sub,
+                    &["detail", "inheritance", "json", "omit", "set", "xml"],
+                )?;
+                match sub_m {
+                    "set" => {
+                        if toks.len() == 2 {
+                            stages.push(PipeStage::DisplaySet);
+                        } else if toks.len() == 3
+                            && matches_prefix(&toks[2].to_ascii_lowercase(), "relative")
+                        {
+                            stages.push(PipeStage::DisplaySetRelative);
+                        } else {
+                            return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                        }
+                    }
+                    "detail" => {
+                        if toks.len() > 2 {
+                            return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                        }
+                        stages.push(PipeStage::DisplayDetail);
+                    }
+                    "omit" => {
+                        if toks.len() > 2 {
+                            return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                        }
+                        stages.push(PipeStage::DisplayOmit);
+                    }
+                    "json" => {
+                        if toks.len() > 2 {
+                            return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                        }
+                        stages.push(PipeStage::DisplayJson);
+                    }
+                    "inheritance" => {
+                        if toks.len() > 2 {
+                            return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                        }
+                        stages.push(PipeStage::DisplayInheritance);
+                    }
+                    "xml" => {
+                        if toks.len() > 2 {
+                            return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                        }
+                        stages.push(PipeStage::DisplayXml);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "save" => {
+                let Some(fname) = toks.get(1) else {
+                    return Err("syntax error: missing filename after 'save'".into());
+                };
                 if toks.len() > 2 {
                     return Err(syntax_caret(&toks, 2, "unexpected argument"));
                 }
-                let sub_m = resolve_command_name(&sub, &["inheritance", "set", "xml"])?;
-                match sub_m {
-                    "set" => stages.push(PipeStage::DisplaySet),
-                    "inheritance" => stages.push(PipeStage::DisplayInheritance),
-                    "xml" => stages.push(PipeStage::DisplayXml),
-                    _ => unreachable!(),
-                }
+                stages.push(PipeStage::Save(fname.clone()));
             }
             "compare" => {
                 if toks.len() == 1 {
@@ -971,7 +1291,14 @@ fn execute_single_cli_line(
         if is_load_eof(trimmed) {
             return finish_load_session(topo, dev_id, session);
         }
-        if session.loading_hierarchical || looks_like_hierarchical_line(trimmed) {
+        if session.loading_patch {
+            session.loading_buffer.push(trimmed.to_string());
+            return CliOutput::ok("");
+        }
+        if session.loading_hierarchical
+            || session.loading_replace
+            || looks_like_hierarchical_line(trimmed)
+        {
             session.loading_hierarchical = true;
             session.loading_buffer.push(trimmed.to_string());
             return CliOutput::ok("");
@@ -1003,6 +1330,8 @@ fn execute_single_cli_line(
         return CliOutput::ok("");
     }
 
+    let was_timestamp_on = session.timestamp;
+    let was_op_mode = matches!(session.mode, CliMode::Operational);
     let mut out = match &session.mode {
         CliMode::Operational => {
             execute_operational(topo, engine, dev_id, session, &tokens, pipe_stages.as_deref(), false)
@@ -1033,9 +1362,11 @@ fn execute_single_cli_line(
                 }
                 Ok(resolved) => execute_configuration(
                     topo,
+                    engine,
                     dev_id,
                     session,
                     &tokens,
+                    cmd_part,
                     resolved,
                     pipe_stages.as_deref(),
                 ),
@@ -1048,8 +1379,36 @@ fn execute_single_cli_line(
     };
 
     if !out.is_error {
+        let mut no_more = false;
         if let Some(stages) = &pipe_stages {
-            out.text = apply_pipe_stages(&out.text, stages);
+            no_more = stages.iter().any(|s| matches!(s, PipeStage::NoMore));
+            for stage in stages {
+                if let PipeStage::Save(fname) = stage {
+                    if let Some(j) = topo.devices.get_mut(&dev_id).and_then(|d| d.junos.as_mut()) {
+                        let line_count = out.text.lines().count();
+                        j.saved_files.insert(fname.clone(), out.text.clone());
+                        out.text = format!("Wrote {line_count} lines of output to '{fname}'");
+                    } else {
+                        return CliOutput::err("error: device does not run Junos OS");
+                    }
+                } else {
+                    out.text = apply_pipe_stages(&out.text, std::slice::from_ref(stage));
+                }
+            }
+        }
+        // Apply CLI timestamp header when `set cli timestamp on` is active
+        if was_timestamp_on && was_op_mode && !out.text.is_empty() {
+            out.text = format!("2026-12-04 00:00:00 UTC\n{}", out.text);
+        }
+        // Apply CLI screen-length pagination when explicitly configured and not bypassed by `| no-more`
+        if session.screen_length_explicit && session.screen_length > 0 && !no_more {
+            let lines: Vec<&str> = out.text.lines().collect();
+            let limit = session.screen_length as usize;
+            if lines.len() > limit {
+                let shown = lines[..limit].join("\n");
+                let pct = ((limit * 100) / lines.len()).min(99);
+                out.text = format!("{shown}\n---(more {pct}%)---");
+            }
         }
     }
     out
@@ -1114,6 +1473,9 @@ fn apply_load_set_statement(
             return CliOutput::err(e);
         }
     }
+    let Some(dev_snap) = topo.devices.get(&dev_id).cloned() else {
+        return CliOutput::err("error: device not found");
+    };
     let Some(dev) = topo.devices.get_mut(&dev_id) else {
         return CliOutput::err("error: device not found");
     };
@@ -1128,8 +1490,21 @@ fn apply_load_set_statement(
     } else {
         Vec::new()
     };
-    let mut full = base_path;
-    full.extend(tokens[1..].iter().cloned());
+    let path_mode = if first == "set" {
+        ConfigPathMode::Set
+    } else {
+        ConfigPathMode::Existing
+    };
+    let full = match resolve_config_path(
+        &dev_snap,
+        effective_candidate(junos, session),
+        &base_path,
+        &tokens[1..],
+        path_mode,
+    ) {
+        Ok(p) => p,
+        Err(e) => return CliOutput::err(e),
+    };
     let is_override = session.loading_override;
     if is_override && has_any_protected(effective_candidate(junos, session)) {
         return CliOutput::err("error: cannot override protected configuration");
@@ -1185,7 +1560,19 @@ fn execute_operational(
 ) -> CliOutput {
     let cmd = tokens[0].to_ascii_lowercase();
     let allowed: &[&str] = if from_run {
-        &["clear", "file", "help", "ping", "request", "set", "show", "test", "traceroute"]
+        &[
+            "clear",
+            "file",
+            "help",
+            "monitor",
+            "ping",
+            "request",
+            "restart",
+            "set",
+            "show",
+            "test",
+            "traceroute",
+        ]
     } else {
         &[
             "clear",
@@ -1194,9 +1581,11 @@ fn execute_operational(
             "exit",
             "file",
             "help",
+            "monitor",
             "ping",
             "quit",
             "request",
+            "restart",
             "set",
             "show",
             "test",
@@ -1462,6 +1851,8 @@ fn execute_operational(
         "file" => execute_file(topo, dev_id, tokens),
         "test" => execute_test(topo, dev_id, session, tokens),
         "request" => execute_request(topo, dev_id, session, tokens),
+        "monitor" => execute_monitor(topo, engine, dev_id, session, tokens),
+        "restart" => execute_restart(topo, dev_id, tokens),
         "set" => {
             if tokens.len() < 2 {
                 return CliOutput::err("error: incomplete 'set' command");
@@ -1499,6 +1890,7 @@ fn execute_operational(
                             return CliOutput::err(syntax_caret(tokens, 3, "invalid numeric value"));
                         };
                         session.screen_length = n;
+                        session.screen_length_explicit = true;
                         CliOutput::ok(format!("Screen length set to {n}"))
                     }
                     "screen-width" => {
@@ -1781,7 +2173,7 @@ fn execute_ping(
                 let mut out = vec![format!("PING {v4} ({v4}): {size} data bytes")];
                 let mut dots = String::new();
                 for l in &res.lines {
-                    if l.starts_with("64 bytes from") {
+                    if l.contains("bytes from") {
                         dots.push('!');
                     } else if l.contains("timeout")
                         || l.contains("Unreachable")
@@ -1978,6 +2370,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
         "lldp",
         "ospf",
         "security",
+        "system",
     ];
     let resolved_clear = match resolve_command_typed(&sub, CLEAR_TARGETS) {
         Ok(c) => c,
@@ -1996,7 +2389,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
     let is_legacy = dev.kind.is_switch() && dev.os_mode == crate::model::SwitchOsMode::Legacy;
 
     let allowed = match resolved_clear {
-        "arp" | "interfaces" | "ipv6" | "lldp" => true,
+        "arp" | "interfaces" | "ipv6" | "lldp" | "system" => true,
         "dot1x" | "ethernet-switching" => has_switching,
         "bgp" | "dhcp" | "firewall" | "ospf" | "security" => is_l3,
         _ => false,
@@ -2729,6 +3122,300 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
             }
             CliOutput::err("error: 'clear lldp statistics' is not implemented in simulation")
         }
+        "system" => {
+            let Some(sub2_raw) = tokens.get(2) else {
+                return CliOutput::err("error: incomplete 'clear system' command");
+            };
+            let sub2 = sub2_raw.to_ascii_lowercase();
+            match resolve_command_typed(&sub2, &["commit"]) {
+                Ok("commit") => {
+                    if tokens.len() > 3 {
+                        return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+                    }
+                    let Some(j) = &mut dev.junos else {
+                        return CliOutput::err("error: device does not run Junos OS");
+                    };
+                    if let Some(sched) = j.take_pending_commit_at() {
+                        CliOutput::ok(format!("Pending commit at '{sched}' cleared."))
+                    } else {
+                        CliOutput::ok("No pending commit requests.")
+                    }
+                }
+                Ok(_) => unreachable!(),
+                Err(CommandResolveError::Ambiguous(e)) => CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
+                    CliOutput::err(syntax_caret(tokens, 2, "unknown clear system target"))
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn execute_restart(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> CliOutput {
+    let Some(sub_raw) = tokens.get(1) else {
+        return CliOutput::err("error: incomplete 'restart' command");
+    };
+    if tokens.len() > 2 {
+        return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+    }
+    const DAEMONS: &[&str] = &[
+        "all",
+        "chassis-control",
+        "dhcp-service",
+        "ethernet-switching",
+        "interface-control",
+        "ipsec-key-management",
+        "lldpd",
+        "management",
+        "routing",
+    ];
+    let resolved = match resolve_command_typed(&sub_raw.to_ascii_lowercase(), DAEMONS) {
+        Ok(d) => d,
+        Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+        Err(CommandResolveError::Unknown) => {
+            return CliOutput::err(syntax_caret(tokens, 1, "unknown software process"));
+        }
+    };
+    if !topo.devices.contains_key(&dev_id) {
+        return CliOutput::err("error: device not found");
+    }
+    match resolved {
+        "routing" => {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                dev.dynamic_routes.clear();
+                dev.ospf_neighbors.clear();
+                dev.bgp_peers.clear();
+                dev.isis_adjacencies.clear();
+                dev.rip_neighbors.clear();
+            }
+            recompute_control_plane(topo);
+            CliOutput::ok("Routing protocols process started, pid 945")
+        }
+        "lldpd" => {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                dev.lldp_neighbors.clear();
+            }
+            recompute_control_plane(topo);
+            CliOutput::ok("Link Layer Discovery Protocol daemon started, pid 951")
+        }
+        "ipsec-key-management" => {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                for gw in dev.security.ike_gateways.values_mut() {
+                    gw.sa_cleared = false;
+                }
+                for vpn in dev.security.ipsec_vpns.values_mut() {
+                    vpn.sa_cleared = false;
+                }
+            }
+            recompute_control_plane(topo);
+            CliOutput::ok("IPsec Key Management daemon started, pid 988")
+        }
+        "interface-control" => {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                apply_junos_config(dev);
+            }
+            topo.recompute_link_states();
+            CliOutput::ok("Interface control process started, pid 960")
+        }
+        "ethernet-switching" => {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                dev.mac_table.clear();
+            }
+            recompute_control_plane(topo);
+            CliOutput::ok("Ethernet switching process started, pid 965")
+        }
+        "dhcp-service" => {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                dev.junos_dhcp_leases.clear();
+            }
+            CliOutput::ok("DHCP service process started, pid 970")
+        }
+        "chassis-control" => CliOutput::ok("Chassis control process started, pid 930"),
+        "management" => CliOutput::ok("Management process started, pid 920"),
+        "all" => {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                dev.arp_table.clear();
+                dev.mac_table.clear();
+                dev.lldp_neighbors.clear();
+                apply_junos_config(dev);
+            }
+            topo.recompute_link_states();
+            recompute_control_plane(topo);
+            CliOutput::ok("All daemons restarted.")
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn execute_monitor(
+    topo: &Topology,
+    engine: &SimEngine,
+    dev_id: DeviceId,
+    session: &mut CliSession,
+    tokens: &[String],
+) -> CliOutput {
+    let Some(dev) = topo.devices.get(&dev_id) else {
+        return CliOutput::err("error: device not found");
+    };
+    let Some(sub_raw) = tokens.get(1) else {
+        return CliOutput::err("error: incomplete 'monitor' command");
+    };
+    let resolved = match resolve_command_typed(
+        &sub_raw.to_ascii_lowercase(),
+        &["interface", "list", "start", "stop", "traffic"],
+    ) {
+        Ok(v) => v,
+        Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+        Err(CommandResolveError::Unknown) => {
+            return CliOutput::err(syntax_caret(tokens, 1, "unknown monitor target"));
+        }
+    };
+    match resolved {
+        "interface" => {
+            if tokens.len() > 3 {
+                return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+            }
+            let target = tokens.get(2).map(String::as_str);
+            if let Some(ifn) = target.filter(|t| !t.eq_ignore_ascii_case("traffic")) {
+                let base = ifn.split('.').next().unwrap_or(ifn);
+                let Some(iface) = dev.interfaces.get(ifn).or_else(|| dev.interfaces.get(base)) else {
+                    return CliOutput::err(format!("error: interface '{ifn}' not found"));
+                };
+                let link = if iface.is_up() { "Up" } else { "Down" };
+                return CliOutput::ok(format!(
+                    "{}\nInterface: {}, Enabled, Link is {link}\n  Input  bytes  : {:>12} (0 bps)\n  Output bytes  : {:>12} (0 bps)\n  Input  packets: {:>12} (0 pps)\n  Output packets: {:>12} (0 pps)",
+                    dev.name,
+                    iface.name,
+                    iface.rx_frames * 64,
+                    iface.tx_frames * 64,
+                    iface.rx_frames,
+                    iface.tx_frames
+                ));
+            }
+            let mut out = format!(
+                "{}\nInterface    Link  Input packets  Output packets  Input bytes  Output bytes\n",
+                dev.name
+            );
+            for iface in dev.interfaces.values() {
+                let link = if iface.is_up() { "Up" } else { "Down" };
+                out.push_str(&format!(
+                    "{:<12} {:<5} {:<14} {:<15} {:<12} {}\n",
+                    iface.name,
+                    link,
+                    iface.rx_frames,
+                    iface.tx_frames,
+                    iface.rx_frames * 64,
+                    iface.tx_frames * 64
+                ));
+            }
+            CliOutput::ok(out)
+        }
+        "traffic" => {
+            let mut filter_if: Option<String> = None;
+            if let Some(arg) = tokens.get(2) {
+                if matches_prefix(&arg.to_ascii_lowercase(), "interface") {
+                    let Some(ifn) = tokens.get(3) else {
+                        return CliOutput::err("error: missing interface name after 'interface'");
+                    };
+                    if tokens.len() > 4 {
+                        return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
+                    }
+                    if !ifn.eq_ignore_ascii_case("all") {
+                        let base = ifn.split('.').next().unwrap_or(ifn);
+                        if !dev.interfaces.contains_key(ifn.as_str())
+                            && !dev.interfaces.contains_key(base)
+                        {
+                            return CliOutput::err(format!("error: interface '{ifn}' not found"));
+                        }
+                        filter_if = Some(base.to_string());
+                    }
+                } else {
+                    return CliOutput::err(syntax_caret(tokens, 2, "unknown monitor traffic argument"));
+                }
+            }
+            let listen_lbl = filter_if.as_deref().unwrap_or("all");
+            let mut out = format!("verbose output suppressed, use <detail> or <extensive> for full protocol decode\nAddress resolution is ON. Use <no-resolve> to avoid any reverse lookup delay.\nListening on {listen_lbl}, capture size 96 bytes\n");
+            let mut matched = 0usize;
+            for rec in engine.trace_log.iter().rev().take(20) {
+                if rec.device_id != dev_id {
+                    continue;
+                }
+                if let Some(fi) = &filter_if {
+                    let match_in = rec.ingress_if == *fi;
+                    let match_out = rec.outputs.iter().any(|(out_if, _)| out_if == fi);
+                    if !match_in && !match_out {
+                        continue;
+                    }
+                }
+                let if_lbl = if !rec.ingress_if.is_empty() {
+                    rec.ingress_if.as_str()
+                } else if let Some((out_if, _)) = rec.outputs.first() {
+                    out_if.as_str()
+                } else {
+                    listen_lbl
+                };
+                let summary = rec
+                    .decisions
+                    .first()
+                    .map(String::as_str)
+                    .or(rec.dropped_reason.as_deref())
+                    .unwrap_or("Ethernet frame");
+                out.push_str(&format!(
+                    "00:00:00.000000  In/Out {if_lbl}: {} -> {} ({summary})\n",
+                    rec.inbound_frame.src_mac, rec.inbound_frame.dst_mac
+                ));
+                matched += 1;
+            }
+            if matched == 0 {
+                out.push_str("0 packets received by filter");
+            } else {
+                out.push_str(&format!("{matched} packets received by filter"));
+            }
+            CliOutput::ok(out)
+        }
+        "start" => {
+            let Some(fname) = tokens.get(2) else {
+                return CliOutput::err("error: missing log filename after 'monitor start'");
+            };
+            if tokens.len() > 3 {
+                return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+            }
+            if !session.monitored_logs.iter().any(|f| f == fname) {
+                session.monitored_logs.push(fname.clone());
+            }
+            CliOutput::ok(format!("*** {fname} ***\nMonitoring log file '{fname}' started."))
+        }
+        "stop" => {
+            if tokens.len() > 3 {
+                return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+            }
+            if let Some(fname) = tokens.get(2) {
+                let before = session.monitored_logs.len();
+                session.monitored_logs.retain(|f| f != fname);
+                if session.monitored_logs.len() == before {
+                    CliOutput::ok(format!("Log file '{fname}' is not being monitored."))
+                } else {
+                    CliOutput::ok(format!("Stopped monitoring '{fname}'."))
+                }
+            } else {
+                session.monitored_logs.clear();
+                CliOutput::ok("Stopped monitoring all log files.")
+            }
+        }
+        "list" => {
+            if tokens.len() > 2 {
+                return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+            }
+            if session.monitored_logs.is_empty() {
+                CliOutput::ok("No monitored files.")
+            } else {
+                CliOutput::ok(format!(
+                    "Active monitored files:\n  {}",
+                    session.monitored_logs.join("\n  ")
+                ))
+            }
+        }
         _ => unreachable!(),
     }
 }
@@ -2745,11 +3432,16 @@ fn execute_file(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cli
         if tokens.len() > 2 {
             return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
         }
-        if junos.saved_files.is_empty() {
+        let visible: Vec<_> = junos
+            .saved_files
+            .iter()
+            .filter(|(k, _)| !k.starts_with('\x00'))
+            .collect();
+        if visible.is_empty() {
             return CliOutput::ok("/var/home/lab:\n(no saved files)");
         }
         let mut out = String::from("/var/home/lab:\n");
-        for (name, body) in &junos.saved_files {
+        for (name, body) in visible {
             out.push_str(&format!("{:<24} {:>8} bytes\n", name, body.len()));
         }
         return CliOutput::ok(out);
@@ -2886,7 +3578,10 @@ fn execute_request(
             return CliOutput::err("error: incomplete 'request system' command");
         };
         let sub2 = sub2_raw.to_ascii_lowercase();
-        let resolved_sys = match resolve_command_typed(&sub2, &["configuration", "reboot"]) {
+        let resolved_sys = match resolve_command_typed(
+            &sub2,
+            &["configuration", "halt", "reboot", "snapshot", "zeroize"],
+        ) {
             Ok(v) => v,
             Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
             Err(CommandResolveError::Unknown) => {
@@ -2928,6 +3623,63 @@ fn execute_request(
         }
         if tokens.len() > 3 {
             return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+        }
+        if resolved_sys == "snapshot" {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                if let Some(j) = &mut dev.junos {
+                    let snap = j.active.render_hierarchical(&[]);
+                    j.saved_files.insert("snapshot".to_string(), snap);
+                    return CliOutput::ok(
+                        "Snapshot of active configuration and system state completed.",
+                    );
+                }
+            }
+            return CliOutput::err("error: device does not run Junos OS");
+        }
+        if resolved_sys == "halt" {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                dev.arp_table.clear();
+                dev.ndp_table.clear();
+                dev.mac_table.clear();
+                dev.nat_sessions.clear();
+                dev.security.flow_sessions.clear();
+                if let Some(j) = &mut dev.junos {
+                    j.exclusive_lock = None;
+                    j.active_editors.clear();
+                }
+            }
+            session.mode = CliMode::Operational;
+            session.config_mode = ConfigEditMode::Shared;
+            session.private_candidate = None;
+            reset_loading_state(session);
+            return CliOutput::ok("Halting system...\nSystem halted cleanly.");
+        }
+        if resolved_sys == "zeroize" {
+            if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                let dname = dev.name.clone();
+                let dkind = dev.kind;
+                let dos = dev.os_mode;
+                dev.arp_table.clear();
+                dev.ndp_table.clear();
+                dev.mac_table.clear();
+                dev.nat_sessions.clear();
+                dev.firewall_counters.clear();
+                dev.junos_dhcp_leases.clear();
+                dev.security.flow_sessions.clear();
+                dev.security.clear_dnat_reverse();
+                dev.security.security_logs.clear();
+                dev.junos = Some(JunosConfigState::new_default(&dname, dkind, dos));
+                apply_junos_config(dev);
+            }
+            session.mode = CliMode::Operational;
+            session.config_mode = ConfigEditMode::Shared;
+            session.private_candidate = None;
+            reset_loading_state(session);
+            topo.recompute_link_states();
+            recompute_control_plane(topo);
+            return CliOutput::ok(
+                "Zeroizing system...\nSystem zeroized to factory defaults.",
+            );
         }
         if let Some(dev) = topo.devices.get_mut(&dev_id) {
             dev.arp_table.clear();
@@ -3120,15 +3872,18 @@ fn allows_config_pipe_completion(session: &CliSession, before_pipe: &str) -> boo
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_configuration(
     topo: &mut Topology,
+    engine: &mut SimEngine,
     dev_id: DeviceId,
     session: &mut CliSession,
     tokens: &[String],
+    cmd_part: &str,
     resolved_cmd: &str,
     pipe_stages: Option<&[PipeStage]>,
 ) -> CliOutput {
-    if resolved_cmd != "show" && has_config_only_pipe_stage(pipe_stages) {
+    if resolved_cmd != "show" && resolved_cmd != "top" && has_config_only_pipe_stage(pipe_stages) {
         return CliOutput::err(
             "error: '| display ...' and '| compare' are only valid with 'show'",
         );
@@ -3140,10 +3895,18 @@ fn execute_configuration(
 
     match resolved_cmd {
         "exit" | "quit" => {
-            if tokens.len() > 1 {
+            let force_exit_cfg = if tokens.len() == 2 {
+                if matches_prefix(&tokens[1].to_ascii_lowercase(), "configuration-mode") {
+                    true
+                } else {
+                    return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
+                }
+            } else if tokens.len() > 2 {
                 return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
-            }
-            if edit_path.is_empty() {
+            } else {
+                false
+            };
+            if edit_path.is_empty() || force_exit_cfg {
                 let is_ephemeral = matches!(
                     session.config_mode,
                     ConfigEditMode::Exclusive | ConfigEditMode::Private
@@ -3179,13 +3942,54 @@ fn execute_configuration(
             return CliOutput::ok(banner);
         }
         "top" => {
-            if tokens.len() > 1 {
-                return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
-            }
             session.mode = CliMode::Configuration {
                 edit_path: Vec::new(),
             };
-            return CliOutput::ok("[edit]");
+            if tokens.len() == 1 {
+                return CliOutput::ok("[edit]");
+            }
+            let sub_cmd = tokens[1].to_ascii_lowercase();
+            const CONFIG_TOP_CMDS: &[&str] = &[
+                "activate", "annotate", "commit", "copy", "deactivate", "delete", "edit", "exit",
+                "help", "insert", "load", "protect", "quit", "rename", "replace", "rollback",
+                "run", "set", "save", "show", "status", "top", "unprotect", "up", "wildcard",
+            ];
+            let sub_part = cmd_part
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            return match resolve_command_typed(&sub_cmd, CONFIG_TOP_CMDS) {
+                Ok("run") => {
+                    if tokens.len() > 2 {
+                        execute_operational(
+                            topo,
+                            engine,
+                            dev_id,
+                            session,
+                            &tokens[2..],
+                            pipe_stages,
+                            true,
+                        )
+                    } else {
+                        CliOutput::err("error: incomplete 'run' command")
+                    }
+                }
+                Ok(sub_resolved) => execute_configuration(
+                    topo,
+                    engine,
+                    dev_id,
+                    session,
+                    &tokens[1..],
+                    sub_part,
+                    sub_resolved,
+                    pipe_stages,
+                ),
+                Err(CommandResolveError::Ambiguous(e)) => CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
+                    CliOutput::err(syntax_caret(tokens, 1, "unknown configuration command"))
+                }
+            };
         }
         "up" => {
             if tokens.len() > 2 {
@@ -3266,41 +4070,100 @@ fn execute_configuration(
             ));
         }
         "help" => {
-            if tokens.len() > 1 {
-                return CliOutput::err(syntax_caret(tokens, 1, "unexpected argument"));
+            const CFG_HELP_LINES: &[&str] = &[
+                "Configuration mode commands:",
+                "  edit <hierarchy>          Navigate into hierarchy",
+                "  up [n] / top [cmd] / exit [configuration-mode] / quit",
+                "                            Move up, run from top, or exit configuration mode",
+                "  set <path>                Add or modify configuration statement",
+                "  delete <path>             Remove configuration statement",
+                "  wildcard delete <pat>     Delete statements matching wildcard pattern",
+                "  wildcard range <set|delete> <expr>",
+                "                            Expand numeric/list ranges in set or delete",
+                "  copy <src> to <dst>       Copy a configuration statement",
+                "  rename <old> to <new>     Rename a configuration statement",
+                "  insert <path> before|after <target>",
+                "                            Reorder list statement relative to target",
+                "  replace pattern <old> with <new>",
+                "                            Replace pattern under current hierarchy",
+                "  protect / unprotect <path> Protect or unprotect configuration statement",
+                "  annotate [path] \"<msg>\"   Add or clear comment on a statement",
+                "  deactivate / activate     Disable or re-enable statement",
+                "  load <set|merge|override|replace|patch|update> [relative] <terminal|filename>",
+                "  load factory-default      Reset candidate to factory defaults",
+                "  save <terminal|filename>  Save candidate configuration",
+                "  status                    Show users editing configuration",
+                "  show [| display <set [relative]|xml|json|detail|omit|inheritance> | compare [rollback <n>]]",
+                "  commit [check | confirmed [min] | and-quit | comment \"...\" | synchronize | at <time> | full]",
+                "  rollback [0..49 | rescue] Restore candidate configuration",
+                "  run <op-cmd>              Run operational command",
+            ];
+            if tokens.len() == 1 {
+                return CliOutput::ok(CFG_HELP_LINES.join("\n"));
             }
-            return CliOutput::ok(
-                [
-                    "Configuration mode commands:",
-                    "  edit <hierarchy>          Navigate into hierarchy",
-                    "  up [n] / top / exit / quit Move up or exit configuration mode",
-                    "  set <path>                Add or modify configuration statement",
-                    "  delete <path>             Remove configuration statement",
-                    "  wildcard delete <pat>     Delete statements matching wildcard pattern",
-                    "  copy <src> to <dst>       Copy a configuration statement",
-                    "  rename <old> to <new>     Rename a configuration statement",
-                    "  insert <path> before|after <target>",
-                    "                            Reorder list statement relative to target",
-                    "  replace pattern <old> with <new>",
-                    "                            Replace pattern under current hierarchy",
-                    "  protect / unprotect <path> Protect or unprotect configuration statement",
-                    "  annotate [path] \"<msg>\"   Add comment to a statement",
-                    "  deactivate / activate     Disable or re-enable statement",
-                    "  load <set|merge|override> <terminal|relative|filename>",
-                    "  load factory-default      Reset candidate to factory defaults",
-                    "  save <terminal|filename>  Save candidate configuration",
-                    "  status                    Show users editing configuration",
-                    "  show [| display <set|xml|inheritance> | compare [rollback <n>]]",
-                    "  commit [check | confirmed [min] | and-quit | comment \"...\"]",
-                    "  rollback [0..49 | rescue] Restore candidate configuration",
-                    "  run <op-cmd>              Run operational command",
-                ]
-                .join("\n"),
-            );
+            let sub = tokens[1].to_ascii_lowercase();
+            let resolved_help = match resolve_command_typed(
+                &sub,
+                &["apropos", "reference", "syslog", "tip", "topic"],
+            ) {
+                Ok(v) => v,
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
+                    return CliOutput::err(syntax_caret(tokens, 1, "unknown 'help' argument"));
+                }
+            };
+            return match resolved_help {
+                "tip" => {
+                    if tokens.len() > 2 {
+                        return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
+                    }
+                    CliOutput::ok(
+                        "Tip: Use 'show | compare' before 'commit', or 'commit confirmed <min>' for safe remote changes.",
+                    )
+                }
+                "apropos" => {
+                    let Some(kw) = tokens.get(2) else {
+                        return CliOutput::err("error: missing search keyword after 'help apropos'");
+                    };
+                    if tokens.len() > 3 {
+                        return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+                    }
+                    let needle = kw.to_ascii_lowercase();
+                    let matches: Vec<&str> = CFG_HELP_LINES
+                        .iter()
+                        .skip(1)
+                        .copied()
+                        .filter(|l| l.to_ascii_lowercase().contains(&needle))
+                        .collect();
+                    if matches.is_empty() {
+                        CliOutput::ok(format!("No help entries matching '{kw}'."))
+                    } else {
+                        CliOutput::ok(matches.join("\n"))
+                    }
+                }
+                "reference" | "syslog" | "topic" => {
+                    if tokens.len() > 3 {
+                        return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+                    }
+                    if let Some(topic) = tokens.get(2) {
+                        CliOutput::ok(format!(
+                            "Configuration help {resolved_help} for '{topic}': use '?' for syntax options or 'help apropos {topic}'."
+                        ))
+                    } else {
+                        CliOutput::ok(format!(
+                            "Usage: help {resolved_help} <topic>\nUse 'help apropos <keyword>' to search configuration commands."
+                        ))
+                    }
+                }
+                _ => unreachable!(),
+            };
         }
         _ => {}
     }
 
+    let Some(dev_snap) = topo.devices.get(&dev_id).cloned() else {
+        return CliOutput::err("error: device not found");
+    };
     let Some(dev) = topo.devices.get_mut(&dev_id) else {
         return CliOutput::err("error: device not found");
     };
@@ -3330,9 +4193,17 @@ fn execute_configuration(
             if let Err(e) = validate_set_syntax(&tokens[1..]) {
                 return CliOutput::err(e);
             }
-            let mut full = edit_path.clone();
-            full.extend(tokens[1..].iter().cloned());
             let cand = effective_candidate_mut(junos, session);
+            let full = match resolve_config_path(
+                &dev_snap,
+                cand,
+                &edit_path,
+                &tokens[1..],
+                ConfigPathMode::Set,
+            ) {
+                Ok(p) => p,
+                Err(e) => return CliOutput::err(e),
+            };
             if cand.would_clobber_protected(&full) {
                 return CliOutput::err("error: statement is protected");
             }
@@ -3340,12 +4211,27 @@ fn execute_configuration(
             CliOutput::ok("")
         }
         "delete" => {
-            let mut full = edit_path.clone();
-            full.extend(tokens[1..].iter().cloned());
-            if full.is_empty() {
+            if tokens.len() < 2 && edit_path.is_empty() {
                 return CliOutput::err("error: incomplete 'delete' statement");
             }
             let cand = effective_candidate_mut(junos, session);
+            let full = if tokens.len() >= 2 {
+                match resolve_config_path(
+                    &dev_snap,
+                    cand,
+                    &edit_path,
+                    &tokens[1..],
+                    ConfigPathMode::Existing,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return CliOutput::err(e),
+                }
+            } else {
+                edit_path.clone()
+            };
+            if full.is_empty() {
+                return CliOutput::err("error: incomplete 'delete' statement");
+            }
             if cand.is_path_or_descendant_protected(&full) {
                 return CliOutput::err("error: statement is protected");
             }
@@ -3356,20 +4242,111 @@ fn execute_configuration(
             }
         }
         "wildcard" => {
-            if tokens.len() < 3 || !matches_prefix(&tokens[1].to_ascii_lowercase(), "delete") {
-                return CliOutput::err("Usage: wildcard delete <hierarchy-with-*>");
-            }
-            let mut full = edit_path.clone();
-            full.extend(tokens[2..].iter().cloned());
-            let cand = effective_candidate_mut(junos, session);
-            if cand.is_path_protected(&full) || has_protected_wildcard_match(cand, &full) {
-                return CliOutput::err("error: cannot delete protected statement");
-            }
-            let removed = delete_wildcard_paths(cand, &full);
-            if removed > 0 {
-                CliOutput::ok(format!("matched and deleted {removed} statement(s)"))
+            let Some(sub_raw) = tokens.get(1) else {
+                return CliOutput::err(
+                    "Usage: wildcard <delete <pattern> | range <set|delete> <range-expr>>",
+                );
+            };
+            let resolved_wc = match resolve_command_typed(
+                &sub_raw.to_ascii_lowercase(),
+                &["delete", "range"],
+            ) {
+                Ok(v) => v,
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
+                    return CliOutput::err(
+                        "Usage: wildcard <delete <pattern> | range <set|delete> <range-expr>>",
+                    );
+                }
+            };
+            if resolved_wc == "delete" {
+                if tokens.len() < 3 {
+                    return CliOutput::err("Usage: wildcard delete <hierarchy-with-*>");
+                }
+                let mut full = edit_path.clone();
+                full.extend(tokens[2..].iter().cloned());
+                let cand = effective_candidate_mut(junos, session);
+                if cand.is_path_protected(&full) || has_protected_wildcard_match(cand, &full) {
+                    return CliOutput::err("error: cannot delete protected statement");
+                }
+                let removed = delete_wildcard_paths(cand, &full);
+                if removed > 0 {
+                    CliOutput::ok(format!("matched and deleted {removed} statement(s)"))
+                } else {
+                    CliOutput::ok("warning: no matching statements found")
+                }
             } else {
-                CliOutput::ok("warning: no matching statements found")
+                // `wildcard range set|delete <tokens-with-[lo-hi]>`
+                let raw_words = match split_whitespace_preserving_quotes(cmd_part) {
+                    Ok(w) => w,
+                    Err(e) => return CliOutput::err(e),
+                };
+                if raw_words.len() < 4 {
+                    return CliOutput::err("Usage: wildcard range <set|delete> <path-with-[a-b]>");
+                }
+                let op_resolved = match resolve_command_typed(
+                    &raw_words[2].to_ascii_lowercase(),
+                    &["delete", "set"],
+                ) {
+                    Ok(v) => v,
+                    Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                    Err(CommandResolveError::Unknown) => {
+                        return CliOutput::err(
+                            "Usage: wildcard range <set|delete> <path-with-[a-b]>",
+                        );
+                    }
+                };
+                let expanded_cmds = match expand_wildcard_range_words(&raw_words[3..]) {
+                    Ok(v) => v,
+                    Err(e) => return CliOutput::err(e),
+                };
+                let cand = effective_candidate_mut(junos, session);
+                let mut staged = cand.clone();
+                let mut count = 0usize;
+                for cmd_words in &expanded_cmds {
+                    let path_mode = if op_resolved == "set" {
+                        ConfigPathMode::Set
+                    } else {
+                        ConfigPathMode::Existing
+                    };
+                    if op_resolved == "set" {
+                        if let Err(e) = validate_set_syntax(cmd_words) {
+                            return CliOutput::err(e);
+                        }
+                    }
+                    let full = match resolve_config_path(
+                        &dev_snap,
+                        &staged,
+                        &edit_path,
+                        cmd_words,
+                        path_mode,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => return CliOutput::err(e),
+                    };
+                    if op_resolved == "set" {
+                        if staged.would_clobber_protected(&full) {
+                            return CliOutput::err("error: statement is protected");
+                        }
+                        staged.set(&full);
+                        count += 1;
+                    } else {
+                        if staged.is_path_or_descendant_protected(&full) {
+                            return CliOutput::err("error: statement is protected");
+                        }
+                        if staged.delete(&full) {
+                            count += 1;
+                        }
+                    }
+                }
+                *cand = staged;
+                if op_resolved == "set" {
+                    CliOutput::ok(format!("applied {count} statement(s)"))
+                } else if count > 0 {
+                    CliOutput::ok(format!("deleted {count} statement(s)"))
+                } else {
+                    CliOutput::ok("warning: no matching statements found")
+                }
             }
         }
         "copy" | "rename" => {
@@ -3379,9 +4356,17 @@ fn execute_configuration(
             if to_pos <= 1 || to_pos + 1 >= tokens.len() {
                 return CliOutput::err(format!("Usage: {resolved_cmd} <source> to <destination>"));
             }
-            let mut src = edit_path.clone();
-            src.extend(tokens[1..to_pos].iter().cloned());
             let cand = effective_candidate_mut(junos, session);
+            let src = match resolve_config_path(
+                &dev_snap,
+                cand,
+                &edit_path,
+                &tokens[1..to_pos],
+                ConfigPathMode::Existing,
+            ) {
+                Ok(p) => p,
+                Err(e) => return CliOutput::err(e),
+            };
             if resolved_cmd == "rename" && cand.is_path_or_descendant_protected(&src) {
                 return CliOutput::err("error: statement is protected");
             }
@@ -3406,8 +4391,17 @@ fn execute_configuration(
             if rel_pos <= 1 || rel_pos + 1 >= tokens.len() {
                 return CliOutput::err("Usage: insert <path> before|after <target>");
             }
-            let mut full = edit_path.clone();
-            full.extend(tokens[1..rel_pos].iter().cloned());
+            let cand = effective_candidate_mut(junos, session);
+            let full = match resolve_config_path(
+                &dev_snap,
+                cand,
+                &edit_path,
+                &tokens[1..rel_pos],
+                ConfigPathMode::Existing,
+            ) {
+                Ok(p) => p,
+                Err(e) => return CliOutput::err(e),
+            };
             let before = tokens[rel_pos].eq_ignore_ascii_case("before");
             let rhs = &tokens[rel_pos + 1..];
             let target = if rhs.len() == 1 {
@@ -3427,7 +4421,6 @@ fn execute_configuration(
                 }
                 &rhs[rhs.len() - 1]
             };
-            let cand = effective_candidate_mut(junos, session);
             match cand.insert_relative(&full, before, target) {
                 Ok(()) => CliOutput::ok(""),
                 Err(e) => CliOutput::err(e),
@@ -3451,15 +4444,27 @@ fn execute_configuration(
             }
         }
         "protect" | "unprotect" => {
-            let mut full = edit_path.clone();
-            full.extend(tokens[1..].iter().cloned());
+            let cand = effective_candidate_mut(junos, session);
+            let full = if tokens.len() >= 2 {
+                match resolve_config_path(
+                    &dev_snap,
+                    cand,
+                    &edit_path,
+                    &tokens[1..],
+                    ConfigPathMode::Existing,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return CliOutput::err(e),
+                }
+            } else {
+                edit_path.clone()
+            };
             if full.is_empty() {
                 return CliOutput::err(format!(
                     "error: missing statement path for '{resolved_cmd}'"
                 ));
             }
             let prot = resolved_cmd == "protect";
-            let cand = effective_candidate_mut(junos, session);
             if cand.set_protected(&full, prot) {
                 CliOutput::ok("")
             } else {
@@ -3467,14 +4472,26 @@ fn execute_configuration(
             }
         }
         "deactivate" | "activate" => {
-            let mut full = edit_path.clone();
-            full.extend(tokens[1..].iter().cloned());
+            let cand = effective_candidate_mut(junos, session);
+            let full = if tokens.len() >= 2 {
+                match resolve_config_path(
+                    &dev_snap,
+                    cand,
+                    &edit_path,
+                    &tokens[1..],
+                    ConfigPathMode::Existing,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return CliOutput::err(e),
+                }
+            } else {
+                edit_path.clone()
+            };
             if full.is_empty() {
                 return CliOutput::err(format!(
                     "error: missing statement path for '{resolved_cmd}'"
                 ));
             }
-            let cand = effective_candidate_mut(junos, session);
             if cand.is_path_or_descendant_protected(&full) {
                 return CliOutput::err("error: statement is protected");
             }
@@ -3489,10 +4506,22 @@ fn execute_configuration(
             if tokens.len() < 2 || (tokens.len() == 2 && edit_path.is_empty()) {
                 return CliOutput::err("Usage: annotate <path-token...> \"<comment>\"");
             }
-            let mut full = edit_path.clone();
-            full.extend(tokens[1..tokens.len() - 1].iter().cloned());
-            let text = tokens[tokens.len() - 1].clone();
             let cand = effective_candidate_mut(junos, session);
+            let full = if tokens.len() > 2 {
+                match resolve_config_path(
+                    &dev_snap,
+                    cand,
+                    &edit_path,
+                    &tokens[1..tokens.len() - 1],
+                    ConfigPathMode::Existing,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return CliOutput::err(e),
+                }
+            } else {
+                edit_path.clone()
+            };
+            let text = tokens[tokens.len() - 1].clone();
             if cand.is_path_or_descendant_protected(&full) {
                 return CliOutput::err("error: statement is protected");
             }
@@ -3503,8 +4532,32 @@ fn execute_configuration(
             }
         }
         "load" => {
-            let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            if matches_prefix(&sub, "factory-default") {
+            let Some(sub_raw) = tokens.get(1) else {
+                return CliOutput::err(
+                    "Usage: load <set|merge|override|replace|patch|update> [relative] <terminal|filename> | factory-default",
+                );
+            };
+            let load_mode = match resolve_command_typed(
+                &sub_raw.to_ascii_lowercase(),
+                &[
+                    "factory-default",
+                    "merge",
+                    "override",
+                    "patch",
+                    "replace",
+                    "set",
+                    "update",
+                ],
+            ) {
+                Ok(m) => m,
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
+                    return CliOutput::err(
+                        "Usage: load <set|merge|override|replace|patch|update> [relative] <terminal|filename> | factory-default",
+                    );
+                }
+            };
+            if load_mode == "factory-default" {
                 if tokens.len() > 2 {
                     return CliOutput::err(syntax_caret(tokens, 2, "unexpected argument"));
                 }
@@ -3516,48 +4569,71 @@ fn execute_configuration(
                 *cand = def.active;
                 return CliOutput::ok("load complete");
             }
-            let is_set = matches_prefix(&sub, "set");
-            let is_merge = matches_prefix(&sub, "merge");
-            let is_override = matches_prefix(&sub, "override");
-            if !is_set && !is_merge && !is_override {
+            let is_override = load_mode == "override";
+            let is_replace = load_mode == "replace";
+            let is_patch = load_mode == "patch";
+            let is_update = load_mode == "update";
+            let allows_rel = matches!(load_mode, "set" | "merge" | "replace" | "patch" | "update");
+
+            let Some(arg2) = tokens.get(2) else {
                 return CliOutput::err(
-                    "Usage: load <set|merge|override> <terminal|filename> | factory-default",
+                    "Usage: load <set|merge|override|replace|patch|update> [relative] <terminal|filename>",
                 );
-            }
-            let Some(src) = tokens.get(2) else {
-                return CliOutput::err("Usage: load <set|merge|override> <terminal|filename>");
             };
-            if tokens.len() > 3 {
-                return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
-            }
-            let src_low = src.to_ascii_lowercase();
-            let is_terminal = src_low == "terminal";
-            let is_relative = (is_set || is_merge) && src_low == "relative";
-            if is_terminal || is_relative {
+            let arg2_low = arg2.to_ascii_lowercase();
+            let (is_relative, src_opt) = if allows_rel && arg2_low == "relative" {
+                if tokens.len() > 4 {
+                    return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
+                }
+                // Support both 3-token `load set relative` (implies terminal) and standard 4-token `load set relative terminal|<file>`
+                (true, tokens.get(3).map(String::as_str).unwrap_or("terminal"))
+            } else {
+                if tokens.len() > 3 {
+                    return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+                }
+                (false, arg2.as_str())
+            };
+
+            let is_terminal = src_opt.eq_ignore_ascii_case("terminal");
+            if is_terminal {
                 if is_override && has_any_protected(effective_candidate(junos, session)) {
                     return CliOutput::err("error: cannot override protected configuration");
                 }
                 session.loading_set = true;
                 session.loading_override = is_override;
                 session.loading_relative = is_relative;
-                session.loading_hierarchical = false;
+                session.loading_replace = is_replace;
+                session.loading_patch = is_patch;
+                session.loading_update = is_update;
+                session.loading_hierarchical = is_replace;
                 session.loading_buffer.clear();
                 return CliOutput::ok("[Type ^D at a new line to end input]");
             }
             // Load from in-memory saved_files
-            let Some(content) = junos.saved_files.get(src).cloned() else {
-                return CliOutput::err(format!("error: file '{src}' not found"));
+            let Some(content) = junos.saved_files.get(src_opt).cloned() else {
+                return CliOutput::err(format!("error: file '{src_opt}' not found"));
             };
             if is_override && has_any_protected(effective_candidate(junos, session)) {
                 return CliOutput::err("error: cannot override protected configuration");
             }
+            let base_path = if is_relative {
+                edit_path.clone()
+            } else {
+                Vec::new()
+            };
             let lines: Vec<&str> = content
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
                 .collect();
-            let is_hierarchical = lines.iter().any(|l| looks_like_hierarchical_line(l));
             let cand = effective_candidate_mut(junos, session);
+            if is_patch {
+                return match apply_patch_lines_to_candidate(&dev_snap, cand, &base_path, &lines) {
+                    Ok(()) => CliOutput::ok("load complete"),
+                    Err(e) => CliOutput::err(e),
+                };
+            }
+            let is_hierarchical = is_replace || lines.iter().any(|l| looks_like_hierarchical_line(l));
             if is_hierarchical {
                 let (stmts, _) = match parse_hierarchical_lines(&lines) {
                     Ok(v) => v,
@@ -3565,11 +4641,32 @@ fn execute_configuration(
                 };
                 if is_override {
                     *cand = ConfigNode::new();
+                } else if is_update {
+                    let mut target = ConfigNode::new();
+                    apply_parsed_hierarchical_stmts_full(&mut target, &base_path, stmts, false);
+                    if cand.rollback_alters_protected(&target) {
+                        return CliOutput::err("error: cannot update protected configuration");
+                    }
+                    *cand = target;
+                    return CliOutput::ok("load complete");
                 }
-                apply_parsed_hierarchical_stmts(cand, stmts);
+                if is_replace {
+                    for s in &stmts {
+                        if s.replace {
+                            let mut fp = base_path.clone();
+                            fp.extend_from_slice(&s.flag_path);
+                            if cand.is_path_or_descendant_protected(&fp) {
+                                return CliOutput::err(
+                                    "error: cannot replace protected configuration",
+                                );
+                            }
+                        }
+                    }
+                }
+                apply_parsed_hierarchical_stmts_full(cand, &base_path, stmts, is_replace);
                 return CliOutput::ok("load complete");
             }
-            let mut next_cand = if is_override {
+            let mut next_cand = if is_override || is_update {
                 ConfigNode::new()
             } else {
                 cand.clone()
@@ -3590,7 +4687,7 @@ fn execute_configuration(
                 let op = ltoks[0].to_ascii_lowercase();
                 if ltoks.len() < 2 {
                     return CliOutput::err(format!(
-                        "error: line {}: incomplete '{op}' statement in '{src}'",
+                        "error: line {}: incomplete '{op}' statement in '{src_opt}'",
                         line_idx + 1
                     ));
                 }
@@ -3599,48 +4696,129 @@ fn execute_configuration(
                         if let Err(e) = validate_set_syntax(&ltoks[1..]) {
                             return CliOutput::err(format!("line {}: {e}", line_idx + 1));
                         }
-                        if next_cand.would_clobber_protected(&ltoks[1..]) {
+                        let full = match resolve_config_path(
+                            &dev_snap,
+                            &next_cand,
+                            &base_path,
+                            &ltoks[1..],
+                            ConfigPathMode::Set,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return CliOutput::err(format!("line {}: {e}", line_idx + 1));
+                            }
+                        };
+                        if next_cand.would_clobber_protected(&full) {
                             return CliOutput::err(format!(
                                 "error: line {}: statement is protected",
                                 line_idx + 1
                             ));
                         }
-                        next_cand.set(&ltoks[1..]);
+                        next_cand.set(&full);
                     }
                     "delete" => {
-                        if next_cand.is_path_or_descendant_protected(&ltoks[1..]) {
+                        let full = match resolve_config_path(
+                            &dev_snap,
+                            &next_cand,
+                            &base_path,
+                            &ltoks[1..],
+                            ConfigPathMode::Existing,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return CliOutput::err(format!("line {}: {e}", line_idx + 1));
+                            }
+                        };
+                        if next_cand.is_path_or_descendant_protected(&full) {
                             return CliOutput::err(format!(
                                 "error: line {}: statement is protected",
                                 line_idx + 1
                             ));
                         }
-                        next_cand.delete(&ltoks[1..]);
+                        next_cand.delete(&full);
                     }
                     "deactivate" => {
-                        if next_cand.is_path_or_descendant_protected(&ltoks[1..]) {
+                        let full = match resolve_config_path(
+                            &dev_snap,
+                            &next_cand,
+                            &base_path,
+                            &ltoks[1..],
+                            ConfigPathMode::Existing,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return CliOutput::err(format!("line {}: {e}", line_idx + 1));
+                            }
+                        };
+                        if next_cand.is_path_or_descendant_protected(&full) {
                             return CliOutput::err(format!(
                                 "error: line {}: statement is protected",
                                 line_idx + 1
                             ));
                         }
-                        next_cand.set_active(&ltoks[1..], false);
+                        next_cand.set_active(&full, false);
                     }
                     "activate" => {
-                        if next_cand.is_path_or_descendant_protected(&ltoks[1..]) {
+                        let full = match resolve_config_path(
+                            &dev_snap,
+                            &next_cand,
+                            &base_path,
+                            &ltoks[1..],
+                            ConfigPathMode::Existing,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return CliOutput::err(format!("line {}: {e}", line_idx + 1));
+                            }
+                        };
+                        if next_cand.is_path_or_descendant_protected(&full) {
                             return CliOutput::err(format!(
                                 "error: line {}: statement is protected",
                                 line_idx + 1
                             ));
                         }
-                        next_cand.set_active(&ltoks[1..], true);
+                        next_cand.set_active(&full, true);
+                    }
+                    "protect" => {
+                        let full = match resolve_config_path(
+                            &dev_snap,
+                            &next_cand,
+                            &base_path,
+                            &ltoks[1..],
+                            ConfigPathMode::Existing,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return CliOutput::err(format!("line {}: {e}", line_idx + 1));
+                            }
+                        };
+                        next_cand.set_protected(&full, true);
+                    }
+                    "annotate" if ltoks.len() >= 3 => {
+                        let full = match resolve_config_path(
+                            &dev_snap,
+                            &next_cand,
+                            &base_path,
+                            &ltoks[1..ltoks.len() - 1],
+                            ConfigPathMode::Existing,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return CliOutput::err(format!("line {}: {e}", line_idx + 1));
+                            }
+                        };
+                        next_cand.annotate(&full, ltoks[ltoks.len() - 1].clone());
                     }
                     _ => {
                         return CliOutput::err(format!(
-                            "error: line {}: expected set/delete/activate/deactivate in '{src}'",
+                            "error: line {}: expected set/delete/activate/deactivate in '{src_opt}'",
                             line_idx + 1
                         ));
                     }
                 }
+            }
+            if is_update && cand.rollback_alters_protected(&next_cand) {
+                return CliOutput::err("error: cannot update protected configuration");
             }
             *cand = next_cand;
             CliOutput::ok("load complete")
@@ -3664,9 +4842,21 @@ fn execute_configuration(
             }
         }
         "show" => {
-            let mut path = edit_path.clone();
-            path.extend(tokens[1..].iter().cloned());
             let cand = effective_candidate(junos, session);
+            let path = if tokens.len() >= 2 {
+                match resolve_config_path(
+                    &dev_snap,
+                    cand,
+                    &edit_path,
+                    &tokens[1..],
+                    ConfigPathMode::Existing,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return CliOutput::err(e),
+                }
+            } else {
+                edit_path.clone()
+            };
             if let Some(stages) = pipe_stages {
                 let config_only_count = stages
                     .iter()
@@ -3674,6 +4864,10 @@ fn execute_configuration(
                         matches!(
                             s,
                             PipeStage::DisplaySet
+                                | PipeStage::DisplaySetRelative
+                                | PipeStage::DisplayDetail
+                                | PipeStage::DisplayOmit
+                                | PipeStage::DisplayJson
                                 | PipeStage::DisplayInheritance
                                 | PipeStage::DisplayXml
                                 | PipeStage::Compare(_)
@@ -3718,6 +4912,19 @@ fn execute_configuration(
                         diff
                     });
                 }
+                if stages.iter().any(|s| matches!(s, PipeStage::DisplaySetRelative)) {
+                    let rel_prefix = &path[edit_path.len()..];
+                    let lines = if let Some(sub) = cand.get_path(&path) {
+                        if rel_prefix.is_empty() {
+                            sub.render_set_relative()
+                        } else {
+                            sub.render_set(rel_prefix)
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    return CliOutput::ok(lines.join("\n"));
+                }
                 if stages.iter().any(|s| matches!(s, PipeStage::DisplaySet)) {
                     let lines = if path.is_empty() {
                         cand.render_set(&[])
@@ -3727,6 +4934,17 @@ fn execute_configuration(
                         Vec::new()
                     };
                     return CliOutput::ok(lines.join("\n"));
+                }
+                if stages.iter().any(|s| matches!(s, PipeStage::DisplayDetail)) {
+                    let text = cand.render_detail(&path);
+                    return CliOutput::ok(if text.is_empty() { "## Empty".into() } else { text });
+                }
+                if stages.iter().any(|s| matches!(s, PipeStage::DisplayOmit)) {
+                    let text = cand.render_omit(&path);
+                    return CliOutput::ok(if text.is_empty() { "## Empty".into() } else { text });
+                }
+                if stages.iter().any(|s| matches!(s, PipeStage::DisplayJson)) {
+                    return CliOutput::ok(cand.render_json(&path));
                 }
                 if stages.iter().any(|s| matches!(s, PipeStage::DisplayXml)) {
                     let xml = cand.render_xml(&path);
@@ -3762,7 +4980,7 @@ fn execute_configuration(
                         return CliOutput::err("error: no rescue configuration saved");
                     };
                     let cand = effective_candidate_mut(junos, session);
-                    if has_any_protected(cand) {
+                    if cand.rollback_alters_protected(&rescue) {
                         return CliOutput::err("error: cannot rollback over protected configuration");
                     }
                     *cand = rescue;
@@ -3771,24 +4989,35 @@ fn execute_configuration(
                 let Ok(idx) = arg.parse::<usize>() else {
                     return CliOutput::err(syntax_caret(tokens, 1, "invalid rollback number (expected 0..49 or rescue)"));
                 };
-                if has_any_protected(effective_candidate(junos, session)) {
-                    return CliOutput::err("error: cannot rollback over protected configuration");
-                }
                 if session.config_mode == ConfigEditMode::Private {
                     if idx > 0 {
                         return CliOutput::err(
                             "error: 'rollback <1..49>' is not allowed in 'configure private' mode; only 'rollback 0' is permitted",
                         );
                     }
+                    if effective_candidate(junos, session).rollback_alters_protected(&junos.active) {
+                        return CliOutput::err("error: cannot rollback over protected configuration");
+                    }
                     session.private_candidate = Some(junos.active.clone());
                     return CliOutput::ok("load complete");
+                }
+                let target_cfg = if idx == 0 {
+                    &junos.active
+                } else {
+                    let Some(entry) = junos.rollbacks.get(idx - 1) else {
+                        return CliOutput::err(format!("error: rollback {idx} not found"));
+                    };
+                    &entry.config
+                };
+                if junos.candidate.rollback_alters_protected(target_cfg) {
+                    return CliOutput::err("error: cannot rollback over protected configuration");
                 }
                 match junos.rollback(idx) {
                     Ok(msg) => CliOutput::ok(msg),
                     Err(e) => CliOutput::err(e),
                 }
             } else {
-                if has_any_protected(effective_candidate(junos, session)) {
+                if effective_candidate(junos, session).rollback_alters_protected(&junos.active) {
                     return CliOutput::err("error: cannot rollback over protected configuration");
                 }
                 if session.config_mode == ConfigEditMode::Private {
@@ -3803,9 +5032,20 @@ fn execute_configuration(
             }
         }
         "commit" => {
-            const COMMIT_FLAGS: &[&str] = &["and-quit", "check", "comment", "confirmed"];
+            const COMMIT_FLAGS: &[&str] = &[
+                "and-quit",
+                "at",
+                "check",
+                "comment",
+                "confirmed",
+                "full",
+                "synchronize",
+            ];
             let mut is_check = false;
             let mut is_and_quit = false;
+            let mut is_full = false;
+            let mut is_sync = false;
+            let mut commit_at: Option<String> = None;
             let mut confirmed_mins: Option<u32> = None;
             let mut comment: Option<String> = None;
 
@@ -3831,6 +5071,28 @@ fn execute_configuration(
                             return CliOutput::err(syntax_caret(tokens, i, "duplicate 'and-quit' option"));
                         }
                         is_and_quit = true;
+                    }
+                    "full" => {
+                        if is_full {
+                            return CliOutput::err(syntax_caret(tokens, i, "duplicate 'full' option"));
+                        }
+                        is_full = true;
+                    }
+                    "synchronize" => {
+                        if is_sync {
+                            return CliOutput::err(syntax_caret(tokens, i, "duplicate 'synchronize' option"));
+                        }
+                        is_sync = true;
+                    }
+                    "at" => {
+                        if commit_at.is_some() {
+                            return CliOutput::err(syntax_caret(tokens, i, "duplicate 'at' option"));
+                        }
+                        let Some(t_spec) = tokens.get(i + 1) else {
+                            return CliOutput::err(syntax_caret(tokens, i, "missing time specification after 'at'"));
+                        };
+                        commit_at = Some(t_spec.clone());
+                        i += 1;
                     }
                     "comment" => {
                         if comment.is_some() {
@@ -3887,9 +5149,16 @@ fn execute_configuration(
                 i += 1;
             }
 
-            if is_check && (is_and_quit || confirmed_mins.is_some() || comment.is_some()) {
+            if is_check
+                && (is_and_quit
+                    || confirmed_mins.is_some()
+                    || comment.is_some()
+                    || is_full
+                    || is_sync
+                    || commit_at.is_some())
+            {
                 return CliOutput::err(
-                    "error: 'commit check' cannot be combined with 'confirmed', 'and-quit', or 'comment'",
+                    "error: 'commit check' cannot be combined with 'confirmed', 'and-quit', 'comment', 'at', 'full', or 'synchronize'",
                 );
             }
 
@@ -3899,6 +5168,22 @@ fn execute_configuration(
                     Ok(()) => CliOutput::ok("configuration check succeeds"),
                     Err(e) => CliOutput::err(e),
                 };
+            }
+            if let Some(at_spec) = commit_at.filter(|s| !s.eq_ignore_ascii_case("now")) {
+                let cand = effective_candidate(junos, session);
+                if let Err(e) = JunosConfigState::validate_node_for_kind(cand, os_mode, dev_kind) {
+                    return CliOutput::err(e);
+                }
+                junos.set_pending_commit_at(at_spec.clone());
+                let mut msg = format!(
+                    "configuration check succeeds\ncommit at will be executed at {at_spec}"
+                );
+                if is_and_quit {
+                    let _ = release_session_config_state(junos, session);
+                    session.mode = CliMode::Operational;
+                    msg.push_str("\nExiting configuration mode");
+                }
+                return CliOutput::ok(msg);
             }
             if session.config_mode == ConfigEditMode::Private && confirmed_mins.is_some() {
                 return CliOutput::err(
@@ -3939,11 +5224,14 @@ fn execute_configuration(
 
             match commit_res {
                 Ok(mut msg) => {
+                    let _ = junos.take_pending_commit_at();
                     if let Some(mins) = confirmed_mins {
                         junos.commit_confirmed_remaining = Some(mins * 60);
                         msg = format!(
                             "commit confirmed will be automatically rolled back in {mins} minutes unless confirmed\ncommit complete"
                         );
+                    } else if is_sync {
+                        msg = "re0:\nconfiguration check succeeds\nre1:\ncommit complete\nre0:\ncommit complete".to_string();
                     }
                     if is_and_quit {
                         let _ = release_session_config_state(junos, session);
@@ -3952,6 +5240,9 @@ fn execute_configuration(
                     }
                     apply_junos_config(dev);
                     topo.recompute_link_states();
+                    if is_full {
+                        recompute_control_plane(topo);
+                    }
                     CliOutput::ok(msg)
                 }
                 Err(e) => CliOutput::err(e),
@@ -3959,6 +5250,115 @@ fn execute_configuration(
         }
         _ => CliOutput::err(syntax_caret(tokens, 0, "unknown configuration command")),
     }
+}
+
+fn split_whitespace_preserving_quotes(input: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut had_quotes = false;
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                had_quotes = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() || had_quotes {
+                    words.push(std::mem::take(&mut cur));
+                    had_quotes = false;
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if in_quotes {
+        return Err("syntax error: unclosed quote".into());
+    }
+    if !cur.is_empty() || had_quotes {
+        words.push(cur);
+    }
+    Ok(words)
+}
+
+fn expand_single_range_word(word: &str) -> Result<Vec<String>, String> {
+    let Some(open) = word.find('[') else {
+        return Ok(vec![word.to_string()]);
+    };
+    let Some(close_rel) = word[open + 1..].find(']') else {
+        return Err(format!("syntax error: unclosed '[' in wildcard range '{word}'"));
+    };
+    let close = open + 1 + close_rel;
+    let prefix = &word[..open];
+    let inner = &word[open + 1..close];
+    let suffix = &word[close + 1..];
+
+    let mut values = Vec::new();
+    for part in inner.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a_s, b_s)) = p.split_once('-') {
+            let a = a_s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("syntax error: invalid range bound '{a_s}' in '{word}'"))?;
+            let b = b_s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("syntax error: invalid range bound '{b_s}' in '{word}'"))?;
+            if b < a || b - a > 1024 {
+                return Err(format!("syntax error: invalid range '{p}' in '{word}'"));
+            }
+            for n in a..=b {
+                values.push(n.to_string());
+            }
+        } else {
+            values.push(p.to_string());
+        }
+    }
+    if values.is_empty() {
+        return Err(format!("syntax error: empty range '[]' in '{word}'"));
+    }
+    let suffix_exp = expand_single_range_word(suffix)?;
+    let mut out = Vec::new();
+    for v in values {
+        for s in &suffix_exp {
+            out.push(format!("{prefix}{v}{s}"));
+        }
+    }
+    Ok(out)
+}
+
+fn expand_wildcard_range_words(words: &[String]) -> Result<Vec<Vec<String>>, String> {
+    let mut acc: Vec<Vec<String>> = vec![Vec::new()];
+    for w in words {
+        let opts = expand_single_range_word(w)?;
+        let mut next = Vec::new();
+        for base in &acc {
+            for o in &opts {
+                let mut v = base.clone();
+                v.push(o.clone());
+                next.push(v);
+                if next.len() > 2048 {
+                    return Err("error: wildcard range expansion exceeds limit (2048)".into());
+                }
+            }
+        }
+        acc = next;
+    }
+    Ok(acc)
 }
 
 fn wildcard_matches(pattern: &str, text: &str) -> bool {
@@ -4429,10 +5829,15 @@ pub(super) fn apply_pipe_stages(text: &str, stages: &[PipeStage]) -> String {
     for stage in stages {
         match stage {
             PipeStage::DisplaySet
+            | PipeStage::DisplaySetRelative
+            | PipeStage::DisplayDetail
+            | PipeStage::DisplayOmit
+            | PipeStage::DisplayJson
             | PipeStage::DisplayInheritance
             | PipeStage::DisplayXml
             | PipeStage::Compare(_)
-            | PipeStage::NoMore => {}
+            | PipeStage::NoMore
+            | PipeStage::Save(_) => {}
             PipeStage::Match(pat) => {
                 let re = compile_regex(pat).ok();
                 out = out
@@ -4564,7 +5969,7 @@ fn replace_last_token_preserving_prefix(raw_input: &str, replacement: &str) -> S
         }
         if (ch == '[' || ch == ']') && !in_quotes {
             tok_start = idx;
-            in_token = true;
+            in_token = false;
             continue;
         }
         if ch.is_whitespace() && !in_quotes {
@@ -4829,6 +6234,7 @@ fn split_shell_tokens_inner(input: &str, check_unclosed: bool) -> Result<Vec<Str
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
+    let mut in_angle = false;
     let mut escaped = false;
     let mut had_quotes = false;
     for ch in input.chars() {
@@ -4846,7 +6252,15 @@ fn split_shell_tokens_inner(input: &str, check_unclosed: bool) -> Result<Vec<Str
                 in_quotes = !in_quotes;
                 had_quotes = true;
             }
-            '[' | ']' if !in_quotes => {
+            '<' if !in_quotes && cur.is_empty() && !had_quotes => {
+                in_angle = true;
+                cur.push(ch);
+            }
+            '>' if !in_quotes && in_angle => {
+                in_angle = false;
+                cur.push(ch);
+            }
+            '[' | ']' if !in_quotes && !in_angle => {
                 if !cur.is_empty() || had_quotes {
                     tokens.push(std::mem::take(&mut cur));
                     had_quotes = false;
@@ -4854,6 +6268,7 @@ fn split_shell_tokens_inner(input: &str, check_unclosed: bool) -> Result<Vec<Str
                 tokens.push(ch.to_string());
             }
             c if c.is_whitespace() && !in_quotes => {
+                in_angle = false;
                 if !cur.is_empty() || had_quotes {
                     tokens.push(std::mem::take(&mut cur));
                     had_quotes = false;

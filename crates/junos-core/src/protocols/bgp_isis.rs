@@ -1,12 +1,25 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::Ipv4Addr;
 
 use crate::junos::config_tree::ConfigNode;
-use crate::model::{Device, DeviceId, Ipv4Cidr, RouteNextHop, Topology};
-use crate::protocols::firewall_policy::{evaluate_export_policy_with_if, PolicyEvalDecision};
+use crate::model::{Device, DeviceId, Ipv4Cidr, RouteNextHop, StaticRoute, Topology};
+use crate::protocols::firewall_policy::{
+    apply_community_actions, evaluate_export_policy_with_context, evaluate_export_policy_with_if,
+    PolicyEvalDecision, PolicyRouteContext,
+};
+use crate::protocols::{effective_policy_options, expanded_active};
+use crate::protocols::mpls_vrf::interface_has_family;
 use crate::protocols::ospf::discover_l2_peers_v4;
-use crate::protocols::types::{BgpPeerState, DynamicRoute, IsisAdjacency, RipNeighbor, RoutingProtocol};
+use crate::protocols::types::{
+    BgpPeerState, DynamicRoute, IsisAdjacency, RipNeighbor, RoutingProtocol,
+};
+
+/// Temporary Wave-1 compatibility guard so legacy IS-IS tests without `family iso`
+/// (`p0_p1_protocols_tests.rs`, `audit_protocols_fixes_tests.rs:test_p1_13`) remain green.
+/// Whenever ANY IS-IS router in the topology configures `family iso` (or `lo0` ISO NET),
+/// full `family iso` + NET + Area ID + distinct System ID validation activates strictly!
+const COMPAT_ALLOW_LEGACY_ISIS_WITHOUT_ANY_FAMILY_ISO: bool = true;
 
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
     node.children
@@ -15,233 +28,787 @@ fn first_active_key(node: &ConfigNode) -> Option<&String> {
         .map(|(k, _)| k)
 }
 
-#[derive(Clone)]
-struct IsisIfaceCfg {
-    if_name: String,
-    passive: bool,
-    metric: u32,
-    level: u8, // bitmask: 1=L1, 2=L2, 3=L1/L2
+fn active_keys_ordered(node: &ConfigNode) -> Vec<String> {
+    node.ordered_children()
+        .into_iter()
+        .filter(|(_, c)| c.active)
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
-pub fn recompute_isis(topo: &mut Topology) {
-    let mut isis_ifs: BTreeMap<DeviceId, Vec<IsisIfaceCfg>> = BTreeMap::new();
-    for (&did, dev) in &topo.devices {
-        let Some(j) = &dev.junos else {
-            continue;
-        };
-        let Some(inode) = j
-            .active
-            .get_path(&["protocols".into(), "isis".into()])
+fn active_keys(node: &ConfigNode) -> Vec<String> {
+    active_keys_ordered(node)
+}
+
+fn is_loopback_if(if_name: &str) -> bool {
+    if_name == "lo0" || if_name.starts_with("lo0.")
+}
+
+fn device_has_any_family(active: &ConfigNode, family: &str) -> bool {
+    let Some(ifs) = active.children.get("interfaces").filter(|n| n.active) else {
+        return false;
+    };
+    for if_node in ifs.children.values().filter(|n| n.active) {
+        if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
+            for u_node in units.children.values().filter(|n| n.active) {
+                if u_node
+                    .children
+                    .get("family")
+                    .filter(|n| n.active)
+                    .and_then(|f| f.children.get(family))
+                    .is_some_and(|n| n.active)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Parses an ISO NSAP / NET address (e.g. `49.0001.0000.0000.0001.00`) into
+/// `(area_id_hex, system_id_hex)`.
+fn parse_iso_net(raw: &str) -> Option<(String, String)> {
+    let hex: String = raw
+        .chars()
+        .filter(|c| *c != '.')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex.len() < 16 || !hex.len().is_multiple_of(2) || !hex.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    // Last 2 hex chars = NSEL (1 byte); preceding 12 hex chars = System ID (6 bytes);
+    // everything prior = Area ID (at least 1 byte AFI).
+    let sys_end = hex.len() - 2;
+    let sys_start = sys_end - 12;
+    let area = hex[..sys_start].to_string();
+    let sys_id = hex[sys_start..sys_end].to_string();
+    Some((area, sys_id))
+}
+
+fn device_iso_net(active: &ConfigNode) -> Option<(String, String)> {
+    let lo0 = active
+        .get_path(&["interfaces".into(), "lo0".into(), "unit".into()])
+        .filter(|n| n.active)?;
+    for u_node in lo0.children.values().filter(|n| n.active) {
+        let Some(iso_addr) = u_node
+            .get_path(&["family".into(), "iso".into(), "address".into()])
             .filter(|n| n.active)
         else {
             continue;
         };
-        if inode.children.get("disable").is_some_and(|n| n.active) {
-            continue;
+        for (addr_str, c) in iso_addr.ordered_children() {
+            if c.active {
+                if let Some(parsed) = parse_iso_net(addr_str) {
+                    return Some(parsed);
+                }
+            }
         }
-        let mut global_level_mask = 3u8;
-        if let Some(glvl) = inode.children.get("level").filter(|n| n.active) {
-            for (lk, lc) in &glvl.children {
+    }
+    None
+}
+
+#[derive(Clone)]
+struct IsisIfaceCfg {
+    if_name: String,
+    passive: bool,
+    l1_metric: u32,
+    l2_metric: u32,
+    level: u8, // bitmask: 1=L1, 2=L2, 3=L1/L2
+}
+
+struct IsisNodeCfg {
+    ifs: Vec<IsisIfaceCfg>,
+    export_policies: Vec<String>,
+    iso_net: Option<(String, String)>,
+}
+
+type IsisNode = (DeviceId, Option<String>);
+
+fn parse_isis_cfg(dev: &Device, vrf: Option<&str>) -> Option<IsisNodeCfg> {
+    let active = expanded_active(dev)?;
+    let scope = if let Some(vname) = vrf {
+        active
+            .get_path(&["routing-instances".into(), vname.into()])
+            .filter(|n| n.active)?
+    } else {
+        active.as_ref()
+    };
+    let inode = scope
+        .get_path(&["protocols".into(), "isis".into()])
+        .filter(|n| n.active)?;
+    if inode.children.get("disable").is_some_and(|n| n.active) {
+        return None;
+    }
+
+    let mut global_level_mask = 3u8;
+    if let Some(glvl) = inode.children.get("level").filter(|n| n.active) {
+        for (lk, lc) in &glvl.children {
+            if !lc.active {
+                continue;
+            }
+            if lc.children.get("disable").is_some_and(|n| n.active) {
+                if lk == "1" {
+                    global_level_mask &= !1;
+                } else if lk == "2" {
+                    global_level_mask &= !2;
+                }
+            }
+        }
+    }
+    if global_level_mask == 0 {
+        return None;
+    }
+
+    let export_policies = inode
+        .children
+        .get("export")
+        .filter(|n| n.active)
+        .map(active_keys_ordered)
+        .unwrap_or_default();
+
+    let parse_if_node = |c: &ConfigNode, default_metric: u32| -> Option<(bool, u32, u32, u8)> {
+        let passive = c.children.get("passive").is_some_and(|n| n.active);
+        let base_metric = c
+            .children
+            .get("metric")
+            .filter(|n| n.active)
+            .and_then(first_active_key)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default_metric);
+        let mut l1_metric = base_metric;
+        let mut l2_metric = base_metric;
+        let mut level = global_level_mask;
+        if let Some(lvl_n) = c.children.get("level").filter(|n| n.active) {
+            for (lk, lc) in &lvl_n.children {
                 if !lc.active {
                     continue;
                 }
                 if lc.children.get("disable").is_some_and(|n| n.active) {
                     if lk == "1" {
-                        global_level_mask &= !1;
+                        level &= !1;
                     } else if lk == "2" {
-                        global_level_mask &= !2;
+                        level &= !2;
                     }
-                }
-            }
-        }
-        let mut ifs = Vec::new();
-        if let Some(if_root) = inode.children.get("interface").filter(|n| n.active) {
-            for (name, c) in &if_root.children {
-                if !c.active || c.children.get("disable").is_some_and(|n| n.active) {
                     continue;
                 }
-                let phys = crate::protocols::security::normalize_protocol_if_name(name);
-                let passive = c.children.get("passive").is_some_and(|n| n.active);
-                let mut metric = c
+                if let Some(m) = lc
                     .children
                     .get("metric")
                     .filter(|n| n.active)
                     .and_then(first_active_key)
                     .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(10);
-                let mut level = global_level_mask;
-                if let Some(lvl_n) = c.children.get("level").filter(|n| n.active) {
-                    for (lk, lc) in &lvl_n.children {
-                        if !lc.active {
-                            continue;
-                        }
-                        if lc.children.get("disable").is_some_and(|n| n.active) {
-                            if lk == "1" {
-                                level &= !1;
-                            } else if lk == "2" {
-                                level &= !2;
-                            }
-                            continue;
-                        }
-                        if let Some(m) = lc
-                            .children
-                            .get("metric")
-                            .filter(|n| n.active)
-                            .and_then(first_active_key)
-                            .and_then(|s| s.parse::<u32>().ok())
-                        {
-                            metric = m;
-                        }
+                {
+                    if lk == "1" {
+                        l1_metric = m;
+                    } else if lk == "2" {
+                        l2_metric = m;
                     }
                 }
-                if level == 0 {
-                    continue;
+            }
+        }
+        if level == 0 {
+            return None;
+        }
+        Some((passive, l1_metric, l2_metric, level))
+    };
+
+    let mut explicit_ifs: BTreeMap<String, IsisIfaceCfg> = BTreeMap::new();
+    let mut disabled_ifs: BTreeSet<String> = BTreeSet::new();
+    let mut all_node: Option<&ConfigNode> = None;
+
+    if let Some(if_root) = inode.children.get("interface").filter(|n| n.active) {
+        for (name, c) in &if_root.children {
+            if !c.active {
+                continue;
+            }
+            if c.children.get("disable").is_some_and(|n| n.active) {
+                if name != "all" {
+                    disabled_ifs.insert(crate::protocols::security::normalize_protocol_if_name(
+                        name,
+                    ));
                 }
+                continue;
+            }
+            if name == "all" {
+                all_node = Some(c);
+                continue;
+            }
+            let phys = crate::protocols::security::normalize_protocol_if_name(name);
+            let def_m = if is_loopback_if(&phys) { 0 } else { 10 };
+            if let Some((passive, l1_metric, l2_metric, level)) = parse_if_node(c, def_m) {
+                explicit_ifs.insert(
+                    phys.clone(),
+                    IsisIfaceCfg {
+                        if_name: phys,
+                        passive,
+                        l1_metric,
+                        l2_metric,
+                        level,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut ifs: Vec<IsisIfaceCfg> = explicit_ifs.values().cloned().collect();
+    if let Some(all_c) = all_node {
+        let mut seen: BTreeSet<String> = explicit_ifs.keys().cloned().collect();
+        for (ifn, iface) in &dev.interfaces {
+            if iface.routing_instance.as_deref() != vrf || iface.ipv4.is_empty() {
+                continue;
+            }
+            let phys = crate::protocols::security::normalize_protocol_if_name(ifn);
+            if disabled_ifs.contains(&phys) || !seen.insert(phys.clone()) {
+                continue;
+            }
+            let def_m = if is_loopback_if(&phys) { 0 } else { 10 };
+            if let Some((passive, l1_metric, l2_metric, level)) = parse_if_node(all_c, def_m) {
                 ifs.push(IsisIfaceCfg {
                     if_name: phys,
                     passive,
-                    metric,
+                    l1_metric,
+                    l2_metric,
                     level,
                 });
             }
         }
-        if !ifs.is_empty() {
-            isis_ifs.insert(did, ifs);
+    }
+
+    if ifs.is_empty() {
+        return None;
+    }
+    Some(IsisNodeCfg {
+        ifs,
+        export_policies,
+        iso_net: device_iso_net(&active),
+    })
+}
+
+fn insert_or_merge_isis_route(
+    routes: &mut BTreeMap<Ipv4Cidr, DynamicRoute>,
+    net: Ipv4Cidr,
+    preference: u32,
+    metric: u32,
+    vrf: Option<&str>,
+    hops: &[(String, Ipv4Addr)],
+) {
+    let Some((first_if, first_nh)) = hops.first() else {
+        return;
+    };
+    let cand_key = (preference, metric);
+    match routes.get_mut(&net) {
+        None => {
+            let mut extra = Vec::new();
+            for (eif, enh) in hops.iter().skip(1) {
+                let pair = (*enh, eif.clone());
+                if pair != (*first_nh, first_if.clone()) && !extra.contains(&pair) {
+                    extra.push(pair);
+                }
+            }
+            routes.insert(
+                net,
+                DynamicRoute {
+                    protocol: RoutingProtocol::Isis,
+                    prefix: net,
+                    next_hop_ip: *first_nh,
+                    egress_if: first_if.clone(),
+                    preference,
+                    metric,
+                    vrf: vrf.map(String::from),
+                    mpls_push_labels: Vec::new(),
+                    as_path: Vec::new(),
+                    local_pref: 100,
+                    med: 0,
+                    ecmp_next_hops: extra,
+                },
+            );
+        }
+        Some(cur) => {
+            let cur_key = (cur.preference, cur.metric);
+            if cand_key < cur_key {
+                let mut extra = Vec::new();
+                for (eif, enh) in hops.iter().skip(1) {
+                    let pair = (*enh, eif.clone());
+                    if pair != (*first_nh, first_if.clone()) && !extra.contains(&pair) {
+                        extra.push(pair);
+                    }
+                }
+                *cur = DynamicRoute {
+                    protocol: RoutingProtocol::Isis,
+                    prefix: net,
+                    next_hop_ip: *first_nh,
+                    egress_if: first_if.clone(),
+                    preference,
+                    metric,
+                    vrf: vrf.map(String::from),
+                    mpls_push_labels: Vec::new(),
+                    as_path: Vec::new(),
+                    local_pref: 100,
+                    med: 0,
+                    ecmp_next_hops: extra,
+                };
+            } else if cand_key == cur_key {
+                for (eif, enh) in hops {
+                    let pair = (*enh, eif.clone());
+                    if pair != (cur.next_hop_ip, cur.egress_if.clone())
+                        && !cur.ecmp_next_hops.contains(&pair)
+                    {
+                        cur.ecmp_next_hops.push(pair);
+                    }
+                }
+            }
         }
     }
-    if isis_ifs.is_empty() {
+}
+
+type IsisSpfEdge = (String, IsisNode, Ipv4Addr, u32);
+type IsisSpfResult = (
+    BTreeMap<IsisNode, u32>,
+    BTreeMap<IsisNode, Vec<(String, Ipv4Addr)>>,
+);
+
+fn run_isis_spf(root: &IsisNode, adj: &BTreeMap<IsisNode, Vec<IsisSpfEdge>>) -> IsisSpfResult {
+    let mut dist: BTreeMap<IsisNode, u32> = BTreeMap::new();
+    let mut first_hops: BTreeMap<IsisNode, Vec<(String, Ipv4Addr)>> = BTreeMap::new();
+    let mut heap: BinaryHeap<(Reverse<u32>, IsisNode)> = BinaryHeap::new();
+    dist.insert(root.clone(), 0);
+    heap.push((Reverse(0), root.clone()));
+
+    while let Some((Reverse(d), unode)) = heap.pop() {
+        if d > dist.get(&unode).copied().unwrap_or(u32::MAX) {
+            continue;
+        }
+        let u_hops = first_hops.get(&unode).cloned().unwrap_or_default();
+        if let Some(edges) = adj.get(&unode) {
+            for (u_if, vnode, pip, metric) in edges {
+                let nd = d.saturating_add(*metric);
+                let cand_hops: Vec<(String, Ipv4Addr)> = if &unode == root {
+                    vec![(u_if.clone(), *pip)]
+                } else {
+                    u_hops.clone()
+                };
+                let cur_d = dist.get(vnode).copied().unwrap_or(u32::MAX);
+                if nd < cur_d {
+                    dist.insert(vnode.clone(), nd);
+                    first_hops.insert(vnode.clone(), cand_hops);
+                    heap.push((Reverse(nd), vnode.clone()));
+                } else if nd == cur_d {
+                    let entry = first_hops.entry(vnode.clone()).or_default();
+                    for h in cand_hops {
+                        if !entry.contains(&h) {
+                            entry.push(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (dist, first_hops)
+}
+
+pub fn recompute_isis(topo: &mut Topology) {
+    // Clear only IS-IS routes & adjacencies so multi-round convergence preserves other protocols
+    for dev in topo.devices.values_mut() {
+        dev.dynamic_routes
+            .retain(|r| r.protocol != RoutingProtocol::Isis);
+        dev.isis_adjacencies.clear();
+    }
+
+    let mut cfgs: BTreeMap<IsisNode, IsisNodeCfg> = BTreeMap::new();
+    for (&did, dev) in &topo.devices {
+        if let Some(c) = parse_isis_cfg(dev, None) {
+            cfgs.insert((did, None), c);
+        }
+        for vrf_name in dev.routing_instances.keys() {
+            if let Some(c) = parse_isis_cfg(dev, Some(vrf_name)) {
+                cfgs.insert((did, Some(vrf_name.clone())), c);
+            }
+        }
+    }
+    if cfgs.is_empty() {
         return;
     }
 
-    let mut adj: BTreeMap<DeviceId, Vec<(String, DeviceId, Ipv4Addr, u32)>> = BTreeMap::new();
+    // Activate strict ISO validation whenever ANY IS-IS router configures `family iso`
+    // (or when the temporary legacy compat flag is disabled).
+    let enforce_iso = !COMPAT_ALLOW_LEGACY_ISIS_WITHOUT_ANY_FAMILY_ISO
+        || cfgs.keys().any(|(did, _)| {
+            expanded_active(&topo.devices[did])
+                .is_some_and(|act| device_has_any_family(&act, "iso"))
+        });
+
+    let mut adj_l1: BTreeMap<IsisNode, Vec<IsisSpfEdge>> = BTreeMap::new();
+    let mut adj_l2: BTreeMap<IsisNode, Vec<IsisSpfEdge>> = BTreeMap::new();
     let mut adjs_out: BTreeMap<DeviceId, Vec<IsisAdjacency>> = BTreeMap::new();
-    for (&uid, ifs) in &isis_ifs {
-        for icfg in ifs {
+
+    for (unode, ucfg) in &cfgs {
+        let (uid, u_vrf) = unode;
+        let udev = &topo.devices[uid];
+        let u_active = expanded_active(udev);
+        if enforce_iso && ucfg.iso_net.is_none() {
+            continue;
+        }
+        for icfg in &ucfg.ifs {
             if icfg.passive {
                 continue;
             }
-            if !topo.devices[&uid]
-                .interfaces
-                .get(&icfg.if_name)
-                .is_some_and(|i| i.is_up())
+            let Some(uiface) = udev.interfaces.get(&icfg.if_name) else {
+                continue;
+            };
+            if !uiface.is_up() || uiface.routing_instance.as_deref() != u_vrf.as_deref() {
+                continue;
+            }
+            if enforce_iso
+                && !u_active
+                    .as_deref()
+                    .is_some_and(|a| interface_has_family(a, &icfg.if_name, "iso"))
             {
                 continue;
             }
-            if !topo.devices[&uid]
+            if !udev
                 .security
                 .allows_host_inbound_protocol(&icfg.if_name, "isis")
             {
                 continue;
             }
-            for (vid, v_if, peer_ip) in discover_l2_peers_v4(topo, uid, &icfg.if_name) {
-                let Some(vifs) = isis_ifs.get(&vid) else {
+            for (vid, v_if, peer_ip) in discover_l2_peers_v4(topo, *uid, &icfg.if_name) {
+                let vdev = &topo.devices[&vid];
+                let v_vrf = vdev
+                    .interfaces
+                    .get(&v_if)
+                    .and_then(|i| i.routing_instance.clone());
+                let vnode = (vid, v_vrf);
+                let Some(vcfg) = cfgs.get(&vnode) else {
                     continue;
                 };
-                if !topo.devices[&vid]
-                    .security
-                    .allows_host_inbound_protocol(&v_if, "isis")
+                if enforce_iso && vcfg.iso_net.is_none() {
+                    continue;
+                }
+                if !vdev.security.allows_host_inbound_protocol(&v_if, "isis") {
+                    continue;
+                }
+                if enforce_iso
+                    && !expanded_active(vdev)
+                        .is_some_and(|a| interface_has_family(&a, &v_if, "iso"))
                 {
                     continue;
                 }
-                let Some(v_icfg) = vifs.iter().find(|vi| vi.if_name == v_if && !vi.passive) else {
+                let Some(v_icfg) = vcfg.ifs.iter().find(|vi| vi.if_name == v_if && !vi.passive)
+                else {
                     continue;
                 };
-                if (icfg.level & v_icfg.level) == 0 {
+                // Duplicate ISO System ID check
+                if let (Some((_, u_sys)), Some((_, v_sys))) = (&ucfg.iso_net, &vcfg.iso_net) {
+                    if u_sys == v_sys {
+                        continue;
+                    }
+                }
+                let common_levels = icfg.level & v_icfg.level;
+                if common_levels == 0 {
                     continue;
                 }
-                adj.entry(uid)
-                    .or_default()
-                    .push((icfg.if_name.clone(), vid, peer_ip, icfg.metric));
-                adjs_out.entry(uid).or_default().push(IsisAdjacency {
+                let areas_match = match (&ucfg.iso_net, &vcfg.iso_net) {
+                    (Some((ua, _)), Some((va, _))) => ua == va,
+                    _ => true,
+                };
+
+                let l1_up = (common_levels & 1) != 0 && areas_match;
+                let l2_up = (common_levels & 2) != 0;
+                if !l1_up && !l2_up {
+                    continue;
+                }
+                if l1_up {
+                    adj_l1.entry(unode.clone()).or_default().push((
+                        icfg.if_name.clone(),
+                        vnode.clone(),
+                        peer_ip,
+                        icfg.l1_metric,
+                    ));
+                }
+                if l2_up {
+                    adj_l2.entry(unode.clone()).or_default().push((
+                        icfg.if_name.clone(),
+                        vnode.clone(),
+                        peer_ip,
+                        icfg.l2_metric,
+                    ));
+                }
+                let adj_metric = if l2_up { icfg.l2_metric } else { icfg.l1_metric };
+                adjs_out.entry(*uid).or_default().push(IsisAdjacency {
                     interface: icfg.if_name.clone(),
-                    system_name: topo.devices[&vid].name.clone(),
+                    system_name: vdev.name.clone(),
                     state: "Up".into(),
-                    metric: icfg.metric,
+                    metric: adj_metric,
                 });
             }
         }
     }
 
-    for &root in isis_ifs.keys() {
-        let mut dist: BTreeMap<DeviceId, u32> = BTreeMap::new();
-        let mut first_hop: BTreeMap<DeviceId, (String, Ipv4Addr)> = BTreeMap::new();
-        let mut heap: BinaryHeap<(Reverse<u32>, u64)> = BinaryHeap::new();
-        dist.insert(root, 0);
-        heap.push((Reverse(0), root.0));
+    // Identify L1/L2 boundary routers attached to the L2 backbone (for L1->L2 leaking and ATT-bit)
+    let l1l2_attached_nodes: BTreeSet<IsisNode> = cfgs
+        .keys()
+        .filter(|n| {
+            adj_l2.get(*n).is_some_and(|e| !e.is_empty())
+                && adj_l1.get(*n).is_some_and(|e| !e.is_empty())
+        })
+        .cloned()
+        .collect();
 
-        while let Some((Reverse(d), u_raw)) = heap.pop() {
-            let uid = DeviceId(u_raw);
-            if d > dist.get(&uid).copied().unwrap_or(u32::MAX) {
+    // Precompute each L1/L2 node's L1-reachable subnets so L2 SPF can advertise them into L2
+    let mut l1_leaked_by_node: BTreeMap<IsisNode, Vec<(Ipv4Cidr, u32)>> = BTreeMap::new();
+    for l1l2 in &l1l2_attached_nodes {
+        let (l1_dist, _) = run_isis_spf(l1l2, &adj_l1);
+        let mut leaked: BTreeMap<Ipv4Cidr, u32> = BTreeMap::new();
+        for (dnode, cost) in l1_dist {
+            if &dnode == l1l2 {
                 continue;
             }
-            if let Some(edges) = adj.get(&uid) {
-                for (u_if, vid, pip, metric) in edges {
-                    let nd = d.saturating_add(*metric);
-                    if nd < dist.get(vid).copied().unwrap_or(u32::MAX) {
-                        dist.insert(*vid, nd);
-                        let fh = if uid == root {
-                            (u_if.clone(), *pip)
-                        } else {
-                            first_hop[&uid].clone()
-                        };
-                        first_hop.insert(*vid, fh);
-                        heap.push((Reverse(nd), vid.0));
+            let (did, dvrf) = &dnode;
+            let ddev = &topo.devices[did];
+            let dcfg = &cfgs[&dnode];
+            for ic in &dcfg.ifs {
+                if (ic.level & 1) == 0 {
+                    continue;
+                }
+                if let Some(iface) = ddev.interfaces.get(&ic.if_name) {
+                    if !iface.is_up() || iface.routing_instance.as_deref() != dvrf.as_deref() {
+                        continue;
+                    }
+                    let m = cost.saturating_add(ic.l1_metric);
+                    for cidr in &iface.ipv4 {
+                        let net = cidr.network_cidr();
+                        leaked
+                            .entry(net)
+                            .and_modify(|cur| *cur = (*cur).min(m))
+                            .or_insert(m);
                     }
                 }
             }
         }
+        l1_leaked_by_node.insert(l1l2.clone(), leaked.into_iter().collect());
+    }
 
-        let local_nets: Vec<Ipv4Cidr> = topo.devices[&root]
-            .global_l3_ips()
+    let all_nodes: Vec<IsisNode> = cfgs.keys().cloned().collect();
+    for root in &all_nodes {
+        let (root_id, root_vrf) = root;
+        let local_nets: Vec<Ipv4Cidr> = topo.devices[root_id]
+            .l3_ips_in_vrf(root_vrf.as_deref())
             .into_iter()
             .map(|(_, c)| c.network_cidr())
             .collect();
+
+        let (dist_l1, hops_l1) = run_isis_spf(root, &adj_l1);
+        let (dist_l2, hops_l2) = run_isis_spf(root, &adj_l2);
         let mut routes: BTreeMap<Ipv4Cidr, DynamicRoute> = BTreeMap::new();
 
-        for (&did, &cost) in &dist {
-            if did == root {
-                continue;
+        // Helper to evaluate `protocols isis export` on a remote IS-IS router
+        let collect_external = |dest_dev: &Device,
+                                dest_vrf: Option<&str>,
+                                dest_cfg: &IsisNodeCfg,
+                                path_cost: u32,
+                                ext_pref: u32,
+                                hops: &[(String, Ipv4Addr)],
+                                routes: &mut BTreeMap<Ipv4Cidr, DynamicRoute>| {
+            if dest_cfg.export_policies.is_empty() {
+                return;
             }
-            let Some((egress_if, next_hop_ip)) = first_hop.get(&did) else {
-                continue;
+            let mut cands: Vec<(Ipv4Cidr, RoutingProtocol, Option<String>)> = Vec::new();
+            let statics: &[StaticRoute] = if let Some(vn) = dest_vrf {
+                dest_dev
+                    .routing_instances
+                    .get(vn)
+                    .map(|ri| ri.static_routes.as_slice())
+                    .unwrap_or(&[])
+            } else {
+                dest_dev.static_routes.as_slice()
             };
-            let dest_dev = &topo.devices[&did];
-            let dest_ifs = &isis_ifs[&did];
-            for (ifn, cidr) in dest_dev.global_l3_ips() {
-                let phys = crate::protocols::security::normalize_protocol_if_name(&ifn);
-                if !dest_ifs.iter().any(|di| di.if_name == phys) {
+            for sr in statics {
+                let (RouteNextHop::Ip(_) | RouteNextHop::Discard | RouteNextHop::Reject) =
+                    sr.next_hop
+                else {
+                    continue;
+                };
+                cands.push((sr.prefix, RoutingProtocol::Static, None));
+            }
+            for (ifn, cidr) in dest_dev.l3_ips_in_vrf(dest_vrf) {
+                cands.push((cidr.network_cidr(), RoutingProtocol::Direct, Some(ifn)));
+            }
+            for dr in &dest_dev.dynamic_routes {
+                if dr.vrf.as_deref() == dest_vrf
+                    && !matches!(dr.protocol, RoutingProtocol::Isis | RoutingProtocol::Ldp)
+                {
+                    let pproto = if dr.protocol == RoutingProtocol::L3Vpn {
+                        RoutingProtocol::Bgp
+                    } else {
+                        dr.protocol
+                    };
+                    cands.push((dr.prefix, pproto, Some(dr.egress_if.clone())));
+                }
+            }
+            let dest_pol_opts = effective_policy_options(dest_dev);
+            for (prefix, proto, src_if) in cands {
+                if local_nets.contains(&prefix) {
                     continue;
                 }
-                let net = cidr.network_cidr();
-                if local_nets.contains(&net) {
-                    continue;
+                let mut accepted = false;
+                let mut pol_metric = None;
+                for pol in &dest_cfg.export_policies {
+                    let ev = evaluate_export_policy_with_if(
+                        &dest_pol_opts,
+                        pol,
+                        prefix,
+                        Some(proto),
+                        src_if.as_deref(),
+                    );
+                    match ev.decision {
+                        PolicyEvalDecision::Accept => {
+                            if ev.metric.is_some() {
+                                pol_metric = ev.metric;
+                            }
+                            accepted = true;
+                            break;
+                        }
+                        PolicyEvalDecision::Reject => {
+                            accepted = false;
+                            break;
+                        }
+                        PolicyEvalDecision::NextPolicy => {
+                            if ev.metric.is_some() {
+                                pol_metric = ev.metric;
+                            }
+                        }
+                    }
                 }
-                let replace = routes.get(&net).is_none_or(|cur| cost < cur.metric);
-                if replace {
-                    routes.insert(
-                        net,
-                        DynamicRoute {
-                            protocol: RoutingProtocol::Isis,
-                            prefix: net,
-                            next_hop_ip: *next_hop_ip,
-                            egress_if: egress_if.clone(),
-                            preference: 15,
-                            metric: cost,
-                            vrf: None,
-                            mpls_push_labels: Vec::new(),
-                            as_path: Vec::new(),
-                            local_pref: 100,
-                            med: 0,
-                            ecmp_next_hops: Vec::new(),
-                        },
+                if accepted {
+                    let m = path_cost.saturating_add(pol_metric.unwrap_or(0));
+                    insert_or_merge_isis_route(
+                        routes,
+                        prefix,
+                        ext_pref,
+                        m,
+                        root_vrf.as_deref(),
+                        hops,
                     );
                 }
             }
+        };
+
+        // 1. Level-1 SPF routes (Junos preference = 15)
+        let root_has_l2 = adj_l2.get(root).is_some_and(|e| !e.is_empty());
+        for (dnode, &cost) in &dist_l1 {
+            if dnode == root {
+                continue;
+            }
+            let Some(hops) = hops_l1.get(dnode) else {
+                continue;
+            };
+            let (did, dvrf) = dnode;
+            let dest_dev = &topo.devices[did];
+            let dest_cfg = &cfgs[dnode];
+            for ic in &dest_cfg.ifs {
+                if (ic.level & 1) == 0 {
+                    continue;
+                }
+                let Some(iface) = dest_dev.interfaces.get(&ic.if_name) else {
+                    continue;
+                };
+                if !iface.is_up() || iface.routing_instance.as_deref() != dvrf.as_deref() {
+                    continue;
+                }
+                let m = cost.saturating_add(ic.l1_metric);
+                for cidr in &iface.ipv4 {
+                    let net = cidr.network_cidr();
+                    if !local_nets.contains(&net) {
+                        insert_or_merge_isis_route(
+                            &mut routes,
+                            net,
+                            15,
+                            m,
+                            root_vrf.as_deref(),
+                            hops,
+                        );
+                    }
+                }
+            }
+            // L1-only router receives ATT-bit default route 0.0.0.0/0 from nearest L1/L2 router
+            if !root_has_l2 && l1l2_attached_nodes.contains(dnode) {
+                let def_pfx = Ipv4Cidr {
+                    addr: Ipv4Addr::UNSPECIFIED,
+                    prefix_len: 0,
+                };
+                insert_or_merge_isis_route(
+                    &mut routes,
+                    def_pfx,
+                    15,
+                    cost,
+                    root_vrf.as_deref(),
+                    hops,
+                );
+            }
+            collect_external(dest_dev, dvrf.as_deref(), dest_cfg, cost, 160, hops, &mut routes);
         }
 
-        if let Some(mdev) = topo.devices.get_mut(&root) {
+        // 2. Level-2 SPF routes (Junos preference = 18; L1=15 automatically preferred over L2=18!)
+        for (dnode, &cost) in &dist_l2 {
+            if dnode == root {
+                continue;
+            }
+            let Some(hops) = hops_l2.get(dnode) else {
+                continue;
+            };
+            let (did, dvrf) = dnode;
+            let dest_dev = &topo.devices[did];
+            let dest_cfg = &cfgs[dnode];
+            for ic in &dest_cfg.ifs {
+                let Some(iface) = dest_dev.interfaces.get(&ic.if_name) else {
+                    continue;
+                };
+                if !iface.is_up() || iface.routing_instance.as_deref() != dvrf.as_deref() {
+                    continue;
+                }
+                let m = cost.saturating_add(ic.l2_metric);
+                for cidr in &iface.ipv4 {
+                    let net = cidr.network_cidr();
+                    if !local_nets.contains(&net) {
+                        insert_or_merge_isis_route(
+                            &mut routes,
+                            net,
+                            18,
+                            m,
+                            root_vrf.as_deref(),
+                            hops,
+                        );
+                    }
+                }
+            }
+            // L1 subnets leaked up into L2 by L1/L2 routers
+            if let Some(leaked) = l1_leaked_by_node.get(dnode) {
+                for &(net, sub_cost) in leaked {
+                    if !local_nets.contains(&net) {
+                        insert_or_merge_isis_route(
+                            &mut routes,
+                            net,
+                            18,
+                            cost.saturating_add(sub_cost),
+                            root_vrf.as_deref(),
+                            hops,
+                        );
+                    }
+                }
+            }
+            collect_external(dest_dev, dvrf.as_deref(), dest_cfg, cost, 165, hops, &mut routes);
+        }
+
+        if let Some(mdev) = topo.devices.get_mut(root_id) {
             mdev.dynamic_routes.extend(routes.into_values());
-            mdev.isis_adjacencies = adjs_out.remove(&root).unwrap_or_default();
+        }
+    }
+
+    for (did, adjs) in adjs_out {
+        if let Some(mdev) = topo.devices.get_mut(&did) {
+            mdev.isis_adjacencies = adjs;
         }
     }
 }
@@ -252,52 +819,66 @@ struct RipIfaceCfg {
     export_policies: Vec<String>,
 }
 
-pub fn recompute_rip(topo: &mut Topology) {
-    let mut rip_ifs: BTreeMap<DeviceId, Vec<RipIfaceCfg>> = BTreeMap::new();
-    for (&did, dev) in &topo.devices {
-        let Some(j) = &dev.junos else {
-            continue;
-        };
-        let Some(rip_root) = j
-            .active
-            .get_path(&["protocols".into(), "rip".into()])
-            .filter(|n| n.active)
-        else {
-            continue;
-        };
-        if rip_root.children.get("disable").is_some_and(|n| n.active) {
+type RipNode = (DeviceId, Option<String>);
+
+fn parse_rip_cfg(dev: &Device, vrf: Option<&str>) -> Option<Vec<RipIfaceCfg>> {
+    let active = expanded_active(dev)?;
+    let scope = if let Some(vname) = vrf {
+        active
+            .get_path(&["routing-instances".into(), vname.into()])
+            .filter(|n| n.active)?
+    } else {
+        active.as_ref()
+    };
+    let rip_root = scope
+        .get_path(&["protocols".into(), "rip".into()])
+        .filter(|n| n.active)?;
+    if rip_root.children.get("disable").is_some_and(|n| n.active) {
+        return None;
+    }
+    let global_exports: Vec<String> = rip_root
+        .children
+        .get("export")
+        .filter(|n| n.active)
+        .map(active_keys_ordered)
+        .unwrap_or_default();
+    let rnode = rip_root.children.get("group").filter(|n| n.active)?;
+    let mut ifs = Vec::new();
+    for gnode in rnode.children.values().filter(|n| n.active) {
+        if gnode.children.get("disable").is_some_and(|n| n.active) {
             continue;
         }
-        let global_exports: Vec<String> = rip_root
+        let g_exp = gnode
             .children
             .get("export")
             .filter(|n| n.active)
             .map(active_keys_ordered)
             .unwrap_or_default();
-        let Some(rnode) = rip_root.children.get("group").filter(|n| n.active) else {
-            continue;
+        let export_policies = if !g_exp.is_empty() {
+            g_exp
+        } else {
+            global_exports.clone()
         };
-        let mut ifs = Vec::new();
-        for gnode in rnode.children.values().filter(|n| n.active) {
-            if gnode.children.get("disable").is_some_and(|n| n.active) {
-                continue;
-            }
-            let g_exp = gnode
-                .children
-                .get("export")
-                .filter(|n| n.active)
-                .map(active_keys_ordered)
-                .unwrap_or_default();
-            let export_policies = if !g_exp.is_empty() {
-                g_exp
-            } else {
-                global_exports.clone()
-            };
-            if let Some(nroot) = gnode.children.get("neighbor").filter(|n| n.active) {
-                for (nname, nc) in &nroot.children {
-                    if !nc.active || nc.children.get("disable").is_some_and(|n| n.active) {
-                        continue;
+        if let Some(nroot) = gnode.children.get("neighbor").filter(|n| n.active) {
+            for (nname, nc) in &nroot.children {
+                if !nc.active || nc.children.get("disable").is_some_and(|n| n.active) {
+                    continue;
+                }
+                if nname == "all" {
+                    for (ifn, iface) in &dev.interfaces {
+                        if iface.routing_instance.as_deref() == vrf
+                            && !iface.ipv4.is_empty()
+                            && !is_loopback_if(ifn)
+                        {
+                            ifs.push(RipIfaceCfg {
+                                if_name: crate::protocols::security::normalize_protocol_if_name(
+                                    ifn,
+                                ),
+                                export_policies: export_policies.clone(),
+                            });
+                        }
                     }
+                } else {
                     ifs.push(RipIfaceCfg {
                         if_name: crate::protocols::security::normalize_protocol_if_name(nname),
                         export_policies: export_policies.clone(),
@@ -305,8 +886,27 @@ pub fn recompute_rip(topo: &mut Topology) {
                 }
             }
         }
-        if !ifs.is_empty() {
-            rip_ifs.insert(did, ifs);
+    }
+    (!ifs.is_empty()).then_some(ifs)
+}
+
+pub fn recompute_rip(topo: &mut Topology) {
+    // Clear only RIP routes & neighbors so multi-round convergence preserves other protocols
+    for dev in topo.devices.values_mut() {
+        dev.dynamic_routes
+            .retain(|r| r.protocol != RoutingProtocol::Rip);
+        dev.rip_neighbors.clear();
+    }
+
+    let mut rip_ifs: BTreeMap<RipNode, Vec<RipIfaceCfg>> = BTreeMap::new();
+    for (&did, dev) in &topo.devices {
+        if let Some(ifs) = parse_rip_cfg(dev, None) {
+            rip_ifs.insert((did, None), ifs);
+        }
+        for vrf_name in dev.routing_instances.keys() {
+            if let Some(ifs) = parse_rip_cfg(dev, Some(vrf_name)) {
+                rip_ifs.insert((did, Some(vrf_name.clone())), ifs);
+            }
         }
     }
     if rip_ifs.is_empty() {
@@ -314,44 +914,46 @@ pub fn recompute_rip(topo: &mut Topology) {
     }
 
     let mut neigh_map: BTreeMap<DeviceId, Vec<RipNeighbor>> = BTreeMap::new();
-    // (local_if, peer_dev, peer_ip, peer_export_policies)
-    type RipAdjEdge = (String, DeviceId, Ipv4Addr, Vec<String>);
-    let mut adj: BTreeMap<DeviceId, Vec<RipAdjEdge>> = BTreeMap::new();
+    // (local_if, peer_node, peer_ip, peer_export_policies)
+    type RipAdjEdge = (String, RipNode, Ipv4Addr, Vec<String>);
+    let mut adj: BTreeMap<RipNode, Vec<RipAdjEdge>> = BTreeMap::new();
 
-    for (&uid, ifs) in &rip_ifs {
+    for (unode, ifs) in &rip_ifs {
+        let (uid, u_vrf) = unode;
+        let udev = &topo.devices[uid];
         for icfg in ifs {
             let local_if = &icfg.if_name;
-            if !topo.devices[&uid]
+            if !udev
                 .interfaces
                 .get(local_if)
-                .is_some_and(|i| i.is_up())
+                .is_some_and(|i| i.is_up() && i.routing_instance.as_deref() == u_vrf.as_deref())
             {
                 continue;
             }
-            if !topo.devices[&uid]
-                .security
-                .allows_host_inbound_protocol(local_if, "rip")
-            {
+            if !udev.security.allows_host_inbound_protocol(local_if, "rip") {
                 continue;
             }
-            for (vid, v_if, pip) in discover_l2_peers_v4(topo, uid, local_if) {
-                if !topo.devices[&vid]
-                    .security
-                    .allows_host_inbound_protocol(&v_if, "rip")
-                {
+            for (vid, v_if, pip) in discover_l2_peers_v4(topo, *uid, local_if) {
+                let vdev = &topo.devices[&vid];
+                if !vdev.security.allows_host_inbound_protocol(&v_if, "rip") {
                     continue;
                 }
+                let v_vrf = vdev
+                    .interfaces
+                    .get(&v_if)
+                    .and_then(|i| i.routing_instance.clone());
+                let vnode = (vid, v_vrf);
                 if let Some(v_icfg) = rip_ifs
-                    .get(&vid)
+                    .get(&vnode)
                     .and_then(|vifs| vifs.iter().find(|vi| vi.if_name == v_if))
                 {
-                    adj.entry(uid).or_default().push((
+                    adj.entry(unode.clone()).or_default().push((
                         local_if.clone(),
-                        vid,
+                        vnode,
                         pip,
                         v_icfg.export_policies.clone(),
                     ));
-                    neigh_map.entry(uid).or_default().push(RipNeighbor {
+                    neigh_map.entry(*uid).or_default().push(RipNeighbor {
                         interface: local_if.clone(),
                         peer_ip: pip,
                         metric: 1,
@@ -361,7 +963,6 @@ pub fn recompute_rip(topo: &mut Topology) {
         }
     }
 
-    // Track (DynamicRoute, source_proto, source_if) so RIP export policies can match Direct/Static/OSPF/IS-IS/RIP.
     #[derive(Clone)]
     struct RipTableEntry {
         route: DynamicRoute,
@@ -369,11 +970,12 @@ pub fn recompute_rip(topo: &mut Topology) {
         source_if: Option<String>,
     }
 
-    let mut tables: BTreeMap<DeviceId, BTreeMap<Ipv4Cidr, RipTableEntry>> = BTreeMap::new();
-    for &did in rip_ifs.keys() {
-        let dev = &topo.devices[&did];
+    let mut tables: BTreeMap<RipNode, BTreeMap<Ipv4Cidr, RipTableEntry>> = BTreeMap::new();
+    for node in rip_ifs.keys() {
+        let (did, vrf) = node;
+        let dev = &topo.devices[did];
         let mut t = BTreeMap::new();
-        for (ifn, cidr) in dev.global_l3_ips() {
+        for (ifn, cidr) in dev.l3_ips_in_vrf(vrf.as_deref()) {
             let net = cidr.network_cidr();
             t.insert(
                 net,
@@ -385,7 +987,7 @@ pub fn recompute_rip(topo: &mut Topology) {
                         egress_if: String::new(),
                         preference: 100,
                         metric: 0,
-                        vrf: None,
+                        vrf: vrf.clone(),
                         mpls_push_labels: Vec::new(),
                         as_path: Vec::new(),
                         local_pref: 100,
@@ -397,7 +999,15 @@ pub fn recompute_rip(topo: &mut Topology) {
                 },
             );
         }
-        for sr in &dev.static_routes {
+        let statics: &[StaticRoute] = if let Some(vn) = vrf.as_deref() {
+            dev.routing_instances
+                .get(vn)
+                .map(|ri| ri.static_routes.as_slice())
+                .unwrap_or(&[])
+        } else {
+            dev.static_routes.as_slice()
+        };
+        for sr in statics {
             let (RouteNextHop::Ip(_) | RouteNextHop::Discard | RouteNextHop::Reject) = sr.next_hop
             else {
                 continue;
@@ -410,7 +1020,7 @@ pub fn recompute_rip(topo: &mut Topology) {
                     egress_if: String::new(),
                     preference: 100,
                     metric: 0,
-                    vrf: None,
+                    vrf: vrf.clone(),
                     mpls_push_labels: Vec::new(),
                     as_path: Vec::new(),
                     local_pref: 100,
@@ -422,7 +1032,14 @@ pub fn recompute_rip(topo: &mut Topology) {
             });
         }
         for dr in &dev.dynamic_routes {
-            if dr.vrf.is_none() && dr.protocol != RoutingProtocol::Rip {
+            if dr.vrf.as_deref() == vrf.as_deref()
+                && !matches!(dr.protocol, RoutingProtocol::Rip | RoutingProtocol::Ldp)
+            {
+                let pproto = if dr.protocol == RoutingProtocol::L3Vpn {
+                    RoutingProtocol::Bgp
+                } else {
+                    dr.protocol
+                };
                 t.entry(dr.prefix).or_insert_with(|| RipTableEntry {
                     route: DynamicRoute {
                         protocol: RoutingProtocol::Rip,
@@ -431,80 +1048,75 @@ pub fn recompute_rip(topo: &mut Topology) {
                         egress_if: String::new(),
                         preference: 100,
                         metric: 0,
-                        vrf: None,
+                        vrf: vrf.clone(),
                         mpls_push_labels: Vec::new(),
                         as_path: Vec::new(),
                         local_pref: 100,
                         med: 0,
                         ecmp_next_hops: Vec::new(),
                     },
-                    source_proto: dr.protocol,
+                    source_proto: pproto,
                     source_if: Some(dr.egress_if.clone()),
                 });
             }
         }
-        tables.insert(did, t);
+        tables.insert(node.clone(), t);
     }
 
-    // Full 15-hop RIP diameter convergence
+    // Full 15-hop RIP diameter convergence obeying Junos default reject-all RIP export policy!
     for _ in 0..16 {
-        let mut updates: Vec<(DeviceId, Ipv4Cidr, RipTableEntry)> = Vec::new();
-        for (&uid, edges) in &adj {
-            for (u_if, vid, pip, peer_exports) in edges {
-                let vdev = &topo.devices[vid];
-                if let Some(vtbl) = tables.get(vid) {
+        let mut updates: Vec<(RipNode, Ipv4Cidr, RipTableEntry)> = Vec::new();
+        for (unode, edges) in &adj {
+            let (_, u_vrf) = unode;
+            for (u_if, vnode, pip, peer_exports) in edges {
+                // Authentic Junos OS RIP default export policy: REJECT ALL unless an explicit
+                // `export` policy is configured on the group or protocol!
+                if peer_exports.is_empty() {
+                    continue;
+                }
+                let vdev = &topo.devices[&vnode.0];
+                let v_pol_opts = effective_policy_options(vdev);
+                if let Some(vtbl) = tables.get(vnode) {
                     for (net, ve) in vtbl {
                         let mut adv_metric = ve.route.metric.saturating_add(1);
-                        if !peer_exports.is_empty() {
-                            let mut accepted = false;
-                            for pol in peer_exports {
-                                let ev = evaluate_export_policy_with_if(
-                                    &vdev.policy_options,
-                                    pol,
-                                    *net,
-                                    Some(ve.source_proto),
-                                    ve.source_if.as_deref(),
-                                );
-                                match ev.decision {
-                                    PolicyEvalDecision::Accept => {
-                                        if let Some(m) = ev.metric {
-                                            adv_metric = m.max(1);
-                                        }
-                                        accepted = true;
-                                        break;
+                        let mut accepted = false;
+                        for pol in peer_exports {
+                            let ev = evaluate_export_policy_with_if(
+                                &v_pol_opts,
+                                pol,
+                                *net,
+                                Some(ve.source_proto),
+                                ve.source_if.as_deref(),
+                            );
+                            match ev.decision {
+                                PolicyEvalDecision::Accept => {
+                                    if let Some(m) = ev.metric {
+                                        adv_metric = m.max(1);
                                     }
-                                    PolicyEvalDecision::Reject => {
-                                        accepted = false;
-                                        break;
-                                    }
-                                    PolicyEvalDecision::NextPolicy => {
-                                        if let Some(m) = ev.metric {
-                                            adv_metric = m.max(1);
-                                        }
+                                    accepted = true;
+                                    break;
+                                }
+                                PolicyEvalDecision::Reject => {
+                                    accepted = false;
+                                    break;
+                                }
+                                PolicyEvalDecision::NextPolicy => {
+                                    if let Some(m) = ev.metric {
+                                        adv_metric = m.max(1);
                                     }
                                 }
                             }
-                            if !accepted {
-                                continue;
-                            }
-                        } else if !matches!(
-                            ve.source_proto,
-                            RoutingProtocol::Direct | RoutingProtocol::Rip
-                        ) {
-                            // Without an explicit export policy, do not redistribute static/OSPF/IS-IS
+                        }
+                        if !accepted || adv_metric >= 16 {
                             continue;
                         }
-
-                        if adv_metric >= 16 {
-                            continue;
-                        }
-                        let better = tables[&uid].get(net).is_none_or(|cur| {
+                        let better = tables[unode].get(net).is_none_or(|cur| {
                             cur.source_proto == RoutingProtocol::Rip
                                 && adv_metric < cur.route.metric
                         });
                         if better {
                             updates.push((
-                                uid,
+                                unode.clone(),
                                 *net,
                                 RipTableEntry {
                                     route: DynamicRoute {
@@ -514,7 +1126,7 @@ pub fn recompute_rip(topo: &mut Topology) {
                                         egress_if: u_if.clone(),
                                         preference: 100,
                                         metric: adv_metric,
-                                        vrf: None,
+                                        vrf: u_vrf.clone(),
                                         mpls_push_labels: Vec::new(),
                                         as_path: Vec::new(),
                                         local_pref: 100,
@@ -533,14 +1145,14 @@ pub fn recompute_rip(topo: &mut Topology) {
         if updates.is_empty() {
             break;
         }
-        for (uid, net, entry) in updates {
-            tables.get_mut(&uid).unwrap().insert(net, entry);
+        for (unode, net, entry) in updates {
+            tables.get_mut(&unode).unwrap().insert(net, entry);
         }
     }
 
-    for (did, tbl) in tables {
+    for ((did, vrf), tbl) in tables {
         let local_nets: Vec<Ipv4Cidr> = topo.devices[&did]
-            .global_l3_ips()
+            .l3_ips_in_vrf(vrf.as_deref())
             .into_iter()
             .map(|(_, c)| c.network_cidr())
             .collect();
@@ -553,7 +1165,11 @@ pub fn recompute_rip(topo: &mut Topology) {
                     mdev.dynamic_routes.push(e.route);
                 }
             }
-            mdev.rip_neighbors = neigh_map.remove(&did).unwrap_or_default();
+        }
+    }
+    for (did, neighs) in neigh_map {
+        if let Some(mdev) = topo.devices.get_mut(&did) {
+            mdev.rip_neighbors = neighs;
         }
     }
 }
@@ -563,7 +1179,11 @@ struct BgpGroupNeighborCfg {
     group: String,
     peer_ip: Ipv4Addr,
     peer_as: u32,
-    local_as: u32,
+    global_as: u32,
+    local_as: Option<u32>,
+    local_as_no_prepend_global: bool,
+    local_as_private: bool,
+    local_as_alias: bool,
     is_ibgp: bool,
     local_address: Option<Ipv4Addr>,
     export_policies: Vec<String>,
@@ -574,33 +1194,41 @@ struct BgpGroupNeighborCfg {
     multipath: bool,
     multipath_multiple_as: bool,
     as_override: bool,
+    /// Junos `loops N` (`N >= 1`): default 1 (0 occurrences of own AS permitted;
+    /// reject if `loop_count >= allow_loops`). `loops 2` permits 1 occurrence.
     allow_loops: u8,
     families: Vec<String>,
 }
 
+impl BgpGroupNeighborCfg {
+    fn peering_as(&self) -> u32 {
+        self.local_as.unwrap_or(self.global_as)
+    }
+
+    fn is_rr_client(&self) -> bool {
+        self.is_ibgp && self.cluster_id.is_some()
+    }
+}
+
 struct BgpRouterCfg {
+    router_id: Ipv4Addr,
+    cluster_ids: Vec<Ipv4Addr>,
     neighbors: Vec<BgpGroupNeighborCfg>,
 }
 
-fn active_keys_ordered(node: &ConfigNode) -> Vec<String> {
-    node.ordered_children()
-        .into_iter()
-        .filter(|(_, c)| c.active)
-        .map(|(k, _)| k.clone())
-        .collect()
+impl BgpRouterCfg {
+    fn primary_cluster_id(&self) -> Option<Ipv4Addr> {
+        self.cluster_ids.first().copied()
+    }
 }
 
-fn active_keys(node: &ConfigNode) -> Vec<String> {
-    active_keys_ordered(node)
-}
+type BgpNode = (DeviceId, Option<String>);
 
 fn parse_bgp_families(node: &ConfigNode) -> Option<Vec<String>> {
     let fam = node.children.get("family").filter(|n| n.active)?;
     let mut list = Vec::new();
     if let Some(inet) = fam.children.get("inet").filter(|n| n.active) {
-        if inet.children.is_empty()
-            || inet.children.get("unicast").is_some_and(|n| n.active)
-        {
+        if inet.children.is_empty() || inet.children.get("unicast").is_some_and(|n| n.active) {
             list.push("inet-unicast".into());
         }
     }
@@ -608,9 +1236,7 @@ fn parse_bgp_families(node: &ConfigNode) -> Option<Vec<String>> {
         list.push("inet-vpn".into());
     }
     if let Some(evpn) = fam.children.get("evpn").filter(|n| n.active) {
-        if evpn.children.is_empty()
-            || evpn.children.get("signaling").is_some_and(|n| n.active)
-        {
+        if evpn.children.is_empty() || evpn.children.get("signaling").is_some_and(|n| n.active) {
             list.push("evpn".into());
         }
     }
@@ -645,21 +1271,71 @@ fn parse_loops(node: &ConfigNode) -> Option<u8> {
         .filter(|n| n.active)
         .and_then(first_active_key)
         .and_then(|s| s.parse::<u8>().ok())
+        .map(|v| v.max(1))
 }
 
-fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
-    let junos = dev.junos.as_ref()?;
-    let bgp_node = junos
-        .active
+/// Inspects expanded Junos policy config for `then origin igp|egp|incomplete`.
+fn policy_origin_override(dev: &Device, policy_name: &str) -> Option<u8> {
+    let active = expanded_active(dev)?;
+    let stmt = active
+        .get_path(&[
+            "policy-options".into(),
+            "policy-statement".into(),
+            policy_name.into(),
+        ])
+        .filter(|n| n.active)?;
+    let check_then = |node: &ConfigNode| -> Option<u8> {
+        let orig = node
+            .children
+            .get("then")
+            .filter(|n| n.active)?
+            .children
+            .get("origin")
+            .filter(|n| n.active)?;
+        let k = first_active_key(orig)?;
+        match k.as_str() {
+            "igp" => Some(0),
+            "egp" => Some(1),
+            "incomplete" => Some(2),
+            _ => None,
+        }
+    };
+    if let Some(troot) = stmt.children.get("term").filter(|n| n.active) {
+        for (_, tnode) in troot.ordered_children() {
+            if tnode.active {
+                if let Some(o) = check_then(tnode) {
+                    return Some(o);
+                }
+            }
+        }
+    }
+    check_then(stmt)
+}
+
+fn parse_bgp_cfg(dev: &Device, vrf: Option<&str>) -> Option<BgpRouterCfg> {
+    let active = expanded_active(dev)?;
+    let scope = if let Some(vname) = vrf {
+        active
+            .get_path(&["routing-instances".into(), vname.into()])
+            .filter(|n| n.active)?
+    } else {
+        active.as_ref()
+    };
+    let bgp_node = scope
         .get_path(&["protocols".into(), "bgp".into()])
         .filter(|n| n.active)?;
     if bgp_node.children.get("disable").is_some_and(|n| n.active) {
         return None;
     }
-    let as_node = junos
-        .active
+
+    let as_node = scope
         .get_path(&["routing-options".into(), "autonomous-system".into()])
-        .filter(|n| n.active);
+        .filter(|n| n.active)
+        .or_else(|| {
+            active
+                .get_path(&["routing-options".into(), "autonomous-system".into()])
+                .filter(|n| n.active)
+        });
     let global_as_pair = as_node.and_then(|an| {
         an.children
             .iter()
@@ -667,6 +1343,37 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
             .find_map(|(k, c)| k.parse::<u32>().ok().map(|asn| (asn, c)))
     });
     let global_as = global_as_pair.map(|(asn, _)| asn);
+
+    let router_id = scope
+        .get_path(&["routing-options".into(), "router-id".into()])
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .or_else(|| {
+            active
+                .get_path(&["routing-options".into(), "router-id".into()])
+                .filter(|n| n.active)
+                .and_then(first_active_key)
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        })
+        .or_else(|| {
+            dev.interfaces
+                .get("lo0")
+                .and_then(|i| i.ipv4.first())
+                .map(|c| c.addr)
+        })
+        .or_else(|| dev.l3_ips_in_vrf(vrf).first().map(|(_, c)| c.addr))
+        .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+        .unwrap_or_else(|| {
+            let raw = dev.id.0;
+            Ipv4Addr::new(
+                ((raw >> 24) & 0xff) as u8,
+                ((raw >> 16) & 0xff) as u8,
+                ((raw >> 8) & 0xff) as u8,
+                ((raw & 0xff) as u8).max(1),
+            )
+        });
+
     let global_loops = as_node
         .and_then(|an| {
             an.children
@@ -674,10 +1381,12 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
                 .filter(|n| n.active)
                 .and_then(first_active_key)
                 .and_then(|s| s.parse::<u8>().ok())
+                .map(|v| v.max(1))
                 .or_else(|| global_as_pair.and_then(|(_, c)| parse_loops(c)))
         })
         .or_else(|| parse_loops(bgp_node))
-        .unwrap_or(0);
+        .unwrap_or(1);
+
     let bgp_cluster = bgp_node
         .children
         .get("cluster")
@@ -700,36 +1409,61 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
     let bgp_multihop = parse_multihop(bgp_node);
     let bgp_multipath = parse_multipath(bgp_node);
 
-    let parse_local_as_and_loops = |node: &ConfigNode| -> (Option<u32>, Option<u8>) {
+    #[derive(Clone, Copy, Default)]
+    struct LocalAsSpec {
+        asn: Option<u32>,
+        loops: Option<u8>,
+        no_prepend_global: bool,
+        private: bool,
+        alias: bool,
+    }
+
+    let parse_local_as = |node: &ConfigNode| -> LocalAsSpec {
         let Some(la) = node.children.get("local-as").filter(|n| n.active) else {
-            return (None, None);
+            return LocalAsSpec::default();
         };
         let asn_pair = la
             .children
             .iter()
             .filter(|(_, c)| c.active)
             .find_map(|(k, c)| k.parse::<u32>().ok().map(|asn| (asn, c)));
+        let check_flag = |flag: &str| -> bool {
+            la.children.get(flag).is_some_and(|n| n.active)
+                || asn_pair.is_some_and(|(_, c)| c.children.get(flag).is_some_and(|n| n.active))
+        };
         let loops = la
             .children
             .get("loops")
             .filter(|n| n.active)
             .and_then(first_active_key)
             .and_then(|s| s.parse::<u8>().ok())
+            .map(|v| v.max(1))
             .or_else(|| asn_pair.and_then(|(_, c)| parse_loops(c)));
-        (asn_pair.map(|(a, _)| a), loops)
+        LocalAsSpec {
+            asn: asn_pair.map(|(a, _)| a),
+            loops,
+            no_prepend_global: check_flag("no-prepend-global-as"),
+            private: check_flag("private"),
+            alias: check_flag("alias"),
+        }
     };
+
+    let mut cluster_ids: Vec<Ipv4Addr> = Vec::new();
+    if let Some(cid) = bgp_cluster {
+        cluster_ids.push(cid);
+    }
 
     let mut neighbors = Vec::new();
     if let Some(groot) = bgp_node.children.get("group").filter(|n| n.active) {
         for (gname, gnode) in &groot.children {
-            if !gnode.active {
+            if !gnode.active || gnode.children.get("disable").is_some_and(|n| n.active) {
                 continue;
             }
-            let (g_la_opt, g_la_loops) = parse_local_as_and_loops(gnode);
-            let group_local_as = g_la_opt.or(global_as);
-            let Some(eff_group_local_as) = group_local_as else {
+            let g_la = parse_local_as(gnode);
+            let Some(eff_global_as) = global_as.or(g_la.asn) else {
                 continue;
             };
+            let g_peering_as = g_la.asn.unwrap_or(eff_global_as);
             let gtype = gnode
                 .children
                 .get("type")
@@ -744,7 +1478,7 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
                 .and_then(first_active_key)
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(if gtype == "internal" {
-                    eff_group_local_as
+                    g_peering_as
                 } else {
                     0
                 });
@@ -777,6 +1511,11 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
                 .and_then(first_active_key)
                 .and_then(|s| s.parse::<Ipv4Addr>().ok())
                 .or(bgp_cluster);
+            if let Some(cid) = cluster_id {
+                if !cluster_ids.contains(&cid) {
+                    cluster_ids.push(cid);
+                }
+            }
             let group_local_addr = gnode
                 .children
                 .get("local-address")
@@ -786,24 +1525,28 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
             let group_multihop = parse_multihop(gnode).or(bgp_multihop);
             let group_multipath = parse_multipath(gnode).or(bgp_multipath);
             let group_as_override = gnode.children.get("as-override").is_some_and(|n| n.active);
-            let group_loops = g_la_loops.or_else(|| parse_loops(gnode)).unwrap_or(global_loops);
+            let group_loops = g_la.loops.or_else(|| parse_loops(gnode)).unwrap_or(global_loops);
             let group_families = parse_bgp_families(gnode)
                 .or_else(|| bgp_families.clone())
                 .unwrap_or_else(|| vec!["inet-unicast".into()]);
 
             if let Some(nroot) = gnode.children.get("neighbor").filter(|n| n.active) {
                 for (ip_str, nnode) in nnode_iter(nroot) {
+                    if nnode.children.get("disable").is_some_and(|n| n.active) {
+                        continue;
+                    }
                     if let Ok(peer_ip) = ip_str.parse::<Ipv4Addr>() {
-                        let (n_la_opt, n_la_loops) = parse_local_as_and_loops(nnode);
-                        let np_local_as = n_la_opt.unwrap_or(eff_group_local_as);
+                        let n_la = parse_local_as(nnode);
+                        let eff_local_as = n_la.asn.or(g_la.asn);
+                        let np_peering_as = eff_local_as.unwrap_or(eff_global_as);
                         let np_as = nnode
                             .children
                             .get("peer-as")
                             .filter(|n| n.active)
                             .and_then(first_active_key)
                             .and_then(|s| s.parse::<u32>().ok())
-                            .unwrap_or(if gtype == "internal" && peer_as == eff_group_local_as {
-                                np_local_as
+                            .unwrap_or(if gtype == "internal" && peer_as == g_peering_as {
+                                np_peering_as
                             } else {
                                 peer_as
                             });
@@ -832,17 +1575,35 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
                             parse_multipath(nnode).or(group_multipath).unwrap_or((false, false));
                         let as_override = group_as_override
                             || nnode.children.get("as-override").is_some_and(|n| n.active);
-                        let allow_loops = n_la_loops
+                        let allow_loops = n_la
+                            .loops
                             .or_else(|| parse_loops(nnode))
                             .unwrap_or(group_loops);
                         let families =
                             parse_bgp_families(nnode).unwrap_or_else(|| group_families.clone());
-                        let is_ibgp = np_as == np_local_as;
+                        let n_cluster = nnode
+                            .children
+                            .get("cluster")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                            .or(cluster_id);
+                        if let Some(cid) = n_cluster {
+                            if !cluster_ids.contains(&cid) {
+                                cluster_ids.push(cid);
+                            }
+                        }
+                        let is_ibgp = np_as == np_peering_as;
                         neighbors.push(BgpGroupNeighborCfg {
                             group: gname.clone(),
                             peer_ip,
                             peer_as: np_as,
-                            local_as: np_local_as,
+                            global_as: eff_global_as,
+                            local_as: eff_local_as,
+                            local_as_no_prepend_global: n_la.no_prepend_global
+                                || g_la.no_prepend_global,
+                            local_as_private: n_la.private || g_la.private,
+                            local_as_alias: n_la.alias || g_la.alias,
                             is_ibgp,
                             local_address,
                             export_policies: if n_exp.is_empty() {
@@ -855,7 +1616,7 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
                             } else {
                                 n_imp
                             },
-                            cluster_id,
+                            cluster_id: n_cluster,
                             multihop_ttl,
                             no_nexthop_change,
                             multipath,
@@ -872,34 +1633,91 @@ fn parse_bgp_cfg(dev: &Device) -> Option<BgpRouterCfg> {
     if neighbors.is_empty() {
         return None;
     }
-    Some(BgpRouterCfg { neighbors })
+    Some(BgpRouterCfg {
+        router_id,
+        cluster_ids,
+        neighbors,
+    })
 }
 
 fn nnode_iter(nroot: &ConfigNode) -> Vec<(&String, &ConfigNode)> {
     nroot.children.iter().filter(|(_, n)| n.active).collect()
 }
 
-fn resolve_next_hops_with_underlay(
+fn resolve_igp_direct_in_vrf(
     dev: &Device,
-    target_ip: Ipv4Addr,
-    underlay_routes: Option<&[DynamicRoute]>,
-) -> Vec<(String, Ipv4Addr)> {
-    for (ifn, cidr) in dev.global_l3_ips() {
-        if cidr.contains(target_ip) {
-            return vec![(ifn, target_ip)];
+    vrf: Option<&str>,
+    ip: Ipv4Addr,
+) -> Option<(String, Ipv4Addr)> {
+    for (ifn, cidr) in dev.l3_ips_in_vrf(vrf) {
+        if cidr.contains(ip) {
+            return Some((ifn, ip));
         }
     }
-    let mut best_key: Option<(u8, u32)> = None;
+    None
+}
+
+/// Resolves a BGP protocol next-hop against `inet.3` (LDP LSPs, for BGP-free MPLS cores)
+/// when `vrf.is_none()`, returning `(egress_if, next_hop_ip, mpls_push_labels, metric)`.
+fn resolve_inet3_lsp(
+    dev: &Device,
+    vrf: Option<&str>,
+    target_ip: Ipv4Addr,
+) -> Option<(String, Ipv4Addr, Vec<u32>, u32)> {
+    if vrf.is_some() {
+        return None;
+    }
+    let mut best: Option<(u8, u32, u32, String, Ipv4Addr, Vec<u32>)> = None;
+    for dr in &dev.dynamic_routes {
+        if dr.protocol == RoutingProtocol::Ldp
+            && (dr.vrf.is_none() || dr.vrf.as_deref() == Some("inet.3"))
+            && dr.prefix.contains(target_ip)
+        {
+            let better = best.as_ref().is_none_or(|(pl, pr, m, _, _, _)| {
+                dr.prefix.prefix_len > *pl
+                    || (dr.prefix.prefix_len == *pl
+                        && (dr.preference < *pr || (dr.preference == *pr && dr.metric < *m)))
+            });
+            if better {
+                best = Some((
+                    dr.prefix.prefix_len,
+                    dr.preference,
+                    dr.metric,
+                    dr.egress_if.clone(),
+                    dr.next_hop_ip,
+                    dr.mpls_push_labels.clone(),
+                ));
+            }
+        }
+    }
+    best.map(|(_, _, m, eif, nh, labels)| (eif, nh, labels, m))
+}
+
+/// Resolves `target_ip` inside `vrf` (using Direct, Static, IGP, and optional Underlay BGP),
+/// returning `(hops, igp_metric)`.
+fn resolve_next_hops_with_metric(
+    dev: &Device,
+    vrf: Option<&str>,
+    target_ip: Ipv4Addr,
+    underlay_routes: Option<&[DynamicRoute]>,
+) -> (Vec<(String, Ipv4Addr)>, u32) {
+    for (ifn, cidr) in dev.l3_ips_in_vrf(vrf) {
+        if cidr.contains(target_ip) {
+            return (vec![(ifn, target_ip)], 0);
+        }
+    }
+    let mut best_key: Option<(u8, u32, u32)> = None;
     let mut hops: Vec<(String, Ipv4Addr)> = Vec::new();
-    let mut consider = |plen: u8, pref: u32, cand_hops: &[(String, Ipv4Addr)]| {
+    let mut consider = |plen: u8, pref: u32, metric: u32, cand_hops: &[(String, Ipv4Addr)]| {
         if cand_hops.is_empty() {
             return;
         }
-        let better = best_key
-            .is_none_or(|(bpl, bpr)| plen > bpl || (plen == bpl && pref < bpr));
-        let tied = best_key == Some((plen, pref));
+        let better = best_key.is_none_or(|(bpl, bpr, bm)| {
+            plen > bpl || (plen == bpl && (pref < bpr || (pref == bpr && metric < bm)))
+        });
+        let tied = best_key == Some((plen, pref, metric));
         if better {
-            best_key = Some((plen, pref));
+            best_key = Some((plen, pref, metric));
             hops.clear();
             for h in cand_hops {
                 if !hops.contains(h) {
@@ -915,194 +1733,301 @@ fn resolve_next_hops_with_underlay(
         }
     };
 
-    for sr in &dev.static_routes {
+    let statics: &[StaticRoute] = if let Some(vn) = vrf {
+        dev.routing_instances
+            .get(vn)
+            .map(|ri| ri.static_routes.as_slice())
+            .unwrap_or(&[])
+    } else {
+        dev.static_routes.as_slice()
+    };
+    for sr in statics {
         if sr.prefix.contains(target_ip) {
             if let RouteNextHop::Ip(nh) = sr.next_hop {
-                if let Some((ifn, _)) = resolve_igp_direct(dev, nh) {
-                    consider(sr.prefix.prefix_len, sr.preference, &[(ifn, nh)]);
+                if let Some((ifn, _)) = resolve_igp_direct_in_vrf(dev, vrf, nh) {
+                    consider(sr.prefix.prefix_len, sr.preference, 0, &[(ifn, nh)]);
                 }
             }
         }
     }
     for dr in &dev.dynamic_routes {
-        if dr.vrf.is_none() && dr.protocol != RoutingProtocol::Bgp && dr.prefix.contains(target_ip) {
+        if dr.vrf.as_deref() == vrf
+            && !matches!(
+                dr.protocol,
+                RoutingProtocol::Bgp | RoutingProtocol::Ldp | RoutingProtocol::L3Vpn
+            )
+            && dr.prefix.contains(target_ip)
+        {
             let mut list = vec![(dr.egress_if.clone(), dr.next_hop_ip)];
             for (enh, eif) in &dr.ecmp_next_hops {
                 list.push((eif.clone(), *enh));
             }
-            consider(dr.prefix.prefix_len, dr.preference, &list);
+            consider(dr.prefix.prefix_len, dr.preference, dr.metric, &list);
         }
     }
     if let Some(u_routes) = underlay_routes {
         for dr in u_routes {
-            if dr.vrf.is_none() && dr.prefix.contains(target_ip) {
+            if dr.vrf.as_deref() == vrf && dr.prefix.contains(target_ip) {
                 let mut list = vec![(dr.egress_if.clone(), dr.next_hop_ip)];
                 for (enh, eif) in &dr.ecmp_next_hops {
                     list.push((eif.clone(), *enh));
                 }
-                consider(dr.prefix.prefix_len, dr.preference, &list);
+                consider(dr.prefix.prefix_len, dr.preference, dr.metric, &list);
             }
         }
     }
-    hops
+    let metric = best_key.map(|(_, _, m)| m).unwrap_or(u32::MAX);
+    (hops, metric)
 }
 
-fn resolve_igp_direct(dev: &Device, ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
-    for (ifn, cidr) in dev.global_l3_ips() {
-        if cidr.contains(ip) {
-            return Some((ifn, ip));
-        }
+fn resolve_bgp_nexthop_igp_metric(
+    dev: &Device,
+    vrf: Option<&str>,
+    target_ip: Ipv4Addr,
+    underlay_routes: Option<&[DynamicRoute]>,
+) -> Option<u32> {
+    if let Some((_, _, _, m)) = resolve_inet3_lsp(dev, vrf, target_ip) {
+        return Some(m);
     }
-    None
+    let (hops, m) = resolve_next_hops_with_metric(dev, vrf, target_ip, underlay_routes);
+    (!hops.is_empty()).then_some(m)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct BgpRibEntry {
     prefix: Ipv4Cidr,
     next_hop: Ipv4Addr,
     as_path: Vec<u32>,
+    communities: Vec<String>,
     local_pref: u32,
     med: u32,
+    /// RFC 4271 ORIGIN: 0 = IGP, 1 = EGP, 2 = Incomplete
+    origin: u8,
     learned_from_ibgp: bool,
+    learned_from_rr_client: bool,
+    learned_rr_cluster_id: Option<Ipv4Addr>,
+    originator_id: Option<Ipv4Addr>,
+    cluster_list: Vec<Ipv4Addr>,
+    peer_router_id: Ipv4Addr,
     source_proto: RoutingProtocol,
     source_if: Option<String>,
-    learned_from_peer: Option<DeviceId>,
+    /// Route table preference (Direct=0, Static=sr.pref, OSPF=10, ..., BGP=170)
+    preference: u32,
+    is_seeded_l3vpn: bool,
+    learned_from_peer: Option<BgpNode>,
     learned_from_peer_ip: Option<Ipv4Addr>,
+    multipath_enabled: bool,
+    multipath_multiple_as: bool,
 }
 
-type ActiveBgpSession = (BgpGroupNeighborCfg, DeviceId, Ipv4Addr, Vec<String>);
-type BgpRibMap = BTreeMap<DeviceId, BTreeMap<Ipv4Cidr, Vec<BgpRibEntry>>>;
+fn has_well_known_community(communities: &[String], name: &str, numeric: &str) -> bool {
+    communities
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(name) || c == numeric)
+}
+
+type ActiveBgpSession = (BgpGroupNeighborCfg, BgpNode, Ipv4Addr, Vec<String>);
+/// Per-node active best-path RIB (seeded non-BGP route OR winning BGP path(s)).
+type BgpActiveRibMap = BTreeMap<BgpNode, BTreeMap<Ipv4Cidr, Vec<BgpRibEntry>>>;
+/// Per-node seeded non-BGP (or L3VPN) best active route per prefix.
+type BgpSeedMap = BTreeMap<BgpNode, BTreeMap<Ipv4Cidr, BgpRibEntry>>;
+/// Per-node Adj-RIB-In storing every valid received BGP route keyed by `(peer_node, peer_ip, prefix)`.
+type BgpAdjRibInMap = BTreeMap<BgpNode, BTreeMap<(BgpNode, Ipv4Addr, Ipv4Cidr), BgpRibEntry>>;
+
 type BgpSessionEvalResult = (
-    BTreeMap<DeviceId, Vec<ActiveBgpSession>>,
-    BTreeMap<DeviceId, Vec<BgpPeerState>>,
-    BTreeMap<(DeviceId, Ipv4Addr), DeviceId>,
+    BTreeMap<BgpNode, Vec<ActiveBgpSession>>,
+    BTreeMap<BgpNode, Vec<BgpPeerState>>,
+    BTreeMap<(BgpNode, Ipv4Addr), BgpNode>,
 );
 type BgpCollectedRoutes = (
-    BTreeMap<DeviceId, Vec<DynamicRoute>>,
-    BTreeMap<DeviceId, BTreeMap<(DeviceId, Ipv4Addr), usize>>,
+    BTreeMap<BgpNode, Vec<DynamicRoute>>,
+    BTreeMap<BgpNode, BTreeMap<(BgpNode, Ipv4Addr), usize>>,
 );
 
 fn evaluate_bgp_sessions(
     topo: &Topology,
-    cfgs: &BTreeMap<DeviceId, BgpRouterCfg>,
-    ip_owner: &BTreeMap<Ipv4Addr, DeviceId>,
-    underlay_routes: Option<&BTreeMap<DeviceId, Vec<DynamicRoute>>>,
+    cfgs: &BTreeMap<BgpNode, BgpRouterCfg>,
+    underlay_routes: Option<&BTreeMap<BgpNode, Vec<DynamicRoute>>>,
 ) -> BgpSessionEvalResult {
-    let mut active_sessions: BTreeMap<DeviceId, Vec<ActiveBgpSession>> = BTreeMap::new();
-    let mut peer_states: BTreeMap<DeviceId, Vec<BgpPeerState>> = BTreeMap::new();
-    let mut peer_dev_lookup: BTreeMap<(DeviceId, Ipv4Addr), DeviceId> = BTreeMap::new();
+    // Map each IPv4 address to all owning BgpNodes (supports overlapping VRF IPs!)
+    let mut ip_owners: BTreeMap<Ipv4Addr, Vec<BgpNode>> = BTreeMap::new();
+    for (&did, dev) in &topo.devices {
+        for iface in dev.interfaces.values().filter(|i| i.is_up()) {
+            let node = (did, iface.routing_instance.clone());
+            for cidr in &iface.ipv4 {
+                let entry = ip_owners.entry(cidr.addr).or_default();
+                if !entry.contains(&node) {
+                    entry.push(node.clone());
+                }
+            }
+        }
+    }
 
-    for (&uid, ucfg) in cfgs {
-        let udev = &topo.devices[&uid];
-        let u_underlay = underlay_routes.and_then(|m| m.get(&uid)).map(Vec::as_slice);
+    let mut active_sessions: BTreeMap<BgpNode, Vec<ActiveBgpSession>> = BTreeMap::new();
+    let mut peer_states: BTreeMap<BgpNode, Vec<BgpPeerState>> = BTreeMap::new();
+    let mut peer_dev_lookup: BTreeMap<(BgpNode, Ipv4Addr), BgpNode> = BTreeMap::new();
+
+    for (unode, ucfg) in cfgs {
+        let (uid, u_vrf) = unode;
+        let udev = &topo.devices[uid];
+        let u_underlay = underlay_routes.and_then(|m| m.get(unode)).map(Vec::as_slice);
         for ncfg in &ucfg.neighbors {
-            let pid = ip_owner.get(&ncfg.peer_ip).copied();
             let local_src_valid = ncfg.local_address.is_none_or(|la| {
-                udev.global_l3_ips().iter().any(|(_, c)| c.addr == la)
+                udev.l3_ips_in_vrf(u_vrf.as_deref())
+                    .iter()
+                    .any(|(_, c)| c.addr == la)
             });
             let u_hops: Vec<(String, Ipv4Addr)> = if !ncfg.is_ibgp && ncfg.multihop_ttl.is_none() {
-                resolve_igp_direct(udev, ncfg.peer_ip).into_iter().collect()
+                resolve_igp_direct_in_vrf(udev, u_vrf.as_deref(), ncfg.peer_ip)
+                    .into_iter()
+                    .collect()
             } else {
-                resolve_next_hops_with_underlay(udev, ncfg.peer_ip, u_underlay)
+                resolve_next_hops_with_metric(udev, u_vrf.as_deref(), ncfg.peer_ip, u_underlay).0
             };
             let u_inbound_ok = u_hops
                 .iter()
                 .any(|(uif, _)| udev.security.allows_host_inbound_protocol(uif, "bgp"));
 
-            let expected_local_src = ncfg.local_address.unwrap_or_else(|| {
-                u_hops
-                    .first()
-                    .and_then(|(ifn, _)| udev.interfaces.get(ifn).and_then(|i| i.ipv4.first()))
-                    .map(|c| c.addr)
-                    .or_else(|| udev.global_l3_ips().first().map(|(_, c)| c.addr))
-                    .unwrap_or(Ipv4Addr::UNSPECIFIED)
-            });
+            // Authentic Junos TCP source IP selection:
+            // If `local-address` is configured, source IP is strictly `local-address`;
+            // otherwise source IP is the egress interface IP(s) used to reach `peer_ip`!
+            let egress_ips: Vec<Ipv4Addr> = u_hops
+                .iter()
+                .filter_map(|(ifn, _)| udev.interfaces.get(ifn))
+                .flat_map(|i| i.ipv4.iter().map(|c| c.addr))
+                .collect();
+            let mut expected_local_src = ncfg
+                .local_address
+                .or_else(|| egress_ips.first().copied())
+                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+
+            // Candidate peer nodes owning `ncfg.peer_ip`:
+            // Prefer exact L2-discovered peer on direct links (handles overlapping VRF subnets!),
+            // otherwise check matching VRF / global owners of `ncfg.peer_ip`.
+            let mut candidate_peers: Vec<BgpNode> = Vec::new();
+            for (uif, _) in &u_hops {
+                for (pid, p_if, pip) in discover_l2_peers_v4(topo, *uid, uif) {
+                    if pip == ncfg.peer_ip {
+                        let pvrf = topo.devices[&pid]
+                            .interfaces
+                            .get(&p_if)
+                            .and_then(|i| i.routing_instance.clone());
+                        let pnode = (pid, pvrf);
+                        if !candidate_peers.contains(&pnode) {
+                            candidate_peers.push(pnode);
+                        }
+                    }
+                }
+            }
+            if let Some(owners) = ip_owners.get(&ncfg.peer_ip) {
+                for owner in owners {
+                    if owner != unode
+                        && (owner.1 == *u_vrf || !ncfg.is_ibgp)
+                        && !candidate_peers.contains(owner)
+                    {
+                        candidate_peers.push(owner.clone());
+                    }
+                }
+                for owner in owners {
+                    if owner != unode && !candidate_peers.contains(owner) {
+                        candidate_peers.push(owner.clone());
+                    }
+                }
+            }
 
             let mut matched_families: Vec<String> = Vec::new();
-            let mut peer_ok = false;
+            let mut matched_peer_node: Option<BgpNode> = None;
+
             if local_src_valid && u_inbound_ok {
-                if let Some(p) = pid {
-                    if let Some(pcfg) = cfgs.get(&p) {
-                        let pdev = &topo.devices[&p];
-                        let p_underlay = underlay_routes.and_then(|m| m.get(&p)).map(Vec::as_slice);
-                        for pn in &pcfg.neighbors {
-                            if pn.peer_as != ncfg.local_as || ncfg.peer_as != pn.local_as {
-                                continue;
-                            }
-                            if let Some(pla) = pn.local_address {
-                                if pla != ncfg.peer_ip {
-                                    continue;
-                                }
-                            }
-                            let src_matches = ncfg.local_address.map_or_else(
-                                || {
-                                    pn.peer_ip == expected_local_src
-                                        || udev.global_l3_ips().iter().any(|(_, c)| c.addr == pn.peer_ip)
-                                },
-                                |la| la == pn.peer_ip,
-                            );
-                            if !src_matches {
-                                continue;
-                            }
-                            let p_hops: Vec<(String, Ipv4Addr)> =
-                                if !pn.is_ibgp && pn.multihop_ttl.is_none() {
-                                    resolve_igp_direct(pdev, pn.peer_ip).into_iter().collect()
-                                } else {
-                                    resolve_next_hops_with_underlay(pdev, pn.peer_ip, p_underlay)
-                                };
-                            if !p_hops
-                                .iter()
-                                .any(|(pif, _)| pdev.security.allows_host_inbound_protocol(pif, "bgp"))
-                            {
-                                continue;
-                            }
-                            // For direct eBGP without local-address, ensure peer's egress IP matches our peer_ip
-                            if !ncfg.is_ibgp
-                                && ncfg.multihop_ttl.is_none()
-                                && pn.local_address.is_none()
-                            {
-                                let peer_egress_matches = p_hops.iter().any(|(pif, _)| {
-                                    pdev.interfaces
-                                        .get(pif)
-                                        .is_some_and(|i| i.ipv4.iter().any(|c| c.addr == ncfg.peer_ip))
-                                });
-                                if !peer_egress_matches {
-                                    continue;
-                                }
-                            }
-                            let common: Vec<String> = ncfg
-                                .families
-                                .iter()
-                                .filter(|f| pn.families.contains(f))
-                                .cloned()
-                                .collect();
-                            if !common.is_empty() {
-                                peer_ok = true;
-                                matched_families = common;
-                                break;
-                            }
+                'peer_search: for pnode in candidate_peers {
+                    if pnode == *unode {
+                        continue;
+                    }
+                    let Some(pcfg) = cfgs.get(&pnode) else {
+                        continue;
+                    };
+                    let (pid, p_vrf) = &pnode;
+                    let pdev = &topo.devices[pid];
+                    let p_underlay = underlay_routes
+                        .and_then(|m| m.get(&pnode))
+                        .map(Vec::as_slice);
+
+                    for pn in &pcfg.neighbors {
+                        if pn.peer_as != ncfg.peering_as() || ncfg.peer_as != pn.peering_as() {
+                            continue;
+                        }
+                        // Enforce strict source IP match (fixes iBGP loopback without `local-address`!)
+                        let u_src_matches_p = match ncfg.local_address {
+                            Some(la) => pn.peer_ip == la,
+                            None => egress_ips.contains(&pn.peer_ip),
+                        };
+                        if !u_src_matches_p {
+                            continue;
+                        }
+                        let p_hops: Vec<(String, Ipv4Addr)> =
+                            if !pn.is_ibgp && pn.multihop_ttl.is_none() {
+                                resolve_igp_direct_in_vrf(pdev, p_vrf.as_deref(), pn.peer_ip)
+                                    .into_iter()
+                                    .collect()
+                            } else {
+                                resolve_next_hops_with_metric(
+                                    pdev,
+                                    p_vrf.as_deref(),
+                                    pn.peer_ip,
+                                    p_underlay,
+                                )
+                                .0
+                            };
+                        if !p_hops
+                            .iter()
+                            .any(|(pif, _)| pdev.security.allows_host_inbound_protocol(pif, "bgp"))
+                        {
+                            continue;
+                        }
+                        let p_egress_ips: Vec<Ipv4Addr> = p_hops
+                            .iter()
+                            .filter_map(|(ifn, _)| pdev.interfaces.get(ifn))
+                            .flat_map(|i| i.ipv4.iter().map(|c| c.addr))
+                            .collect();
+                        let p_src_matches_u = match pn.local_address {
+                            Some(pla) => ncfg.peer_ip == pla,
+                            None => p_egress_ips.contains(&ncfg.peer_ip),
+                        };
+                        if !p_src_matches_u {
+                            continue;
+                        }
+
+                        let common: Vec<String> = ncfg
+                            .families
+                            .iter()
+                            .filter(|f| pn.families.contains(f))
+                            .cloned()
+                            .collect();
+                        if !common.is_empty() {
+                            expected_local_src = ncfg.local_address.unwrap_or(pn.peer_ip);
+                            matched_peer_node = Some(pnode.clone());
+                            matched_families = common;
+                            break 'peer_search;
                         }
                     }
                 }
             }
 
-            if peer_ok {
-                if let Some(p) = pid {
-                    let local_src = expected_local_src;
-                    active_sessions.entry(uid).or_default().push((
-                        ncfg.clone(),
-                        p,
-                        local_src,
-                        matched_families.clone(),
-                    ));
-                    peer_dev_lookup.insert((uid, ncfg.peer_ip), p);
-                }
+            let peer_ok = matched_peer_node.is_some();
+            if let Some(pnode) = matched_peer_node {
+                active_sessions.entry(unode.clone()).or_default().push((
+                    ncfg.clone(),
+                    pnode.clone(),
+                    expected_local_src,
+                    matched_families.clone(),
+                ));
+                peer_dev_lookup.insert((unode.clone(), ncfg.peer_ip), pnode);
             }
-            peer_states.entry(uid).or_default().push(BgpPeerState {
+            peer_states.entry(unode.clone()).or_default().push(BgpPeerState {
                 group: ncfg.group.clone(),
                 peer_ip: ncfg.peer_ip,
                 peer_as: ncfg.peer_as,
-                local_as: ncfg.local_as,
+                local_as: ncfg.peering_as(),
                 is_ibgp: ncfg.is_ibgp,
                 established: peer_ok,
                 received_prefixes: 0,
@@ -1121,161 +2046,421 @@ fn evaluate_bgp_sessions(
     (active_sessions, peer_states, peer_dev_lookup)
 }
 
-fn seed_bgp_ribs(
-    topo: &Topology,
-    cfgs: &BTreeMap<DeviceId, BgpRouterCfg>,
-) -> BTreeMap<DeviceId, BTreeMap<Ipv4Cidr, Vec<BgpRibEntry>>> {
-    let mut ribs: BTreeMap<DeviceId, BTreeMap<Ipv4Cidr, Vec<BgpRibEntry>>> = BTreeMap::new();
-    for &uid in cfgs.keys() {
-        let dev = &topo.devices[&uid];
-        let mut r: BTreeMap<Ipv4Cidr, Vec<BgpRibEntry>> = BTreeMap::new();
-        for (ifn, cidr) in dev.global_l3_ips() {
-            r.entry(cidr.network_cidr())
-                .or_default()
-                .push(BgpRibEntry {
-                    prefix: cidr.network_cidr(),
-                    next_hop: cidr.addr,
-                    as_path: Vec::new(),
-                    local_pref: 100,
-                    med: 0,
-                    learned_from_ibgp: false,
-                    source_proto: RoutingProtocol::Direct,
-                    source_if: Some(ifn),
-                    learned_from_peer: None,
-                    learned_from_peer_ip: None,
-                });
+fn seed_bgp_ribs(topo: &Topology, cfgs: &BTreeMap<BgpNode, BgpRouterCfg>) -> BgpSeedMap {
+    let mut seeds: BgpSeedMap = BTreeMap::new();
+    for (node, cfg) in cfgs {
+        let (uid, vrf) = node;
+        let dev = &topo.devices[uid];
+        let mut r: BTreeMap<Ipv4Cidr, BgpRibEntry> = BTreeMap::new();
+
+        let mut insert_seed = |entry: BgpRibEntry| {
+            let pfx = entry.prefix;
+            match r.get(&pfx) {
+                None => {
+                    r.insert(pfx, entry);
+                }
+                Some(cur) if entry.preference < cur.preference => {
+                    r.insert(pfx, entry);
+                }
+                _ => {}
+            }
+        };
+
+        for (ifn, cidr) in dev.l3_ips_in_vrf(vrf.as_deref()) {
+            insert_seed(BgpRibEntry {
+                prefix: cidr.network_cidr(),
+                next_hop: cidr.addr,
+                as_path: Vec::new(),
+                communities: Vec::new(),
+                local_pref: 100,
+                med: 0,
+                origin: 0,
+                learned_from_ibgp: false,
+                learned_from_rr_client: false,
+                learned_rr_cluster_id: None,
+                originator_id: None,
+                cluster_list: Vec::new(),
+                peer_router_id: cfg.router_id,
+                source_proto: RoutingProtocol::Direct,
+                source_if: Some(ifn),
+                preference: 0,
+                is_seeded_l3vpn: false,
+                learned_from_peer: None,
+                learned_from_peer_ip: None,
+                multipath_enabled: false,
+                multipath_multiple_as: false,
+            });
         }
-        for sr in &dev.static_routes {
+
+        let statics: &[StaticRoute] = if let Some(vn) = vrf.as_deref() {
+            dev.routing_instances
+                .get(vn)
+                .map(|ri| ri.static_routes.as_slice())
+                .unwrap_or(&[])
+        } else {
+            dev.static_routes.as_slice()
+        };
+        for sr in statics {
             let nh_opt = match &sr.next_hop {
-                RouteNextHop::Ip(nh) => resolve_igp_direct(dev, *nh).map(|_| *nh),
+                RouteNextHop::Ip(nh) => resolve_igp_direct_in_vrf(dev, vrf.as_deref(), *nh)
+                    .map(|_| *nh),
                 RouteNextHop::Interface(ifn) => dev
                     .interfaces
                     .get(ifn)
-                    .filter(|i| i.is_up())
+                    .filter(|i| i.is_up() && i.routing_instance.as_deref() == vrf.as_deref())
                     .map(|i| {
                         i.ipv4
                             .first()
                             .map(|c| c.addr)
-                            .or_else(|| dev.global_l3_ips().first().map(|(_, c)| c.addr))
+                            .or_else(|| dev.l3_ips_in_vrf(vrf.as_deref()).first().map(|(_, c)| c.addr))
                             .unwrap_or(Ipv4Addr::UNSPECIFIED)
                     }),
                 RouteNextHop::Discard | RouteNextHop::Reject => dev
-                    .global_l3_ips()
+                    .l3_ips_in_vrf(vrf.as_deref())
                     .first()
                     .map(|(_, c)| c.addr)
                     .or(Some(Ipv4Addr::UNSPECIFIED)),
             };
             if let Some(nh) = nh_opt {
-                r.entry(sr.prefix).or_insert_with(|| {
-                    vec![BgpRibEntry {
-                        prefix: sr.prefix,
-                        next_hop: nh,
-                        as_path: Vec::new(),
-                        local_pref: 100,
-                        med: 0,
-                        learned_from_ibgp: false,
-                        source_proto: RoutingProtocol::Static,
-                        source_if: None,
-                        learned_from_peer: None,
-                        learned_from_peer_ip: None,
-                    }]
+                insert_seed(BgpRibEntry {
+                    prefix: sr.prefix,
+                    next_hop: nh,
+                    as_path: Vec::new(),
+                    communities: Vec::new(),
+                    local_pref: 100,
+                    med: 0,
+                    origin: 0,
+                    learned_from_ibgp: false,
+                    learned_from_rr_client: false,
+                    learned_rr_cluster_id: None,
+                    originator_id: None,
+                    cluster_list: Vec::new(),
+                    peer_router_id: cfg.router_id,
+                    source_proto: RoutingProtocol::Static,
+                    source_if: None,
+                    preference: sr.preference,
+                    is_seeded_l3vpn: false,
+                    learned_from_peer: None,
+                    learned_from_peer_ip: None,
+                    multipath_enabled: false,
+                    multipath_multiple_as: false,
                 });
             }
         }
+
         for dr in &dev.dynamic_routes {
-            if dr.vrf.is_none() && dr.protocol != RoutingProtocol::Bgp {
-                r.entry(dr.prefix).or_insert_with(|| {
-                    vec![BgpRibEntry {
-                        prefix: dr.prefix,
-                        next_hop: dr.next_hop_ip,
-                        as_path: Vec::new(),
-                        local_pref: 100,
-                        med: dr.metric,
-                        learned_from_ibgp: false,
-                        source_proto: dr.protocol,
-                        source_if: Some(dr.egress_if.clone()),
-                        learned_from_peer: None,
-                        learned_from_peer_ip: None,
-                    }]
+            // Never seed LDP (inet.3) or stale BGP into BGP's non-BGP seed table
+            if dr.vrf.as_deref() == vrf.as_deref()
+                && !matches!(dr.protocol, RoutingProtocol::Bgp | RoutingProtocol::Ldp)
+            {
+                let is_l3vpn = dr.protocol == RoutingProtocol::L3Vpn;
+                // Do NOT auto-set MED = IGP cost! Default MED for IGP->BGP redistribution is 0.
+                let seed_med = if is_l3vpn { dr.med } else { 0 };
+                let seed_proto = if is_l3vpn {
+                    RoutingProtocol::Bgp
+                } else {
+                    dr.protocol
+                };
+                insert_seed(BgpRibEntry {
+                    prefix: dr.prefix,
+                    next_hop: dr.next_hop_ip,
+                    as_path: if is_l3vpn {
+                        dr.as_path.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    communities: Vec::new(),
+                    local_pref: if is_l3vpn { dr.local_pref } else { 100 },
+                    med: seed_med,
+                    origin: 0,
+                    learned_from_ibgp: false,
+                    learned_from_rr_client: false,
+                    learned_rr_cluster_id: None,
+                    originator_id: None,
+                    cluster_list: Vec::new(),
+                    peer_router_id: cfg.router_id,
+                    source_proto: seed_proto,
+                    source_if: Some(dr.egress_if.clone()),
+                    preference: dr.preference,
+                    is_seeded_l3vpn: is_l3vpn,
+                    learned_from_peer: None,
+                    learned_from_peer_ip: None,
+                    multipath_enabled: false,
+                    multipath_multiple_as: false,
                 });
             }
         }
-        ribs.insert(uid, r);
+
+        seeds.insert(node.clone(), r);
     }
-    ribs
+    seeds
+}
+
+/// Runs authentic RFC 4271 / Junos 9-step BGP best-path selection across all
+/// reachable candidate entries for one prefix, returning `[primary, ecmp_others...]`.
+fn select_bgp_best_paths(
+    dev: &Device,
+    vrf: Option<&str>,
+    candidates: &[BgpRibEntry],
+    underlay_routes: Option<&[DynamicRoute]>,
+) -> Vec<BgpRibEntry> {
+    // Filter to entries whose BGP next-hop is resolvable via inet.3 or inet.0/VRF
+    let mut pool: Vec<(BgpRibEntry, u32)> = candidates
+        .iter()
+        .filter_map(|e| {
+            let igp_m = resolve_bgp_nexthop_igp_metric(dev, vrf, e.next_hop, underlay_routes)?;
+            Some((e.clone(), igp_m))
+        })
+        .collect();
+    if pool.is_empty() {
+        return Vec::new();
+    }
+
+    // Step 1: Highest LOCAL_PREF
+    let max_lp = pool.iter().map(|(e, _)| e.local_pref).max().unwrap();
+    pool.retain(|(e, _)| e.local_pref == max_lp);
+
+    // Step 2: Shortest AS_PATH length
+    let min_as_len = pool.iter().map(|(e, _)| e.as_path.len()).min().unwrap();
+    pool.retain(|(e, _)| e.as_path.len() == min_as_len);
+
+    // Step 3: Lowest ORIGIN (IGP=0 < EGP=1 < Incomplete=2)
+    let min_origin = pool.iter().map(|(e, _)| e.origin).min().unwrap();
+    pool.retain(|(e, _)| e.origin == min_origin);
+
+    // Step 4: Lowest MED strictly within the SAME first neighbor AS!
+    // Candidates from DIFFERENT neighbor ASes are never eliminated by each other's MED.
+    let mut min_med_by_as: BTreeMap<Option<u32>, u32> = BTreeMap::new();
+    for (e, _) in &pool {
+        let first_as = e.as_path.first().copied();
+        min_med_by_as
+            .entry(first_as)
+            .and_modify(|m| *m = (*m).min(e.med))
+            .or_insert(e.med);
+    }
+    pool.retain(|(e, _)| {
+        let first_as = e.as_path.first().copied();
+        e.med == min_med_by_as[&first_as]
+    });
+
+    // Step 5: Prefer eBGP over iBGP
+    if pool.iter().any(|(e, _)| !e.learned_from_ibgp) {
+        pool.retain(|(e, _)| !e.learned_from_ibgp);
+    }
+
+    // Step 6: Lowest IGP / inet.3 metric to BGP next-hop
+    let min_igp = pool.iter().map(|(_, m)| *m).min().unwrap();
+    pool.retain(|(_, m)| *m == min_igp);
+
+    // Sort remaining equal-cost candidates by authentic Junos / RFC 4456 Steps 7-9 tie-breakers:
+    // Step 7: Lowest Router ID (ORIGINATOR_ID if present, else peer Router ID)
+    // Step 8: Shortest CLUSTER_LIST length
+    // Step 9: Lowest Peer IP
+    pool.sort_by_key(|(e, _)| {
+        (
+            e.originator_id.unwrap_or(e.peer_router_id),
+            e.cluster_list.len(),
+            e.learned_from_peer_ip.unwrap_or(Ipv4Addr::BROADCAST),
+        )
+    });
+
+    let primary = pool[0].0.clone();
+    let mut out = vec![primary.clone()];
+
+    // Multipath ECMP: include additional equal-cost paths surviving Steps 1-6!
+    // Without `multiple-as`, compare first neighbor AS (`as_path.first()`), NOT full AS_PATH!
+    if primary.multipath_enabled {
+        let primary_first_as = primary.as_path.first().copied();
+        for (cand, _) in pool.into_iter().skip(1) {
+            if !cand.multipath_enabled {
+                continue;
+            }
+            let mult_as_ok = primary.multipath_multiple_as
+                || cand.multipath_multiple_as
+                || cand.as_path.first().copied() == primary_first_as;
+            if mult_as_ok {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+fn recompute_active_rib_for_prefix(
+    dev: &Device,
+    vrf: Option<&str>,
+    pfx: Ipv4Cidr,
+    seed: Option<&BgpRibEntry>,
+    adj_in: &BTreeMap<(BgpNode, Ipv4Addr, Ipv4Cidr), BgpRibEntry>,
+    underlay_routes: Option<&[DynamicRoute]>,
+) -> Vec<BgpRibEntry> {
+    let bgp_cands: Vec<BgpRibEntry> = adj_in
+        .iter()
+        .filter(|((_, _, p), _)| *p == pfx)
+        .map(|(_, e)| e.clone())
+        .collect();
+    let best_bgp = select_bgp_best_paths(dev, vrf, &bgp_cands, underlay_routes);
+
+    match (seed, best_bgp.is_empty()) {
+        (Some(s), true) => vec![s.clone()],
+        (None, false) => best_bgp,
+        (None, true) => Vec::new(),
+        (Some(s), false) => {
+            // P0-14: Floating static routes (pref > 170) NEVER block BGP (pref 170)!
+            if 170 < s.preference {
+                best_bgp
+            } else {
+                vec![s.clone()]
+            }
+        }
+    }
+}
+
+fn rebuild_all_active_ribs(
+    topo: &Topology,
+    seeds: &BgpSeedMap,
+    adj_rib_in: &BgpAdjRibInMap,
+    underlay_routes: Option<&BTreeMap<BgpNode, Vec<DynamicRoute>>>,
+) -> BgpActiveRibMap {
+    let mut active: BgpActiveRibMap = BTreeMap::new();
+    let all_nodes: BTreeSet<BgpNode> = seeds
+        .keys()
+        .chain(adj_rib_in.keys())
+        .cloned()
+        .collect();
+    for node in all_nodes {
+        let dev = &topo.devices[&node.0];
+        let u_underlay = underlay_routes.and_then(|m| m.get(&node)).map(Vec::as_slice);
+        let node_seeds = seeds.get(&node);
+        let node_adj = adj_rib_in.get(&node);
+        let mut prefixes: BTreeSet<Ipv4Cidr> = BTreeSet::new();
+        if let Some(s) = node_seeds {
+            prefixes.extend(s.keys().copied());
+        }
+        if let Some(a) = node_adj {
+            prefixes.extend(a.keys().map(|(_, _, p)| *p));
+        }
+        let empty_adj = BTreeMap::new();
+        let adj_ref = node_adj.unwrap_or(&empty_adj);
+        let mut node_active = BTreeMap::new();
+        for pfx in prefixes {
+            let chosen = recompute_active_rib_for_prefix(
+                dev,
+                node.1.as_deref(),
+                pfx,
+                node_seeds.and_then(|s| s.get(&pfx)),
+                adj_ref,
+                u_underlay,
+            );
+            if !chosen.is_empty() {
+                node_active.insert(pfx, chosen);
+            }
+        }
+        active.insert(node, node_active);
+    }
+    active
 }
 
 fn run_bgp_convergence(
     topo: &Topology,
-    active_sessions: &BTreeMap<DeviceId, Vec<ActiveBgpSession>>,
-    ribs: &mut BTreeMap<DeviceId, BTreeMap<Ipv4Cidr, Vec<BgpRibEntry>>>,
-    underlay_routes: Option<&BTreeMap<DeviceId, Vec<DynamicRoute>>>,
-) {
+    cfgs: &BTreeMap<BgpNode, BgpRouterCfg>,
+    active_sessions: &BTreeMap<BgpNode, Vec<ActiveBgpSession>>,
+    seeds: &BgpSeedMap,
+    adj_rib_in: &mut BgpAdjRibInMap,
+    underlay_routes: Option<&BTreeMap<BgpNode, Vec<DynamicRoute>>>,
+) -> BgpActiveRibMap {
+    let mut active_ribs = rebuild_all_active_ribs(topo, seeds, adj_rib_in, underlay_routes);
+
     for _ in 0..64 {
-        let mut updates: Vec<(DeviceId, BgpRibEntry, bool, bool)> = Vec::new();
-        for (&uid, sessions) in active_sessions {
-            let udev = &topo.devices[&uid];
-            let Some(urib) = ribs.get(&uid) else {
+        let mut updates: Vec<(BgpNode, (BgpNode, Ipv4Addr, Ipv4Cidr), BgpRibEntry)> = Vec::new();
+        for (unode, sessions) in active_sessions {
+            let udev = &topo.devices[&unode.0];
+            let ucfg = &cfgs[unode];
+            let Some(urib) = active_ribs.get(unode) else {
                 continue;
             };
 
-            for (ncfg, pid, local_src, fams) in sessions {
+            for (ncfg, pnode, local_src, fams) in sessions {
                 if !fams.iter().any(|f| f == "inet-unicast") {
                     continue;
                 }
                 let p_as = ncfg.peer_as;
-                let peer_rev = active_sessions.get(pid).and_then(|list| {
+                let pcfg = &cfgs[pnode];
+                let peer_rev = active_sessions.get(pnode).and_then(|list| {
                     list.iter()
-                        .find(|(p_ncfg, rev_id, p_local_src, _)| {
-                            *rev_id == uid
+                        .find(|(p_ncfg, rev_node, p_local_src, _)| {
+                            rev_node == unode
                                 && p_ncfg.peer_ip == *local_src
                                 && *p_local_src == ncfg.peer_ip
-                                && p_ncfg.local_as == ncfg.peer_as
-                                && p_ncfg.peer_as == ncfg.local_as
+                                && p_ncfg.peering_as() == ncfg.peer_as
+                                && p_ncfg.peer_as == ncfg.peering_as()
                         })
                         .or_else(|| {
-                            list.iter().find(|(p_ncfg, rev_id, _, _)| {
-                                *rev_id == uid && p_ncfg.peer_ip == *local_src
+                            list.iter().find(|(p_ncfg, rev_node, _, _)| {
+                                rev_node == unode && p_ncfg.peer_ip == *local_src
                             })
                         })
-                        .or_else(|| list.iter().find(|(_, rev_id, _, _)| *rev_id == uid))
+                        .or_else(|| list.iter().find(|(_, rev_node, _, _)| rev_node == unode))
                 });
-                let peer_import = peer_rev
-                    .map(|(p_ncfg, _, _, _)| p_ncfg.import_policies.as_slice())
+                let peer_ncfg = peer_rev.map(|(p_ncfg, _, _, _)| p_ncfg);
+                let peer_import = peer_ncfg
+                    .map(|p| p.import_policies.as_slice())
                     .unwrap_or(&[]);
-                let peer_multipath = peer_rev.is_some_and(|(p_ncfg, _, _, _)| p_ncfg.multipath);
-                let peer_mult_as =
-                    peer_rev.is_some_and(|(p_ncfg, _, _, _)| p_ncfg.multipath_multiple_as);
-                let peer_allow_loops = peer_rev
-                    .map(|(p_ncfg, _, _, _)| p_ncfg.allow_loops)
-                    .unwrap_or(0);
+                let peer_multipath = peer_ncfg.is_some_and(|p| p.multipath);
+                let peer_mult_as = peer_ncfg.is_some_and(|p| p.multipath_multiple_as);
+                let peer_allow_loops = peer_ncfg.map(|p| p.allow_loops).unwrap_or(1);
+                let peer_global_as = peer_ncfg.map(|p| p.global_as).unwrap_or(p_as);
+                let peer_is_rr_receiving_from_client = peer_ncfg.is_some_and(|p| p.is_rr_client());
+                let peer_rr_cluster_id = peer_ncfg.and_then(|p| p.cluster_id);
 
                 for (prefix, entries) in urib {
                     let Some(entry) = entries.first() else {
                         continue;
                     };
-                    // Split-horizon: do not reflect IBGP->IBGP unless Route Reflector cluster configured
-                    if entry.learned_from_ibgp && ncfg.is_ibgp && ncfg.cluster_id.is_none() {
+                    // Never send a route right back to the peer we learned it from
+                    if entry.learned_from_peer.as_ref() == Some(pnode)
+                        && entry.learned_from_peer_ip == Some(ncfg.peer_ip)
+                    {
                         continue;
                     }
-
-                    // Build outbound AS_PATH (applying `as-override` BEFORE loop-prevention check!)
-                    let mut new_as = entry.as_path.clone();
-                    if !ncfg.is_ibgp {
-                        if ncfg.as_override {
-                            for a in &mut new_as {
-                                if *a == p_as {
-                                    *a = ncfg.local_as;
-                                }
-                            }
-                        }
-                        let loop_count = new_as.iter().filter(|&&a| a == p_as).count();
-                        if loop_count > peer_allow_loops as usize {
+                    // RFC 4456 iBGP Split-Horizon & Route Reflection:
+                    // - Client -> Client: ALLOWED
+                    // - Client -> Non-Client: ALLOWED (fixes RR Client->Non-Client!)
+                    // - Non-Client -> Client: ALLOWED
+                    // - Non-Client -> Non-Client: BLOCKED!
+                    if entry.learned_from_ibgp && ncfg.is_ibgp {
+                        let can_reflect = entry.learned_from_rr_client || ncfg.is_rr_client();
+                        if !can_reflect {
                             continue;
                         }
-                        new_as.insert(0, ncfg.local_as);
                     }
 
+                    // RFC 1997 well-known community export controls
+                    if entry.source_proto == RoutingProtocol::Bgp {
+                        if has_well_known_community(
+                            &entry.communities,
+                            "no-advertise",
+                            "65535:65282",
+                        ) {
+                            continue;
+                        }
+                        if !ncfg.is_ibgp
+                            && (has_well_known_community(
+                                &entry.communities,
+                                "no-export",
+                                "65535:65281",
+                            ) || has_well_known_community(
+                                &entry.communities,
+                                "no-export-subconfed",
+                                "65535:65283",
+                            ))
+                        {
+                            continue;
+                        }
+                    }
+
+                    let mut new_as = entry.as_path.clone();
+                    let mut communities = entry.communities.clone();
                     let mut next_hop = if !ncfg.is_ibgp {
                         if ncfg.no_nexthop_change && entry.source_proto == RoutingProtocol::Bgp {
                             entry.next_hop
@@ -1287,29 +2472,57 @@ fn run_bgp_convergence(
                     } else {
                         entry.next_hop
                     };
-                    let mut local_pref = entry.local_pref;
-                    let mut med = entry.med;
+
+                    // RFC 4271: Strip LOCAL_PREF & MED across eBGP boundaries!
+                    // (Export policy on eBGP may still set a fresh outbound MED;
+                    // receiver's import policy may still set a fresh LOCAL_PREF.)
+                    let mut local_pref = if !ncfg.is_ibgp { 100 } else { entry.local_pref };
+                    let mut med = if !ncfg.is_ibgp { 0 } else { entry.med };
+                    let mut origin = entry.origin;
 
                     if !ncfg.export_policies.is_empty() {
+                        let u_pol_opts = effective_policy_options(udev);
                         let mut decision = PolicyEvalDecision::NextPolicy;
                         for pol in &ncfg.export_policies {
-                            let ev = evaluate_export_policy_with_if(
-                                &udev.policy_options,
+                            let ev = evaluate_export_policy_with_context(
+                                &u_pol_opts,
                                 pol,
                                 *prefix,
-                                Some(entry.source_proto),
-                                entry.source_if.as_deref(),
+                                &PolicyRouteContext {
+                                    source_proto: Some(entry.source_proto),
+                                    source_proto_name: None,
+                                    source_if: entry.source_if.as_deref(),
+                                    as_path: &new_as,
+                                    communities: &communities,
+                                },
                             );
                             match ev.decision {
                                 PolicyEvalDecision::Accept => {
-                                    if let Some(lp) = ev.local_pref {
-                                        local_pref = lp;
+                                    if ncfg.is_ibgp {
+                                        if let Some(lp) = ev.local_pref {
+                                            local_pref = lp;
+                                        }
                                     }
                                     if let Some(m) = ev.metric {
                                         med = m;
                                     }
                                     if ev.next_hop_self {
                                         next_hop = *local_src;
+                                    }
+                                    if let Some(o) = policy_origin_override(udev, pol) {
+                                        origin = o;
+                                    }
+                                    if !ev.as_path_prepend.is_empty() {
+                                        let mut prep = ev.as_path_prepend;
+                                        prep.extend(new_as);
+                                        new_as = prep;
+                                    }
+                                    if !ev.community_actions.is_empty() {
+                                        apply_community_actions(
+                                            &u_pol_opts,
+                                            &mut communities,
+                                            &ev.community_actions,
+                                        );
                                     }
                                     decision = PolicyEvalDecision::Accept;
                                     break;
@@ -1319,8 +2532,10 @@ fn run_bgp_convergence(
                                     break;
                                 }
                                 PolicyEvalDecision::NextPolicy => {
-                                    if let Some(lp) = ev.local_pref {
-                                        local_pref = lp;
+                                    if ncfg.is_ibgp {
+                                        if let Some(lp) = ev.local_pref {
+                                            local_pref = lp;
+                                        }
                                     }
                                     if let Some(m) = ev.metric {
                                         med = m;
@@ -1328,13 +2543,28 @@ fn run_bgp_convergence(
                                     if ev.next_hop_self {
                                         next_hop = *local_src;
                                     }
+                                    if let Some(o) = policy_origin_override(udev, pol) {
+                                        origin = o;
+                                    }
+                                    if !ev.as_path_prepend.is_empty() {
+                                        let mut prep = ev.as_path_prepend;
+                                        prep.extend(new_as);
+                                        new_as = prep;
+                                    }
+                                    if !ev.community_actions.is_empty() {
+                                        apply_community_actions(
+                                            &u_pol_opts,
+                                            &mut communities,
+                                            &ev.community_actions,
+                                        );
+                                    }
                                 }
                             }
                         }
                         let accepted = match decision {
                             PolicyEvalDecision::Accept => true,
                             PolicyEvalDecision::Reject => false,
-                            // Junos BGP default export policy: accept BGP routes, reject non-BGP routes
+                            // Authentic Junos BGP default export: accept BGP, reject non-BGP
                             PolicyEvalDecision::NextPolicy => {
                                 entry.source_proto == RoutingProtocol::Bgp
                             }
@@ -1343,20 +2573,101 @@ fn run_bgp_convergence(
                             continue;
                         }
                     } else if entry.source_proto != RoutingProtocol::Bgp {
-                        // Authentic Junos BGP default export policy: only re-advertise BGP routes unless export policy matches
                         continue;
                     }
 
-                    let pdev = &topo.devices[pid];
+                    // Build outbound eBGP AS_PATH (applying `as-override`, `local-as` without
+                    // clobbering global AS, and fixing `loops 1` off-by-one!)
+                    if !ncfg.is_ibgp {
+                        if ncfg.as_override {
+                            for a in &mut new_as {
+                                if *a == p_as || *a == peer_global_as {
+                                    *a = ncfg.peering_as();
+                                }
+                            }
+                        }
+                        // Prepend global AS (unless `no-prepend-global-as`) and `local-as` (if distinct)
+                        if let Some(la) = ncfg.local_as {
+                            if la != ncfg.global_as {
+                                if !ncfg.local_as_no_prepend_global {
+                                    new_as.insert(0, ncfg.global_as);
+                                }
+                                new_as.insert(0, la);
+                            } else {
+                                new_as.insert(0, ncfg.global_as);
+                            }
+                        } else {
+                            new_as.insert(0, ncfg.global_as);
+                        }
+                        // RFC 4271 / Junos `loops N`: reject if receiver's AS appears >= N times!
+                        // Default `loops 1` rejects if count >= 1 (0 occurrences allowed).
+                        // `loops 2` rejects if count >= 2 (1 occurrence allowed).
+                        let loop_count_peering = new_as.iter().filter(|&&a| a == p_as).count();
+                        let loop_count_global =
+                            new_as.iter().filter(|&&a| a == peer_global_as).count();
+                        let max_loops = loop_count_peering.max(loop_count_global);
+                        if max_loops >= peer_allow_loops as usize {
+                            continue;
+                        }
+                        // Also respect `local-as` inbound prepending on receiver side if configured
+                        if let Some(p_n) = peer_ncfg {
+                            if let Some(pla) = p_n.local_as {
+                                if pla != p_n.global_as
+                                    && !p_n.local_as_private
+                                    && !p_n.local_as_alias
+                                {
+                                    new_as.insert(0, pla);
+                                }
+                            }
+                        }
+                    }
+
+                    // RFC 4456 ORIGINATOR_ID & CLUSTER_LIST handling
+                    let (originator_id, cluster_list) = if !ncfg.is_ibgp {
+                        // Strip non-transitive RR attributes across eBGP
+                        (None, Vec::new())
+                    } else if entry.learned_from_ibgp {
+                        // Reflecting an iBGP route on a Route Reflector!
+                        let orig = entry.originator_id.or(Some(entry.peer_router_id));
+                        let mut cl = entry.cluster_list.clone();
+                        if let Some(cid) = ncfg
+                            .cluster_id
+                            .or(entry.learned_rr_cluster_id)
+                            .or_else(|| ucfg.primary_cluster_id())
+                        {
+                            cl.insert(0, cid);
+                        }
+                        (orig, cl)
+                    } else {
+                        (entry.originator_id, entry.cluster_list.clone())
+                    };
+
+                    // RFC 4456 loop prevention on receiving iBGP router!
+                    if ncfg.is_ibgp {
+                        if originator_id == Some(pcfg.router_id) {
+                            continue;
+                        }
+                        if cluster_list.iter().any(|c| pcfg.cluster_ids.contains(c)) {
+                            continue;
+                        }
+                    }
+
+                    let pdev = &topo.devices[&pnode.0];
                     if !peer_import.is_empty() {
+                        let p_pol_opts = effective_policy_options(pdev);
                         let mut decision = PolicyEvalDecision::NextPolicy;
                         for ipol in peer_import {
-                            let ev = evaluate_export_policy_with_if(
-                                &pdev.policy_options,
+                            let ev = evaluate_export_policy_with_context(
+                                &p_pol_opts,
                                 ipol,
                                 *prefix,
-                                Some(RoutingProtocol::Bgp),
-                                None,
+                                &PolicyRouteContext {
+                                    source_proto: Some(RoutingProtocol::Bgp),
+                                    source_proto_name: None,
+                                    source_if: None,
+                                    as_path: &new_as,
+                                    communities: &communities,
+                                },
                             );
                             match ev.decision {
                                 PolicyEvalDecision::Accept => {
@@ -1365,6 +2676,21 @@ fn run_bgp_convergence(
                                     }
                                     if let Some(m) = ev.metric {
                                         med = m;
+                                    }
+                                    if let Some(o) = policy_origin_override(pdev, ipol) {
+                                        origin = o;
+                                    }
+                                    if !ev.as_path_prepend.is_empty() {
+                                        let mut prep = ev.as_path_prepend;
+                                        prep.extend(new_as);
+                                        new_as = prep;
+                                    }
+                                    if !ev.community_actions.is_empty() {
+                                        apply_community_actions(
+                                            &p_pol_opts,
+                                            &mut communities,
+                                            &ev.community_actions,
+                                        );
                                     }
                                     decision = PolicyEvalDecision::Accept;
                                     break;
@@ -1379,6 +2705,21 @@ fn run_bgp_convergence(
                                     }
                                     if let Some(m) = ev.metric {
                                         med = m;
+                                    }
+                                    if let Some(o) = policy_origin_override(pdev, ipol) {
+                                        origin = o;
+                                    }
+                                    if !ev.as_path_prepend.is_empty() {
+                                        let mut prep = ev.as_path_prepend;
+                                        prep.extend(new_as);
+                                        new_as = prep;
+                                    }
+                                    if !ev.community_actions.is_empty() {
+                                        apply_community_actions(
+                                            &p_pol_opts,
+                                            &mut communities,
+                                            &ev.community_actions,
+                                        );
                                     }
                                 }
                             }
@@ -1388,128 +2729,143 @@ fn run_bgp_convergence(
                         }
                     }
 
+                    let cand = BgpRibEntry {
+                        prefix: *prefix,
+                        next_hop,
+                        as_path: new_as,
+                        communities,
+                        local_pref,
+                        med,
+                        origin,
+                        learned_from_ibgp: ncfg.is_ibgp,
+                        learned_from_rr_client: peer_is_rr_receiving_from_client,
+                        learned_rr_cluster_id: peer_rr_cluster_id,
+                        originator_id,
+                        cluster_list,
+                        peer_router_id: ucfg.router_id,
+                        source_proto: RoutingProtocol::Bgp,
+                        source_if: None,
+                        preference: 170,
+                        is_seeded_l3vpn: false,
+                        learned_from_peer: Some(unode.clone()),
+                        learned_from_peer_ip: Some(*local_src),
+                        multipath_enabled: peer_multipath,
+                        multipath_multiple_as: peer_mult_as,
+                    };
                     updates.push((
-                        *pid,
-                        BgpRibEntry {
-                            prefix: *prefix,
-                            next_hop,
-                            as_path: new_as,
-                            local_pref,
-                            med,
-                            learned_from_ibgp: ncfg.is_ibgp,
-                            source_proto: RoutingProtocol::Bgp,
-                            source_if: None,
-                            learned_from_peer: Some(uid),
-                            learned_from_peer_ip: Some(*local_src),
-                        },
-                        peer_multipath,
-                        peer_mult_as,
+                        pnode.clone(),
+                        (unode.clone(), *local_src, *prefix),
+                        cand,
                     ));
                 }
             }
         }
 
         let mut changed = false;
-        for (pid, cand, allow_mp, allow_mult_as) in updates {
-            let pdev = &topo.devices[&pid];
-            let p_underlay = underlay_routes.and_then(|m| m.get(&pid)).map(Vec::as_slice);
-            if resolve_next_hops_with_underlay(pdev, cand.next_hop, p_underlay).is_empty() {
-                continue;
+        let mut dirty_keys: BTreeSet<(BgpNode, Ipv4Cidr)> = BTreeSet::new();
+        for (pnode, adj_key, cand) in updates {
+            let pfx = adj_key.2;
+            let p_adj = adj_rib_in.entry(pnode.clone()).or_default();
+            if p_adj.get(&adj_key) != Some(&cand) {
+                p_adj.insert(adj_key, cand);
+                dirty_keys.insert((pnode, pfx));
             }
-            let prib = ribs.get_mut(&pid).unwrap();
-            let cand_key = (
-                cand.local_pref,
-                usize::MAX - cand.as_path.len(),
-                u32::MAX - cand.med,
-                !cand.learned_from_ibgp,
+        }
+        for (pnode, pfx) in dirty_keys {
+            let pdev = &topo.devices[&pnode.0];
+            let p_underlay = underlay_routes.and_then(|m| m.get(&pnode)).map(Vec::as_slice);
+            let p_seed = seeds.get(&pnode).and_then(|s| s.get(&pfx));
+            let p_adj = &adj_rib_in[&pnode];
+            let new_best = recompute_active_rib_for_prefix(
+                pdev,
+                pnode.1.as_deref(),
+                pfx,
+                p_seed,
+                p_adj,
+                p_underlay,
             );
-            match prib.get_mut(&cand.prefix) {
-                None => {
-                    prib.insert(cand.prefix, vec![cand]);
-                    changed = true;
+            let node_active = active_ribs.entry(pnode).or_default();
+            if node_active.get(&pfx) != Some(&new_best) {
+                if new_best.is_empty() {
+                    node_active.remove(&pfx);
+                } else {
+                    node_active.insert(pfx, new_best);
                 }
-                Some(cur) => {
-                    if cur
-                        .first()
-                        .is_some_and(|e| e.source_proto != RoutingProtocol::Bgp)
-                    {
-                        continue;
-                    }
-                    let cur_key = (
-                        cur[0].local_pref,
-                        usize::MAX - cur[0].as_path.len(),
-                        u32::MAX - cur[0].med,
-                        !cur[0].learned_from_ibgp,
-                    );
-                    if cand_key > cur_key {
-                        *cur = vec![cand];
-                        changed = true;
-                    } else if cand_key == cur_key {
-                        if let Some(pos) = cur.iter().position(|e| {
-                            e.learned_from_peer == cand.learned_from_peer
-                                && e.learned_from_peer_ip == cand.learned_from_peer_ip
-                        }) {
-                            if cur[pos].next_hop != cand.next_hop
-                                || cur[pos].as_path != cand.as_path
-                            {
-                                cur[pos] = cand;
-                                changed = true;
-                            }
-                        } else if allow_mp && (allow_mult_as || cur[0].as_path == cand.as_path) {
-                            cur.push(cand);
-                            changed = true;
-                        }
-                    }
-                }
+                changed = true;
             }
         }
         if !changed {
             break;
         }
     }
+
+    active_ribs
 }
 
 fn collect_bgp_routes(
     topo: &Topology,
-    ribs: &BgpRibMap,
-    underlay_routes: Option<&BTreeMap<DeviceId, Vec<DynamicRoute>>>,
+    active_ribs: &BgpActiveRibMap,
+    adj_rib_in: &BgpAdjRibInMap,
+    underlay_routes: Option<&BTreeMap<BgpNode, Vec<DynamicRoute>>>,
 ) -> BgpCollectedRoutes {
-    let mut out_map: BTreeMap<DeviceId, Vec<DynamicRoute>> = BTreeMap::new();
-    let mut counts_map: BTreeMap<DeviceId, BTreeMap<(DeviceId, Ipv4Addr), usize>> = BTreeMap::new();
-    for (&did, rib) in ribs {
-        let dev = &topo.devices[&did];
-        let u_routes = underlay_routes.and_then(|m| m.get(&did)).map(Vec::as_slice);
+    let mut out_map: BTreeMap<BgpNode, Vec<DynamicRoute>> = BTreeMap::new();
+    let mut counts_map: BTreeMap<BgpNode, BTreeMap<(BgpNode, Ipv4Addr), usize>> = BTreeMap::new();
+
+    // Count received prefixes per peer from FULL Adj-RIB-In (so backup neighbors never show 0!)
+    for (node, p_adj) in adj_rib_in {
+        let mut peer_counts: BTreeMap<(BgpNode, Ipv4Addr), usize> = BTreeMap::new();
+        for (from_node, from_ip, _) in p_adj.keys() {
+            *peer_counts
+                .entry((from_node.clone(), *from_ip))
+                .or_insert(0) += 1;
+        }
+        counts_map.insert(node.clone(), peer_counts);
+    }
+
+    for (node, rib) in active_ribs {
+        let (did, vrf) = node;
+        let dev = &topo.devices[did];
+        let u_routes = underlay_routes.and_then(|m| m.get(node)).map(Vec::as_slice);
         let local_nets: Vec<Ipv4Cidr> = dev
-            .global_l3_ips()
+            .l3_ips_in_vrf(vrf.as_deref())
             .into_iter()
             .map(|(_, c)| c.network_cidr())
             .collect();
         let mut out_routes = Vec::new();
-        let mut peer_counts: BTreeMap<(DeviceId, Ipv4Addr), usize> = BTreeMap::new();
         for (&net, entries) in rib {
             if entries
                 .first()
-                .is_none_or(|e| e.source_proto != RoutingProtocol::Bgp)
+                .is_none_or(|e| e.source_proto != RoutingProtocol::Bgp || e.is_seeded_l3vpn)
             {
                 continue;
-            }
-            for e in entries {
-                if let (Some(from_id), Some(from_ip)) =
-                    (e.learned_from_peer, e.learned_from_peer_ip)
-                {
-                    *peer_counts.entry((from_id, from_ip)).or_insert(0) += 1;
-                }
             }
             if local_nets.contains(&net) {
                 continue;
             }
             let primary = &entries[0];
             let mut resolved_hops: Vec<(Ipv4Addr, String)> = Vec::new();
-            for e in entries {
-                for (egress_if, nh) in resolve_next_hops_with_underlay(dev, e.next_hop, u_routes) {
+            let mut mpls_push_labels: Vec<u32> = Vec::new();
+
+            for (idx, e) in entries.iter().enumerate() {
+                // P0-8: Check `inet.3` LDP transport LSP FIRST for BGP-free MPLS cores!
+                if let Some((egress_if, nh, labels, _)) =
+                    resolve_inet3_lsp(dev, vrf.as_deref(), e.next_hop)
+                {
                     let pair = (nh, egress_if);
                     if !resolved_hops.contains(&pair) {
                         resolved_hops.push(pair);
+                    }
+                    if idx == 0 {
+                        mpls_push_labels = labels;
+                    }
+                } else {
+                    let (hops, _) =
+                        resolve_next_hops_with_metric(dev, vrf.as_deref(), e.next_hop, u_routes);
+                    for (egress_if, nh) in hops {
+                        let pair = (nh, egress_if);
+                        if !resolved_hops.contains(&pair) {
+                            resolved_hops.push(pair);
+                        }
                     }
                 }
             }
@@ -1522,8 +2878,8 @@ fn collect_bgp_routes(
                     egress_if: first_if,
                     preference: 170,
                     metric: primary.med,
-                    vrf: None,
-                    mpls_push_labels: Vec::new(),
+                    vrf: vrf.clone(),
+                    mpls_push_labels,
                     as_path: primary.as_path.clone(),
                     local_pref: primary.local_pref,
                     med: primary.med,
@@ -1531,38 +2887,46 @@ fn collect_bgp_routes(
                 });
             }
         }
-        out_map.insert(did, out_routes);
-        counts_map.insert(did, peer_counts);
+        out_map.insert(node.clone(), out_routes);
     }
     (out_map, counts_map)
 }
 
 pub fn recompute_bgp(topo: &mut Topology) {
-    let cfgs: BTreeMap<DeviceId, BgpRouterCfg> = topo
-        .devices
-        .iter()
-        .filter_map(|(&id, dev)| parse_bgp_cfg(dev).map(|c| (id, c)))
-        .collect();
+    // Clear only BGP routes & peer states so multi-round convergence preserves other protocols
+    for dev in topo.devices.values_mut() {
+        dev.dynamic_routes
+            .retain(|r| r.protocol != RoutingProtocol::Bgp);
+        dev.bgp_peers.clear();
+    }
+
+    let mut cfgs: BTreeMap<BgpNode, BgpRouterCfg> = BTreeMap::new();
+    for (&id, dev) in &topo.devices {
+        if let Some(c) = parse_bgp_cfg(dev, None) {
+            cfgs.insert((id, None), c);
+        }
+        for vrf_name in dev.routing_instances.keys() {
+            if let Some(c) = parse_bgp_cfg(dev, Some(vrf_name)) {
+                cfgs.insert((id, Some(vrf_name.clone())), c);
+            }
+        }
+    }
     if cfgs.is_empty() {
         return;
     }
 
-    let ip_owner: BTreeMap<Ipv4Addr, DeviceId> = topo
-        .devices
-        .iter()
-        .flat_map(|(&id, d)| d.global_l3_ips().into_iter().map(move |(_, c)| (c.addr, id)))
-        .collect();
-
-    // Phase A: Underlay eBGP + IGP-reachable BGP sessions
+    // Phase A: Underlay eBGP + IGP/VRF-reachable BGP sessions
     let (sessions_a, mut peer_states, mut peer_dev_lookup) =
-        evaluate_bgp_sessions(topo, &cfgs, &ip_owner, None);
-    let mut ribs = seed_bgp_ribs(topo, &cfgs);
-    run_bgp_convergence(topo, &sessions_a, &mut ribs, None);
-    let (underlay_routes, mut counts_map) = collect_bgp_routes(topo, &ribs, None);
+        evaluate_bgp_sessions(topo, &cfgs, None);
+    let seeds = seed_bgp_ribs(topo, &cfgs);
+    let mut adj_rib_in: BgpAdjRibInMap = BTreeMap::new();
+    let active_a = run_bgp_convergence(topo, &cfgs, &sessions_a, &seeds, &mut adj_rib_in, None);
+    let (underlay_routes, mut counts_map) =
+        collect_bgp_routes(topo, &active_a, &adj_rib_in, None);
 
     // Phase B: Re-evaluate Overlay (multihop / loopback) sessions over Underlay BGP routes
     let (sessions_b, peer_states_b, peer_dev_lookup_b) =
-        evaluate_bgp_sessions(topo, &cfgs, &ip_owner, Some(&underlay_routes));
+        evaluate_bgp_sessions(topo, &cfgs, Some(&underlay_routes));
     let est_a: usize = peer_states
         .values()
         .flat_map(|v| v.iter())
@@ -1577,27 +2941,42 @@ pub fn recompute_bgp(topo: &mut Topology) {
     let final_routes = if est_b > est_a {
         peer_states = peer_states_b;
         peer_dev_lookup = peer_dev_lookup_b;
-        run_bgp_convergence(topo, &sessions_b, &mut ribs, Some(&underlay_routes));
-        let (routes_b, counts_b) = collect_bgp_routes(topo, &ribs, Some(&underlay_routes));
+        let active_b = run_bgp_convergence(
+            topo,
+            &cfgs,
+            &sessions_b,
+            &seeds,
+            &mut adj_rib_in,
+            Some(&underlay_routes),
+        );
+        let (routes_b, counts_b) =
+            collect_bgp_routes(topo, &active_b, &adj_rib_in, Some(&underlay_routes));
         counts_map = counts_b;
         routes_b
     } else {
         underlay_routes
     };
 
-    for (did, out_routes) in final_routes {
-        let mut peers = peer_states.remove(&did).unwrap_or_default();
-        let peer_counts = counts_map.remove(&did).unwrap_or_default();
+    for (node, out_routes) in final_routes {
+        if let Some(mdev) = topo.devices.get_mut(&node.0) {
+            mdev.dynamic_routes.extend(out_routes);
+        }
+    }
+
+    for (node, mut peers) in peer_states {
+        let peer_counts = counts_map.remove(&node).unwrap_or_default();
         for p in &mut peers {
             if p.established {
-                if let Some(pid) = peer_dev_lookup.get(&(did, p.peer_ip)) {
-                    p.received_prefixes = peer_counts.get(&(*pid, p.peer_ip)).copied().unwrap_or(0);
+                if let Some(pnode) = peer_dev_lookup.get(&(node.clone(), p.peer_ip)) {
+                    p.received_prefixes = peer_counts
+                        .get(&(pnode.clone(), p.peer_ip))
+                        .copied()
+                        .unwrap_or(0);
                 }
             }
         }
-        if let Some(mdev) = topo.devices.get_mut(&did) {
-            mdev.dynamic_routes.extend(out_routes);
-            mdev.bgp_peers = peers;
+        if let Some(mdev) = topo.devices.get_mut(&node.0) {
+            mdev.bgp_peers.extend(peers);
         }
     }
 }

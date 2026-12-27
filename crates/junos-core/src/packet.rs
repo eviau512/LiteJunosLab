@@ -36,6 +36,14 @@ pub struct EthernetFrame {
     pub payload: L2Payload,
     #[serde(default)]
     pub l3_data_bytes: Option<u16>,
+    #[serde(default)]
+    pub icmp_embedded_v4: Option<EmbeddedFlowV4>,
+    #[serde(default)]
+    pub icmp_embedded_v6: Option<EmbeddedFlowV6>,
+    #[serde(default)]
+    pub tcp_flags: Option<TcpFlags>,
+    #[serde(default)]
+    pub esp: Option<EspHeader>,
 }
 
 impl EthernetFrame {
@@ -47,6 +55,11 @@ impl EthernetFrame {
         ethertype: u16,
         payload: L2Payload,
     ) -> Self {
+        let tcp_flags = match &payload {
+            L2Payload::Ipv4(ip) => default_tcp_flags_for(ip.protocol, &ip.payload),
+            L2Payload::Ipv6(ip6) => default_tcp_flags_for(ip6.next_header, &ip6.payload),
+            _ => None,
+        };
         Self {
             id,
             src_mac,
@@ -56,6 +69,10 @@ impl EthernetFrame {
             ethertype,
             payload,
             l3_data_bytes: None,
+            icmp_embedded_v4: None,
+            icmp_embedded_v6: None,
+            tcp_flags,
+            esp: None,
         }
     }
 
@@ -63,12 +80,21 @@ impl EthernetFrame {
         if !self.mpls_labels.is_empty() {
             return "MPLS";
         }
+        if self.esp.is_some() {
+            return "ESP";
+        }
         match &self.payload {
             L2Payload::Arp(_) => "ARP",
             L2Payload::Lldp { .. } => "LLDP",
             L2Payload::Bpdu { .. } => "STP",
             L2Payload::Eapol { .. } => "802.1X",
-            L2Payload::Ipv4(ip) => payload_label(&ip.payload),
+            L2Payload::Ipv4(ip) => {
+                if ip.protocol == 50 {
+                    "ESP"
+                } else {
+                    payload_label(&ip.payload)
+                }
+            }
             L2Payload::Ipv6(ip6) => match &ip6.payload {
                 L3Payload::Icmp(_) => "ICMPv6",
                 L3Payload::Ndp { .. } => "NDP",
@@ -92,6 +118,23 @@ impl EthernetFrame {
                 .collect();
             format!(" [MPLS L={}]", ls.join("->"))
         };
+        let esp_tag = self
+            .esp
+            .as_ref()
+            .map(|e| format!(" [ESP SPI=0x{:08x}]", e.spi))
+            .unwrap_or_default();
+        let tcp_tag = self
+            .tcp_flags
+            .as_ref()
+            .map(|f| {
+                let lbl = f.short_label();
+                if lbl.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{lbl}]")
+                }
+            })
+            .unwrap_or_default();
         match &self.payload {
             L2Payload::Arp(arp) => {
                 let op = match arp.op {
@@ -117,18 +160,22 @@ impl EthernetFrame {
                 Some(false) => format!("EAPOL-Failure ({username})"),
                 None => format!("EAPOL-Response ({username})"),
             },
-            L2Payload::Ipv4(ip) => format!(
-                "{}: {} -> {}{vlan}{mpls}",
-                payload_summary(&ip.payload),
-                ip.src_ip,
-                ip.dst_ip
-            ),
-            L2Payload::Ipv6(ip6) => format!(
-                "IPv6 {}: {} -> {}{vlan}{mpls}",
-                payload_summary(&ip6.payload),
-                ip6.src_ip,
-                ip6.dst_ip
-            ),
+            L2Payload::Ipv4(ip) => {
+                format!(
+                    "{}: {} -> {}{tcp_tag}{esp_tag}{vlan}{mpls}",
+                    payload_summary(&ip.payload),
+                    ip.src_ip,
+                    ip.dst_ip
+                )
+            }
+            L2Payload::Ipv6(ip6) => {
+                format!(
+                    "IPv6 {}: {} -> {}{tcp_tag}{esp_tag}{vlan}{mpls}",
+                    payload_summary(&ip6.payload),
+                    ip6.src_ip,
+                    ip6.dst_ip
+                )
+            }
         }
     }
 }
@@ -270,6 +317,129 @@ pub struct ArpPacket {
     pub target_ip: Ipv4Addr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddedFlowV4 {
+    pub orig_src: Ipv4Addr,
+    pub orig_dst: Ipv4Addr,
+    pub orig_proto: u8,
+    pub orig_src_port: u16,
+    pub orig_dst_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddedFlowV6 {
+    pub orig_src: Ipv6Addr,
+    pub orig_dst: Ipv6Addr,
+    pub orig_proto: u8,
+    pub orig_src_port: u16,
+    pub orig_dst_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpFlags {
+    #[serde(default)]
+    pub syn: bool,
+    #[serde(default)]
+    pub ack: bool,
+    #[serde(default)]
+    pub fin: bool,
+    #[serde(default)]
+    pub rst: bool,
+    #[serde(default)]
+    pub psh: bool,
+    #[serde(default)]
+    pub urg: bool,
+    #[serde(default)]
+    pub seq: u32,
+    #[serde(default)]
+    pub ack_num: u32,
+}
+
+impl TcpFlags {
+    pub fn syn_only() -> Self {
+        Self {
+            syn: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn syn_ack() -> Self {
+        Self {
+            syn: true,
+            ack: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn ack_only() -> Self {
+        Self {
+            ack: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn rst_only() -> Self {
+        Self {
+            rst: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn short_label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.syn {
+            parts.push("SYN");
+        }
+        if self.ack {
+            parts.push("ACK");
+        }
+        if self.fin {
+            parts.push("FIN");
+        }
+        if self.rst {
+            parts.push("RST");
+        }
+        if self.psh {
+            parts.push("PSH");
+        }
+        if self.urg {
+            parts.push("URG");
+        }
+        parts.join(",")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EspHeader {
+    pub spi: u32,
+    #[serde(default)]
+    pub seq: u32,
+    #[serde(default)]
+    pub outer_src: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub outer_dst: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub encryption: String,
+    #[serde(default)]
+    pub authentication: String,
+}
+
+fn default_tcp_flags_for(protocol: u8, payload: &L3Payload) -> Option<TcpFlags> {
+    if protocol != 6 {
+        return None;
+    }
+    match payload {
+        L3Payload::HttpProbe { is_reply, .. } | L3Payload::ServiceProbe { is_reply, .. } => {
+            if *is_reply {
+                Some(TcpFlags::syn_ack())
+            } else {
+                Some(TcpFlags::syn_only())
+            }
+        }
+        _ => Some(TcpFlags::ack_only()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ipv4Packet {
     pub src_ip: Ipv4Addr,
@@ -279,6 +449,24 @@ pub struct Ipv4Packet {
     pub payload: L3Payload,
 }
 
+impl Ipv4Packet {
+    pub fn new(
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        ttl: u8,
+        protocol: u8,
+        payload: L3Payload,
+    ) -> Self {
+        Self {
+            src_ip,
+            dst_ip,
+            ttl,
+            protocol,
+            payload,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ipv6Packet {
     pub src_ip: Ipv6Addr,
@@ -286,6 +474,24 @@ pub struct Ipv6Packet {
     pub hop_limit: u8,
     pub next_header: u8,
     pub payload: L3Payload,
+}
+
+impl Ipv6Packet {
+    pub fn new(
+        src_ip: Ipv6Addr,
+        dst_ip: Ipv6Addr,
+        hop_limit: u8,
+        next_header: u8,
+        payload: L3Payload,
+    ) -> Self {
+        Self {
+            src_ip,
+            dst_ip,
+            hop_limit,
+            next_header,
+            payload,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

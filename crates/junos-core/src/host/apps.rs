@@ -996,8 +996,7 @@ fn probe_ipv6_l4(
         // 4. Transit SRX IPv6 security policy check (real L4 proto + ports!)
         let (enforce_srx, has_policies, in_zone, out_zone, default_permit) = {
             let ndev = &topo.devices[&next_dev_id];
-            let enforce = ndev.security.has_security_policies
-                || (ndev.kind == DeviceKind::Srx && !ndev.security.zones.is_empty());
+            let enforce = ndev.security.has_security_enforcement();
             let iz = ndev
                 .security
                 .zone_name_for_interface(&in_if)
@@ -1008,7 +1007,7 @@ fn probe_ipv6_l4(
                 .map(str::to_string);
             (
                 enforce,
-                ndev.security.has_security_policies,
+                ndev.security.has_security_policies || !ndev.security.global_policies.is_empty(),
                 iz,
                 oz,
                 ndev.security.default_policy_permit,

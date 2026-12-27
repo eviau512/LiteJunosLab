@@ -32,11 +32,28 @@ pub fn load_from_string(json: &str) -> Result<ProjectFile, String> {
         ));
     }
     for dev in file.topology.devices.values_mut() {
+        let saved_leases = dev.junos_dhcp_leases.clone();
+        let saved_dot1x = dev.dot1x_ports.clone();
         if dev.junos.is_some() {
             apply_junos_config(dev);
+            if !saved_leases.is_empty() {
+                dev.junos_dhcp_leases = saved_leases;
+            }
+            for (port, saved_st) in saved_dot1x {
+                if let Some(st) = dev.dot1x_ports.get_mut(&port) {
+                    if st.authenticated_macs.is_empty() {
+                        st.authenticated_macs = saved_st.authenticated_macs;
+                    }
+                }
+            }
         }
         if dev.host.is_some() {
             HostState::apply_to_device_interfaces(dev);
+        }
+        dev.arp_cache_by_if.clear();
+        for (&ip, entry) in &dev.arp_table {
+            dev.arp_cache_by_if
+                .insert((entry.interface.clone(), ip), entry.mac);
         }
     }
     file.topology.recompute_link_states();

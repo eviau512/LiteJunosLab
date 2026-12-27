@@ -142,7 +142,7 @@ fn test_srx_policies_address_book_apps_insert_and_flow_sessions() {
         }
     }
 
-    // Before policies are configured, packet-mode forwards normally
+    // P0-1: Once security zones are configured without policies, Default Deny blocks transit traffic
     cfg_commit(
         &mut topo,
         &mut engine,
@@ -156,7 +156,7 @@ fn test_srx_policies_address_book_apps_insert_and_flow_sessions() {
     );
     assert_eq!(
         engine.run_ping(&mut topo, pc_trust, "203.0.113.10".parse().unwrap(), 1).received,
-        1
+        0
     );
 
     // Configure address-book, custom app + term + application-set, and ordered security policies
@@ -265,6 +265,7 @@ fn test_srx_destination_nat_port_translation_and_nat_show_clear() {
             "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
             "set security zones security-zone untrust interfaces ge-0/0/0.0",
             "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security nat proxy-arp interface ge-0/0/0.0 address 198.51.100.99/32",
             "set security nat destination pool web-pool address 10.0.1.50/32 port 80",
             "set security nat destination rule-set dnat-rs from zone untrust",
             "set security nat destination rule-set dnat-rs rule web-dnat match destination-address 198.51.100.99/32",
@@ -637,6 +638,7 @@ fn test_p0_2_dnat_not_recorded_when_security_policy_denies() {
             "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
             "set security zones security-zone untrust interfaces ge-0/0/0.0",
             "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security nat proxy-arp interface ge-0/0/0.0 address 198.51.100.99/32",
             "set security nat destination pool web-pool address 10.0.1.50/32 port 80",
             "set security nat destination rule-set dnat-rs from zone untrust",
             "set security nat destination rule-set dnat-rs rule web-dnat match destination-address 198.51.100.99/32",
@@ -1433,6 +1435,7 @@ fn test_deep_p0_5_and_p0_6_nat_off_exemption_static_nat_zone_hits_and_bare_ip() 
             "set security nat destination rule-set rs-dst rule no-dnat match destination-address 203.0.113.1/32",
             "set security nat destination rule-set rs-dst rule no-dnat then destination-nat off",
             // P0-6: static 1:1 NAT bound strictly to `from zone untrust`
+            "set security nat proxy-arp interface ge-0/0/0.0 address 203.0.113.77/32",
             "set security nat static rule-set rs-stat from zone untrust",
             "set security nat static rule-set rs-stat rule r-stat match destination-address 203.0.113.77/32",
             "set security nat static rule-set rs-stat rule r-stat then static-nat prefix 10.0.1.8/32",
@@ -1839,6 +1842,7 @@ fn test_round3_clean_sweep_r3_p0_1_p1_and_p2_fixes() {
             "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
             "set security zones security-zone untrust interfaces ge-0/0/0.0",
             "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security nat proxy-arp interface ge-0/0/0.0 address 203.0.113.77/32",
             "set security nat static rule-set rs-stat from zone untrust",
             "set security nat static rule-set rs-stat rule r-stat match destination-address 203.0.113.77/32",
             "set security nat static rule-set rs-stat rule r-stat then static-nat prefix 10.0.1.5/32",
@@ -2152,6 +2156,7 @@ fn test_round4_static_nat_outbound_precedence_and_nat_help_parity() {
             "set security nat source rule-set rs-src to zone untrust",
             "set security nat source rule-set rs-src rule r-if match source-address 0.0.0.0/0",
             "set security nat source rule-set rs-src rule r-if then source-nat interface",
+            "set security nat proxy-arp interface ge-0/0/1.0 address 203.0.113.100/32",
             "set security nat static rule-set rs-stat from zone untrust",
             "set security nat static rule-set rs-stat rule r-stat match destination-address 203.0.113.100/32",
             "set security nat static rule-set rs-stat rule r-stat then static-nat prefix 10.0.1.10/32",

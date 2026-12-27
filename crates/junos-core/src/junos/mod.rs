@@ -7,4 +7,7 @@ pub use cli::{
     complete_cli, complete_cli_with_trigger, execute_cli_line, help_cli, CliOutput, CliSession,
     CompletionResult, CompletionTrigger, ConfigEditMode,
 };
-pub use config_tree::{apply_junos_config, ConfigNode, JunosConfigState, RollbackEntry};
+pub use config_tree::{
+    apply_junos_config, effective_active_config, forwarding_table_allows_ecmp_for_route,
+    ConfigNode, JunosConfigState, RollbackEntry,
+};

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::junos::cli_help::is_schema_keyword_at;
 use crate::model::{
     Device, DeviceKind, Interface, Ipv4Cidr, Ipv6Cidr, MacAddr, RouteNextHop, StaticRoute,
     SwitchOsMode, SwitchPortMode, VlanConfig,
@@ -9,8 +10,9 @@ use crate::model::{
 use crate::protocols::firewall_policy::{parse_firewall_filters_split, parse_policy_options};
 use crate::protocols::security::{parse_nat_rules_and_pools, parse_security_state};
 use crate::protocols::types::{
-    DhcpRelayConfig, Dot1xPortState, InstanceType, JunosDhcpPool, PortSecurityConfig,
-    RouteNextHopV6, RoutingInstance, StaticRouteV6, VrrpGroupState,
+    DhcpRelayConfig, Dot1xPortState, InstanceType, JunosDhcpPool, PolicyTerm, PortSecurityConfig,
+    RouteFilterMatch, RouteFilterMatchExt, RouteNextHopV6, RoutingInstance, RoutingProtocol,
+    StaticRouteV6, VrrpGroupState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +99,28 @@ impl ConfigNode {
                 .any(Self::has_protected_descendant)
     }
 
+    /// Returns `true` if replacing `self` with `target` would delete, modify, or unprotect
+    /// any currently protected node or subtree in `self`.
+    pub fn rollback_alters_protected(&self, target: &ConfigNode) -> bool {
+        let mut path = Vec::new();
+        self.rollback_alters_protected_inner(target, &mut path)
+    }
+
+    fn rollback_alters_protected_inner(&self, target: &ConfigNode, path: &mut Vec<String>) -> bool {
+        if self.protected {
+            return target.get_path(path) != Some(self);
+        }
+        for (k, child) in &self.children {
+            path.push(k.clone());
+            let alters = child.rollback_alters_protected_inner(target, path);
+            path.pop();
+            if alters {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn is_path_or_descendant_protected(&self, path: &[String]) -> bool {
         if path.iter().any(|t| t == "[") {
             let expanded = Self::expand_bracket_paths(path);
@@ -162,6 +186,8 @@ impl ConfigNode {
                     && path_to_parent.iter().any(|s| s == "user")
             }
             "router" => grandparent == Some("dhcp-attributes"),
+            "next-hop" => grandparent == Some("then"),
+            "gateway" => path_to_parent.iter().any(|s| s == "vpn"),
             "type" | "port" | "mode" => {
                 !matches!(grandparent, Some("from") | Some("match"))
             }
@@ -195,6 +221,7 @@ impl ConfigNode {
             | "output"
             | "instance-type"
             | "mtu"
+            | "mac"
             | "speed"
             | "link-mode"
             | "cluster"
@@ -228,7 +255,20 @@ impl ConfigNode {
             | "ttl"
             | "loops"
             | "load-balance"
-            | "local-as" => true,
+            | "local-as"
+            | "ascii-text"
+            | "hexadecimal"
+            | "root-login"
+            | "protocol-version"
+            | "encrypted-password"
+            | "establish-tunnels"
+            | "reference-bandwidth"
+            | "external-preference"
+            | "minimum-links"
+            | "periodic"
+            | "system-priority"
+            | "maximum-lease-time"
+            | "threshold" => true,
             _ => false,
         }
     }
@@ -335,6 +375,113 @@ impl ConfigNode {
     }
 
     fn split_compound_set_tokens(tokens: &[String]) -> Option<Vec<Vec<String>>> {
+        // ELS port security: `switch-options interface <if> interface-mac-limit <N> packet-action <act>`
+        if tokens.len() >= 6
+            && tokens[0] == "switch-options"
+            && tokens[1] == "interface"
+            && tokens[3] == "interface-mac-limit"
+            && tokens[4].parse::<u32>().is_ok()
+            && tokens[5] == "packet-action"
+        {
+            let mut p1 = tokens[..5].to_vec();
+            let mut p2 = tokens[..4].to_vec();
+            p2.extend_from_slice(&tokens[5..]);
+            // Ensure p1 stays well-formed
+            p1.truncate(5);
+            return Some(vec![p1, p2]);
+        }
+        // Legacy port security: `ethernet-switching-options secure-access-port interface <if> mac-limit <N> action <act>`
+        if tokens.len() >= 7
+            && tokens[0] == "ethernet-switching-options"
+            && tokens[1] == "secure-access-port"
+            && tokens[2] == "interface"
+            && tokens[4] == "mac-limit"
+            && tokens[5].parse::<u32>().is_ok()
+            && tokens[6] == "action"
+        {
+            let p1 = tokens[..6].to_vec();
+            let mut p2 = tokens[..5].to_vec();
+            p2.extend_from_slice(&tokens[6..]);
+            return Some(vec![p1, p2]);
+        }
+        // Static route compound:
+        // `routing-options static route <pfx> next-hop <nh> preference <p>`
+        // `routing-options rib <r> static route <pfx> next-hop <nh> preference <p>`
+        // `routing-instances <ri> routing-options static route <pfx> next-hop <nh> preference <p>`
+        let static_route_prefix_end = if tokens.len() > 5
+            && tokens[0] == "routing-options"
+            && tokens[1] == "static"
+            && tokens[2] == "route"
+        {
+            Some(4)
+        } else if tokens.len() > 7
+            && ((tokens[0] == "routing-options"
+                && tokens[1] == "rib"
+                && tokens[3] == "static"
+                && tokens[4] == "route")
+                || (tokens[0] == "routing-instances"
+                    && tokens[2] == "routing-options"
+                    && tokens[3] == "static"
+                    && tokens[4] == "route"))
+        {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(prefix_end) = static_route_prefix_end {
+            // Do not split `qualified-next-hop <ip> preference <p>` (preference belongs under qualified-next-hop)
+            let tail = &tokens[prefix_end..];
+            if tail.first().map(String::as_str) != Some("qualified-next-hop") {
+                if let Some(parts) = Self::split_attr_tail(
+                    &tokens[..prefix_end],
+                    tail,
+                    &[
+                        ("next-hop", 1),
+                        ("preference", 1),
+                        ("metric", 1),
+                        ("tag", 1),
+                        ("discard", 0),
+                        ("reject", 0),
+                        ("resolve", 0),
+                        ("no-readvertise", 0),
+                        ("next-table", 1),
+                    ],
+                ) {
+                    return Some(parts);
+                }
+            }
+        }
+        // Multi-family compound under `interfaces <if> unit <u> family <f1> ... family <f2> ...`
+        if tokens.len() > 6
+            && tokens[0] == "interfaces"
+            && tokens[2] == "unit"
+            && tokens[4] == "family"
+        {
+            let mut fam_positions = Vec::new();
+            let mut i = 4usize;
+            while i < tokens.len() {
+                if tokens[i] == "[" {
+                    let end = Self::find_matching_bracket(tokens, i);
+                    i = if end < tokens.len() { end + 1 } else { end };
+                    continue;
+                }
+                if tokens[i] == "family" {
+                    fam_positions.push(i);
+                }
+                i += 1;
+            }
+            if fam_positions.len() >= 2 {
+                let mut parts = Vec::new();
+                for idx in 0..fam_positions.len() {
+                    let start = fam_positions[idx];
+                    let end = fam_positions.get(idx + 1).copied().unwrap_or(tokens.len());
+                    let mut v = tokens[..4].to_vec();
+                    v.extend_from_slice(&tokens[start..end]);
+                    parts.push(v);
+                }
+                return Some(parts);
+            }
+        }
         if let Some(m_idx) = Self::find_structural_security_match(tokens) {
             if let Some(parts) = Self::split_attr_tail(
                 &tokens[..=m_idx],
@@ -398,17 +545,28 @@ impl ConfigNode {
                 return Some(parts);
             }
         }
-        // firewall family <fam> filter <f> term <t> (from|then) ...
-        if tokens.len() > 8
+        // firewall [family <fam>] filter <f> term <t> (from|then) ...
+        let fw_clause_idx = if tokens.len() > 8
             && tokens[0] == "firewall"
             && tokens[1] == "family"
             && tokens[3] == "filter"
             && tokens[5] == "term"
         {
-            if tokens[7] == "from" {
+            Some(7)
+        } else if tokens.len() > 6
+            && tokens[0] == "firewall"
+            && tokens[1] == "filter"
+            && tokens[3] == "term"
+        {
+            Some(5)
+        } else {
+            None
+        };
+        if let Some(cidx) = fw_clause_idx {
+            if tokens[cidx] == "from" {
                 if let Some(parts) = Self::split_attr_tail(
-                    &tokens[..8],
-                    &tokens[8..],
+                    &tokens[..=cidx],
+                    &tokens[cidx + 1..],
                     &[
                         ("source-address", 1),
                         ("destination-address", 1),
@@ -430,14 +588,15 @@ impl ConfigNode {
                 ) {
                     return Some(parts);
                 }
-            } else if tokens[7] == "then" {
+            } else if tokens[cidx] == "then" {
                 if let Some(parts) = Self::split_attr_tail(
-                    &tokens[..8],
-                    &tokens[8..],
+                    &tokens[..=cidx],
+                    &tokens[cidx + 1..],
                     &[
                         ("accept", 0),
                         ("discard", 0),
                         ("reject", 0),
+                        ("packet-mode", 0),
                         ("log", 0),
                         ("syslog", 0),
                         ("sample", 0),
@@ -836,8 +995,7 @@ impl ConfigNode {
             return Err(format!("error: statement '{prot_key}' is protected"));
         }
         let mut staged = sub.clone();
-        let parent_key = edit_path.last().map(String::as_str);
-        let count = staged.replace_pattern_recursive(old, new, parent_key)?;
+        let count = staged.replace_pattern_recursive(old, new, edit_path)?;
         *sub = staged;
         Ok(count)
     }
@@ -872,9 +1030,10 @@ impl ConfigNode {
         &mut self,
         old: &str,
         new: &str,
-        parent_key: Option<&str>,
+        cur_path: &[String],
     ) -> Result<usize, String> {
         let mut count = 0usize;
+        let parent_key = cur_path.last().map(String::as_str);
         let ordered_keys: Vec<String> = self
             .ordered_children()
             .into_iter()
@@ -884,8 +1043,11 @@ impl ConfigNode {
         let mut new_order = Vec::new();
         for key in ordered_keys {
             let mut child = self.children.remove(&key).unwrap();
-            count += child.replace_pattern_recursive(old, new, Some(&key))?;
-            let updated_key = if key.contains(old) {
+            let mut child_path = cur_path.to_vec();
+            child_path.push(key.clone());
+            count += child.replace_pattern_recursive(old, new, &child_path)?;
+            let is_kw = is_schema_keyword_at(cur_path, &key);
+            let updated_key = if !is_kw && key.contains(old) {
                 count += 1;
                 key.replace(old, new)
             } else {
@@ -941,18 +1103,110 @@ impl ConfigNode {
         }
     }
 
-    fn merge_group_defaults(dst: &mut ConfigNode, src: &ConfigNode) {
+    fn is_group_excluded(node: &ConfigNode, group_name: &str) -> bool {
+        let Some(exc) = node.children.get("apply-groups-except").filter(|n| n.active) else {
+            return false;
+        };
+        exc.children
+            .iter()
+            .any(|(k, c)| c.active && (k == group_name || k == "*" || k == "all"))
+    }
+
+    fn merge_group_defaults_at(
+        dst: &mut ConfigNode,
+        src: &ConfigNode,
+        group_name: &str,
+        cur_path: &[String],
+    ) {
+        if Self::is_group_excluded(dst, group_name) {
+            return;
+        }
+        let is_single_val = Self::is_single_value_parent_at(cur_path);
+        let dst_has_active_child = dst.children.values().any(|c| c.active);
+
         for (k, v) in src.ordered_children() {
-            if !v.active || k == "groups" || k == "apply-groups" {
+            if !v.active || k == "groups" || k == "apply-groups" || k == "apply-groups-except" {
                 continue;
             }
+            // Junos `<wildcard>` matching (e.g. `<*>`, `<ge-*>`, `<ge-0/0/[0-3]>`)
+            if let Some(pat) = k.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                if !pat.is_empty() {
+                    let matching_keys: Vec<String> = dst
+                        .ordered_children()
+                        .into_iter()
+                        .filter(|(dk, dv)| {
+                            dv.active
+                                && *dk != "groups"
+                                && *dk != "apply-groups"
+                                && *dk != "apply-groups-except"
+                                && junos_wildcard_matches(pat, dk)
+                        })
+                        .map(|(dk, _)| dk.clone())
+                        .collect();
+                    for dk in matching_keys {
+                        if let Some(existing) = dst.children.get_mut(&dk) {
+                            if Self::is_group_excluded(existing, group_name) {
+                                continue;
+                            }
+                            let mut next_path = cur_path.to_vec();
+                            next_path.push(dk);
+                            Self::merge_group_defaults_at(existing, v, group_name, &next_path);
+                        }
+                    }
+                    continue;
+                }
+            }
+
             if let Some(existing) = dst.children.get_mut(k) {
-                Self::merge_group_defaults(existing, v);
+                if !Self::is_group_excluded(existing, group_name) {
+                    let mut next_path = cur_path.to_vec();
+                    next_path.push(k.clone());
+                    Self::merge_group_defaults_at(existing, v, group_name, &next_path);
+                }
             } else {
+                // Explicit single-value leaf takes precedence over inherited group defaults
+                if is_single_val && dst_has_active_child {
+                    continue;
+                }
+                let mut cloned = ConfigNode::new();
+                cloned.active = v.active;
+                cloned.annotation = v.annotation.clone();
+                let mut next_path = cur_path.to_vec();
+                next_path.push(k.clone());
+                Self::merge_group_defaults_at(&mut cloned, v, group_name, &next_path);
+                // Only insert a container if it was a leaf or materialized at least one child
+                if !v.children.is_empty() && cloned.children.is_empty() {
+                    continue;
+                }
                 dst.ensure_child_order(k);
-                dst.children.insert(k.clone(), v.clone());
+                dst.children.insert(k.clone(), cloned);
             }
         }
+    }
+
+    /// Collect all active subnodes inside `gnode` reachable via `path` (supporting `<wildcard>` keys).
+    fn collect_group_subnodes_at<'a>(gnode: &'a ConfigNode, path: &[String]) -> Vec<&'a ConfigNode> {
+        if path.is_empty() {
+            return vec![gnode];
+        }
+        let seg = &path[0];
+        let mut out = Vec::new();
+        for (k, child) in gnode.ordered_children() {
+            if !child.active {
+                continue;
+            }
+            let matched = if k == seg {
+                true
+            } else if let Some(pat) = k.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                !pat.is_empty() && junos_wildcard_matches(pat, seg)
+            } else {
+                false
+            };
+            if matched {
+                out.extend(Self::collect_group_subnodes_at(child, &path[1..]));
+            }
+        }
+        out
     }
 
     pub fn set_active(&mut self, path: &[String], active: bool) -> bool {
@@ -983,7 +1237,7 @@ impl ConfigNode {
             return false;
         }
         if let Some(node) = self.get_path_mut(path) {
-            node.annotation = Some(text);
+            node.annotation = if text.is_empty() { None } else { Some(text) };
             true
         } else {
             false
@@ -1002,6 +1256,9 @@ impl ConfigNode {
         if self.is_path_or_descendant_protected(&dst) {
             return Err("error: statement is protected".into());
         }
+        if self.get_path(&dst).is_some() {
+            return Err(format!("error: statement '{}' already exists", dst.join(" ")));
+        }
         self.insert_path(&dst, cloned);
         Ok(())
     }
@@ -1019,6 +1276,34 @@ impl ConfigNode {
         }
         if self.is_path_or_descendant_protected(src) || self.is_path_or_descendant_protected(&dst) {
             return Err("error: statement is protected".into());
+        }
+        if self.get_path(&dst).is_some() {
+            return Err(format!("error: statement '{}' already exists", dst.join(" ")));
+        }
+        // Preserve in-place child_order when renaming a sibling under the same parent
+        if src.len() == dst.len() && src[..src.len() - 1] == dst[..dst.len() - 1] {
+            let parent_path = &src[..src.len() - 1];
+            let old_key = &src[src.len() - 1];
+            let new_key = &dst[dst.len() - 1];
+            let Some(parent) = self.get_path_mut(parent_path) else {
+                return Err("warning: statement not found".into());
+            };
+            let Some(node) = parent.children.remove(old_key) else {
+                return Err("warning: statement not found".into());
+            };
+            // Populate full child_order before replacing in-place so order is never lost
+            let existing_keys: Vec<String> = parent.children.keys().cloned().collect();
+            parent.ensure_child_order(old_key);
+            for k in existing_keys {
+                parent.ensure_child_order(&k);
+            }
+            if let Some(slot) = parent.child_order.iter_mut().find(|k| *k == old_key) {
+                *slot = new_key.clone();
+            } else {
+                parent.child_order.push(new_key.clone());
+            }
+            parent.children.insert(new_key.clone(), node);
+            return Ok(());
         }
         let cloned = self
             .get_path(src)
@@ -1048,6 +1333,30 @@ impl ConfigNode {
     pub fn render_set(&self, prefix: &[String]) -> Vec<String> {
         let mut lines = Vec::new();
         self.collect_set_lines(prefix, &mut lines);
+        if !prefix.is_empty() {
+            let joined = prefix
+                .iter()
+                .map(|t| quote_config_token(t))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !self.children.is_empty() {
+                if !self.active {
+                    lines.push(format!("deactivate {joined}"));
+                }
+                if let Some(ann) = &self.annotation {
+                    lines.push(format!("annotate {joined} {}", quote_config_token(ann)));
+                }
+                if self.protected {
+                    lines.push(format!("protect {joined}"));
+                }
+            }
+        }
+        lines
+    }
+
+    pub fn render_set_relative(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        self.collect_set_lines(&[], &mut lines);
         lines
     }
 
@@ -1094,6 +1403,12 @@ impl ConfigNode {
                 if !self.active {
                     out.push(format!("deactivate {joined}"));
                 }
+                if let Some(ann) = &self.annotation {
+                    out.push(format!("annotate {joined} {}", quote_config_token(ann)));
+                }
+                if self.protected {
+                    out.push(format!("protect {joined}"));
+                }
             }
             return;
         }
@@ -1101,13 +1416,21 @@ impl ConfigNode {
             let mut next = prefix.to_vec();
             next.push(k.clone());
             child.collect_set_lines(&next, out);
-            if !child.active && !child.children.is_empty() {
+            if !child.children.is_empty() {
                 let joined = next
                     .iter()
                     .map(|t| quote_config_token(t))
                     .collect::<Vec<_>>()
                     .join(" ");
-                out.push(format!("deactivate {joined}"));
+                if !child.active {
+                    out.push(format!("deactivate {joined}"));
+                }
+                if let Some(ann) = &child.annotation {
+                    out.push(format!("annotate {joined} {}", quote_config_token(ann)));
+                }
+                if child.protected {
+                    out.push(format!("protect {joined}"));
+                }
             }
         }
     }
@@ -1121,42 +1444,219 @@ impl ConfigNode {
         out
     }
 
-    pub fn render_with_inheritance(&self, path: &[String]) -> String {
+    pub fn render_detail(&self, path: &[String]) -> String {
+        let Some(node) = self.get_path(path) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        Self::render_node_detail(node, 0, &mut out);
+        out
+    }
+
+    fn render_node_detail(node: &ConfigNode, indent: usize, out: &mut String) {
+        let pad = "    ".repeat(indent);
+        for (k, child) in node.ordered_children() {
+            if let Some(ann) = &child.annotation {
+                out.push_str(&format!("{pad}/* {ann} */\n"));
+            }
+            let mut tags = Vec::new();
+            if !child.active {
+                tags.push("inactive");
+            }
+            if child.protected {
+                tags.push("protected");
+            }
+            let meta = if tags.is_empty() {
+                "## active".to_string()
+            } else {
+                format!("## {}", tags.join(", "))
+            };
+            let mut prefix = String::new();
+            if !child.active {
+                prefix.push_str("inactive: ");
+            }
+            if child.protected {
+                prefix.push_str("protect: ");
+            }
+            let qk = quote_config_token(k);
+            if child.children.is_empty() {
+                out.push_str(&format!("{pad}{prefix}{qk}; {meta}\n"));
+            } else if child.children.len() == 1 {
+                let (ck, cc) = child.children.iter().next().unwrap();
+                if cc.children.is_empty() && cc.active && !cc.protected && cc.annotation.is_none() {
+                    let qck = quote_config_token(ck);
+                    out.push_str(&format!("{pad}{prefix}{qk} {qck}; {meta}\n"));
+                } else {
+                    out.push_str(&format!("{pad}{prefix}{qk} {{ {meta}\n"));
+                    Self::render_node_detail(child, indent + 1, out);
+                    out.push_str(&format!("{pad}}}\n"));
+                }
+            } else {
+                out.push_str(&format!("{pad}{prefix}{qk} {{ {meta}\n"));
+                Self::render_node_detail(child, indent + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+        }
+    }
+
+    pub fn render_omit(&self, path: &[String]) -> String {
+        let Some(node) = self.get_path(path) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        Self::render_node_omit(node, 0, &mut out);
+        out
+    }
+
+    fn render_node_omit(node: &ConfigNode, indent: usize, out: &mut String) {
+        let pad = "    ".repeat(indent);
+        for (k, child) in node.ordered_children() {
+            if let Some(ann) = &child.annotation {
+                out.push_str(&format!("{pad}/* {ann} */\n"));
+            }
+            let mut prefix = String::new();
+            if !child.active {
+                prefix.push_str("inactive: ");
+            }
+            if child.protected {
+                prefix.push_str("protect: ");
+            }
+            let qk = quote_config_token(k);
+            // In `| display omit`, omit subtrees containing `omit`, `inactive:` blocks, or secret credentials
+            let should_omit_block = child.children.get("omit").is_some_and(|n| n.active)
+                || matches!(k.as_str(), "encrypted-password" | "pre-shared-key");
+            if should_omit_block && !child.children.is_empty() {
+                out.push_str(&format!("{pad}{prefix}{qk} {{ /* OMITTED */ }}\n"));
+                continue;
+            }
+            if child.children.is_empty() {
+                out.push_str(&format!("{pad}{prefix}{qk};\n"));
+            } else if child.children.len() == 1 {
+                let (ck, cc) = child.children.iter().next().unwrap();
+                if cc.children.is_empty() && cc.active && !cc.protected && cc.annotation.is_none() {
+                    let qck = quote_config_token(ck);
+                    out.push_str(&format!("{pad}{prefix}{qk} {qck};\n"));
+                } else {
+                    out.push_str(&format!("{pad}{prefix}{qk} {{\n"));
+                    Self::render_node_omit(child, indent + 1, out);
+                    out.push_str(&format!("{pad}}}\n"));
+                }
+            } else {
+                out.push_str(&format!("{pad}{prefix}{qk} {{\n"));
+                Self::render_node_omit(child, indent + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+        }
+    }
+
+    pub fn render_json(&self, path: &[String]) -> String {
+        let Some(node) = self.get_path(path) else {
+            return "{\n    \"configuration\": {}\n}".to_string();
+        };
+        let mut out = String::from("{\n    \"configuration\": ");
+        Self::render_node_json(node, 1, &mut out);
+        out.push_str("\n}");
+        out
+    }
+
+    fn render_node_json(node: &ConfigNode, indent: usize, out: &mut String) {
+        let entries: Vec<_> = node.ordered_children();
+        if entries.is_empty() {
+            out.push_str("{}");
+            return;
+        }
+        let pad = "    ".repeat(indent + 1);
+        let close_pad = "    ".repeat(indent);
+        out.push_str("{\n");
+        for (idx, (k, child)) in entries.iter().enumerate() {
+            out.push_str(&format!("{pad}\"{}\": ", escape_json_str(k)));
+            if child.children.is_empty() {
+                if !child.active {
+                    out.push_str("{ \"@inactive\": true }");
+                } else {
+                    out.push_str("true");
+                }
+            } else if child.children.len() == 1 {
+                let (ck, cc) = child.children.iter().next().unwrap();
+                if cc.children.is_empty() && cc.active && !cc.protected && cc.annotation.is_none() {
+                    out.push_str(&format!("\"{}\"", escape_json_str(ck)));
+                } else {
+                    Self::render_node_json(child, indent + 1, out);
+                }
+            } else {
+                Self::render_node_json(child, indent + 1, out);
+            }
+            if idx + 1 < entries.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str(&format!("{close_pad}}}"));
+    }
+
+    pub fn expanded_with_groups(&self) -> ConfigNode {
         let mut expanded = self.clone();
         if let Some(groups) = self.children.get("groups").filter(|n| n.active) {
             Self::expand_apply_groups(&mut expanded, groups);
         }
+        expanded
+    }
+
+    pub fn render_with_inheritance(&self, path: &[String]) -> String {
+        let expanded = self.expanded_with_groups();
         expanded.render_hierarchical(path)
     }
 
-    fn expand_apply_groups(node: &mut ConfigNode, groups: &ConfigNode) {
-        Self::expand_apply_groups_inner(node, groups, true, 0);
+    pub fn expand_apply_groups(node: &mut ConfigNode, groups: &ConfigNode) {
+        let mut path = Vec::new();
+        Self::expand_apply_groups_inner(node, groups, &mut path, true, 0);
     }
 
     fn expand_apply_groups_inner(
         node: &mut ConfigNode,
         groups: &ConfigNode,
+        path: &mut Vec<String>,
         is_root: bool,
         depth: usize,
     ) {
         if depth > 8 {
             return;
         }
-        if let Some(ag) = node.children.get("apply-groups").filter(|n| n.active).cloned() {
-            for (gname, gc) in ag.ordered_children() {
-                if !gc.active {
-                    continue;
-                }
-                if let Some(gnode) = groups.children.get(gname).filter(|n| n.active) {
-                    Self::merge_group_defaults(node, gnode);
-                }
-            }
-        }
-        for (k, child) in node.children.iter_mut() {
+        // Bottom-up first: more specific child-level `apply-groups` take precedence over ancestors
+        let child_keys: Vec<String> = node
+            .ordered_children()
+            .into_iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in child_keys {
             if is_root && k == "groups" {
                 continue;
             }
-            Self::expand_apply_groups_inner(child, groups, false, depth + 1);
+            if k == "apply-groups" || k == "apply-groups-except" {
+                continue;
+            }
+            if let Some(child) = node.children.get_mut(&k) {
+                if !child.active {
+                    continue;
+                }
+                path.push(k);
+                Self::expand_apply_groups_inner(child, groups, path, false, depth + 1);
+                path.pop();
+            }
+        }
+        // Now apply `apply-groups` attached at `path`
+        if let Some(ag) = node.children.get("apply-groups").filter(|n| n.active).cloned() {
+            for (gname, gc) in ag.ordered_children() {
+                if !gc.active || Self::is_group_excluded(node, gname) {
+                    continue;
+                }
+                if let Some(gnode) = groups.children.get(gname).filter(|n| n.active) {
+                    let subnodes = Self::collect_group_subnodes_at(gnode, path);
+                    for sub in subnodes {
+                        Self::merge_group_defaults_at(node, sub, gname, path);
+                    }
+                }
+            }
         }
     }
 
@@ -1279,6 +1779,94 @@ fn escape_xml(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Glob-style wildcard matcher for Junos `groups` `<...>` keys (supports `*`, `?`, `[a-z]`, `[!a-z]`).
+pub(crate) fn junos_wildcard_matches(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    fn rec(pat: &[char], txt: &[char]) -> bool {
+        if pat.is_empty() {
+            return txt.is_empty();
+        }
+        match pat[0] {
+            '*' => {
+                let mut p_next = 1;
+                while p_next < pat.len() && pat[p_next] == '*' {
+                    p_next += 1;
+                }
+                for skip in 0..=txt.len() {
+                    if rec(&pat[p_next..], &txt[skip..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+            '?' => !txt.is_empty() && rec(&pat[1..], &txt[1..]),
+            '[' => {
+                if txt.is_empty() {
+                    return false;
+                }
+                if let Some(end_rel) = pat[1..].iter().position(|&c| c == ']') {
+                    let class = &pat[1..1 + end_rel];
+                    let (neg, body) = if class.first() == Some(&'!') || class.first() == Some(&'^')
+                    {
+                        (true, &class[1..])
+                    } else {
+                        (false, class)
+                    };
+                    let ch = txt[0];
+                    let mut matched = false;
+                    let mut idx = 0;
+                    while idx < body.len() {
+                        if idx + 2 < body.len() && body[idx + 1] == '-' {
+                            if body[idx] <= ch && ch <= body[idx + 2] {
+                                matched = true;
+                            }
+                            idx += 3;
+                        } else {
+                            if body[idx] == ch {
+                                matched = true;
+                            }
+                            idx += 1;
+                        }
+                    }
+                    if matched != neg {
+                        return rec(&pat[2 + end_rel..], &txt[1..]);
+                    }
+                    return false;
+                }
+                txt[0] == '[' && rec(&pat[1..], &txt[1..])
+            }
+            c => !txt.is_empty() && txt[0] == c && rec(&pat[1..], &txt[1..]),
+        }
+    }
+    rec(&pat, &txt)
+}
+
+/// Returns the device's active Junos configuration with all `apply-groups`, `<wildcard>`
+/// templates, and `apply-groups-except` exclusions fully expanded.
+pub fn effective_active_config(dev: &Device) -> ConfigNode {
+    let Some(junos) = &dev.junos else {
+        return ConfigNode::new();
+    };
+    junos.active.expanded_with_groups()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RollbackEntry {
     pub timestamp: String,
@@ -1286,6 +1874,8 @@ pub struct RollbackEntry {
     pub comment: Option<String>,
     pub config: ConfigNode,
 }
+
+pub(crate) const PENDING_COMMIT_AT_KEY: &str = "\x00pending_commit_at";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JunosConfigState {
@@ -1305,6 +1895,21 @@ pub struct JunosConfigState {
 }
 
 impl JunosConfigState {
+    pub fn pending_commit_at(&self) -> Option<&str> {
+        self.saved_files
+            .get(PENDING_COMMIT_AT_KEY)
+            .map(String::as_str)
+    }
+
+    pub fn set_pending_commit_at(&mut self, when: String) {
+        self.saved_files
+            .insert(PENDING_COMMIT_AT_KEY.to_string(), when);
+    }
+
+    pub fn take_pending_commit_at(&mut self) -> Option<String> {
+        self.saved_files.remove(PENDING_COMMIT_AT_KEY)
+    }
+
     pub fn new_default(hostname: &str, kind: DeviceKind, os_mode: SwitchOsMode) -> Self {
         let mut active = ConfigNode::new();
         active.set(&["system".into(), "host-name".into(), hostname.into()]);
@@ -1862,20 +2467,317 @@ pub fn diff_configs(old: &ConfigNode, new: &ConfigNode) -> String {
     diffs.join("\n")
 }
 
+fn policy_term_has_any_from(term: &PolicyTerm) -> bool {
+    term.has_unrecognized_match
+        || term.from_protocol.is_some()
+        || !term.from_protocols.is_empty()
+        || !term.from_protocol_names.is_empty()
+        || term.from_interface.is_some()
+        || !term.from_interfaces.is_empty()
+        || term.from_prefix_list.is_some()
+        || !term.from_prefix_lists.is_empty()
+        || !term.from_prefix_list_filters.is_empty()
+        || !term.from_route_filters.is_empty()
+        || !term.from_route_filters_ext.is_empty()
+        || !term.from_as_paths.is_empty()
+        || !term.from_communities.is_empty()
+}
+
+fn route_filter_matches_ext(
+    route: Ipv4Cidr,
+    filter_cidr: Ipv4Cidr,
+    mode: RouteFilterMatchExt,
+) -> bool {
+    let within = route.prefix_len >= filter_cidr.prefix_len
+        && (u32::from(route.network()) & filter_cidr.mask()) == filter_cidr.network_u32();
+    match mode {
+        RouteFilterMatchExt::Exact => {
+            route.prefix_len == filter_cidr.prefix_len
+                && route.network() == filter_cidr.network()
+        }
+        RouteFilterMatchExt::OrLonger => within,
+        RouteFilterMatchExt::Longer => within && route.prefix_len > filter_cidr.prefix_len,
+        RouteFilterMatchExt::Upto(max_len) => within && route.prefix_len <= max_len,
+        RouteFilterMatchExt::PrefixLengthRange(lo, hi) => {
+            within && route.prefix_len >= lo && route.prefix_len <= hi
+        }
+        RouteFilterMatchExt::Through(end_cidr) => {
+            within
+                && route.prefix_len <= end_cidr.prefix_len
+                && (u32::from(end_cidr.network()) & route.mask()) == route.network_u32()
+        }
+    }
+}
+
+fn route_filter_matches_cidr(
+    route: Ipv4Cidr,
+    filter_cidr: Ipv4Cidr,
+    mode: RouteFilterMatch,
+) -> bool {
+    route_filter_matches_ext(route, filter_cidr, mode.into())
+}
+
+fn policy_term_matches_route(
+    dev: &Device,
+    term: &PolicyTerm,
+    prefix: Ipv4Cidr,
+    proto: Option<RoutingProtocol>,
+    iface: Option<&str>,
+) -> bool {
+    if term.has_unrecognized_match {
+        return false;
+    }
+    if !term.from_protocols.is_empty() {
+        if !proto.is_some_and(|p| term.from_protocols.contains(&p)) {
+            return false;
+        }
+    } else if let Some(req_proto) = term.from_protocol {
+        if proto != Some(req_proto) {
+            return false;
+        }
+    }
+    if !term.from_interfaces.is_empty() {
+        let ok = iface.is_some_and(|i| {
+            let norm_i = crate::protocols::security::normalize_protocol_if_name(i);
+            term.from_interfaces.iter().any(|req_if| {
+                i == req_if
+                    || norm_i == crate::protocols::security::normalize_protocol_if_name(req_if)
+            })
+        });
+        if !ok {
+            return false;
+        }
+    } else if let Some(req_if) = &term.from_interface {
+        let norm_req = crate::protocols::security::normalize_protocol_if_name(req_if);
+        let ok = iface.is_some_and(|i| {
+            i == req_if || crate::protocols::security::normalize_protocol_if_name(i) == norm_req
+        });
+        if !ok {
+            return false;
+        }
+    }
+    if !term.from_prefix_lists.is_empty() {
+        let matched = term.from_prefix_lists.iter().any(|pl_name| {
+            dev.policy_options
+                .prefix_lists
+                .get(pl_name)
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|e| e.prefix_len == prefix.prefix_len && e.network() == prefix.network())
+                })
+        });
+        if !matched {
+            return false;
+        }
+    } else if let Some(pl_name) = &term.from_prefix_list {
+        let Some(entries) = dev.policy_options.prefix_lists.get(pl_name) else {
+            return false;
+        };
+        if !entries
+            .iter()
+            .any(|e| e.prefix_len == prefix.prefix_len && e.network() == prefix.network())
+        {
+            return false;
+        }
+    }
+    if !term.from_prefix_list_filters.is_empty() {
+        let matched = term.from_prefix_list_filters.iter().any(|(pl_name, mode)| {
+            dev.policy_options
+                .prefix_lists
+                .get(pl_name)
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|e| route_filter_matches_ext(prefix, *e, *mode))
+                })
+        });
+        if !matched {
+            return false;
+        }
+    }
+    if !term.from_route_filters_ext.is_empty() {
+        if !term
+            .from_route_filters_ext
+            .iter()
+            .any(|(fc, mode)| route_filter_matches_ext(prefix, *fc, *mode))
+        {
+            return false;
+        }
+    } else if !term.from_route_filters.is_empty()
+        && !term
+            .from_route_filters
+            .iter()
+            .any(|(fc, mode)| route_filter_matches_cidr(prefix, *fc, *mode))
+    {
+        return false;
+    }
+    true
+}
+
+/// Evaluates `[edit routing-options forwarding-table export]` policies for a specific route,
+/// honoring `from` match conditions (`protocol`, `interface`, `prefix-list`, `route-filter`)
+/// and term ordering (`reject` vs `load-balance per-packet`).
+pub fn forwarding_table_allows_ecmp_for_route(
+    dev: &Device,
+    prefix: Ipv4Cidr,
+    proto: Option<RoutingProtocol>,
+    iface: Option<&str>,
+) -> bool {
+    let active = effective_active_config(dev);
+    let Some(exp) = active
+        .get_path(&[
+            "routing-options".into(),
+            "forwarding-table".into(),
+            "export".into(),
+        ])
+        .filter(|n| n.active)
+    else {
+        return false;
+    };
+    for (pname, pnode) in exp.ordered_children() {
+        if !pnode.active {
+            continue;
+        }
+        let Some(stmt) = dev.policy_options.statements.get(pname) else {
+            continue;
+        };
+        for term in &stmt.terms {
+            if !policy_term_matches_route(dev, term, prefix, proto, iface) {
+                continue;
+            }
+            if term.accept == Some(false) {
+                return false;
+            }
+            if term.load_balance_per_packet {
+                return true;
+            }
+            if term.accept == Some(true) {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn protocol_active_in_config(dev: &Device, active: &ConfigNode, proto: RoutingProtocol) -> bool {
+    match proto {
+        RoutingProtocol::Direct => dev.interfaces.values().any(|i| !i.ipv4.is_empty()),
+        RoutingProtocol::Static => !dev.static_routes.is_empty(),
+        RoutingProtocol::Ospf => active
+            .get_path(&["protocols".into(), "ospf".into()])
+            .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active)),
+        RoutingProtocol::Isis => active
+            .get_path(&["protocols".into(), "isis".into()])
+            .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active)),
+        RoutingProtocol::Rip => active
+            .get_path(&["protocols".into(), "rip".into()])
+            .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active)),
+        RoutingProtocol::Bgp | RoutingProtocol::L3Vpn => active
+            .get_path(&["protocols".into(), "bgp".into()])
+            .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active)),
+        RoutingProtocol::Ldp => active
+            .get_path(&["protocols".into(), "ldp".into()])
+            .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active)),
+    }
+}
+
+fn compute_forwarding_table_ecmp(dev: &Device, active: &ConfigNode) -> bool {
+    let Some(exp) = active
+        .get_path(&[
+            "routing-options".into(),
+            "forwarding-table".into(),
+            "export".into(),
+        ])
+        .filter(|n| n.active)
+    else {
+        return false;
+    };
+    for (pname, pnode) in exp.ordered_children() {
+        if !pnode.active {
+            continue;
+        }
+        let Some(stmt) = dev.policy_options.statements.get(pname) else {
+            continue;
+        };
+        for term in &stmt.terms {
+            let unconditional = !policy_term_has_any_from(term);
+            if unconditional && term.accept == Some(false) {
+                return false;
+            }
+            if term.accept == Some(false) {
+                continue;
+            }
+            if !term.load_balance_per_packet {
+                if unconditional && term.accept == Some(true) {
+                    return false;
+                }
+                continue;
+            }
+            if term.has_unrecognized_match {
+                continue;
+            }
+            // Term requests `load-balance per-packet`: verify its `from` constraints can match
+            if !term.from_protocols.is_empty() {
+                if !term
+                    .from_protocols
+                    .iter()
+                    .any(|p| protocol_active_in_config(dev, active, *p))
+                {
+                    continue;
+                }
+            } else if let Some(req_proto) = term.from_protocol {
+                if !protocol_active_in_config(dev, active, req_proto) {
+                    continue;
+                }
+            }
+            if !term.from_interfaces.is_empty() {
+                let any_if = term.from_interfaces.iter().any(|req_if| {
+                    let norm = crate::protocols::security::normalize_protocol_if_name(req_if);
+                    dev.interfaces.contains_key(req_if) || dev.interfaces.contains_key(&norm)
+                });
+                if !any_if {
+                    continue;
+                }
+            } else if let Some(req_if) = &term.from_interface {
+                let norm = crate::protocols::security::normalize_protocol_if_name(req_if);
+                if !dev.interfaces.contains_key(req_if) && !dev.interfaces.contains_key(&norm) {
+                    continue;
+                }
+            }
+            if !term.from_prefix_lists.is_empty() {
+                let any_pl = term.from_prefix_lists.iter().any(|pl_name| {
+                    dev.policy_options
+                        .prefix_lists
+                        .get(pl_name)
+                        .is_some_and(|v| !v.is_empty())
+                });
+                if !any_pl {
+                    continue;
+                }
+            } else if let Some(pl_name) = &term.from_prefix_list {
+                if dev
+                    .policy_options
+                    .prefix_lists
+                    .get(pl_name)
+                    .is_none_or(Vec::is_empty)
+                {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Compiles `device.junos.active` into live interfaces, VLANs, and static routes.
 pub fn apply_junos_config(device: &mut Device) {
     let Some(junos) = device.junos.clone() else {
         return;
     };
-    let expanded_active;
-    let active = if let Some(groups) = junos.active.children.get("groups").filter(|n| n.active) {
-        let mut e = junos.active.clone();
-        ConfigNode::expand_apply_groups(&mut e, groups);
-        expanded_active = e;
-        &expanded_active
-    } else {
-        &junos.active
-    };
+    let expanded_active = junos.active.expanded_with_groups();
+    let active = &expanded_active;
 
     // 1. system host-name
     if let Some(sys) = active
@@ -2387,6 +3289,21 @@ pub fn apply_junos_config(device: &mut Device) {
         }
     }
     device.lag_members = lag_members;
+    // Preserve prior VRRP (is_master, master_ip) across config re-apply so `no-preempt`
+    // incumbents survive CLI commits without resetting to hardcoded `is_master: true`.
+    let prev_vrrp: BTreeMap<(String, u8), (bool, Ipv4Addr)> = device
+        .vrrp_groups
+        .iter()
+        .map(|v| ((v.interface.clone(), v.group_id), (v.is_master, v.master_ip)))
+        .collect();
+    for vg in &mut vrrp_groups {
+        if let Some(&(was_master, prev_master_ip)) =
+            prev_vrrp.get(&(vg.interface.clone(), vg.group_id))
+        {
+            vg.is_master = was_master;
+            vg.master_ip = prev_master_ip;
+        }
+    }
     device.vrrp_groups = vrrp_groups;
 
     // Apply Legacy `vlans <name> interface <if.0>` bindings for ports without explicit family ethernet-switching
@@ -2428,23 +3345,7 @@ pub fn apply_junos_config(device: &mut Device) {
     device.firewall_filters = fw4;
     device.firewall_filters_v6 = fw6;
     device.policy_options = parse_policy_options(active);
-    device.ecmp_load_balance = active
-        .get_path(&[
-            "routing-options".into(),
-            "forwarding-table".into(),
-            "export".into(),
-        ])
-        .filter(|n| n.active)
-        .is_some_and(|exp| {
-            exp.children.iter().any(|(pname, pnode)| {
-                pnode.active
-                    && device
-                        .policy_options
-                        .statements
-                        .get(pname)
-                        .is_some_and(|st| st.terms.iter().any(|t| t.load_balance_per_packet))
-            })
-        });
+    device.ecmp_load_balance = compute_forwarding_table_ecmp(device, active);
 
     // 6. Parse routing-instances (virtual-router / vrf)
     let mut instances = BTreeMap::new();
@@ -2851,7 +3752,7 @@ fn parse_unit_vrrp(unit_node: &ConfigNode, if_name: &str) -> Vec<VrrpGroupState>
         if !cnode.active {
             continue;
         }
-        let Ok(local_cidr) = cidr_str.parse::<Ipv4Cidr>() else {
+        let Ok(_local_cidr) = cidr_str.parse::<Ipv4Cidr>() else {
             continue;
         };
         let Some(vg) = cnode.children.get("vrrp-group").filter(|n| n.active) else {
@@ -2864,9 +3765,6 @@ fn parse_unit_vrrp(unit_node: &ConfigNode, if_name: &str) -> Vec<VrrpGroupState>
             let Ok(gid) = gid_str.parse::<u8>() else {
                 continue;
             };
-            if gid == 0 {
-                continue;
-            }
             let Some(vip) = gnode
                 .children
                 .get("virtual-address")
@@ -2882,7 +3780,7 @@ fn parse_unit_vrrp(unit_node: &ConfigNode, if_name: &str) -> Vec<VrrpGroupState>
                 .filter(|n| n.active)
                 .and_then(first_active_key)
                 .and_then(|s| s.parse::<u8>().ok())
-                .filter(|&p| (1..=254).contains(&p))
+                .filter(|&p| (1..=255).contains(&p))
                 .unwrap_or(100);
             out.push(VrrpGroupState {
                 interface: if_name.to_string(),
@@ -2890,8 +3788,8 @@ fn parse_unit_vrrp(unit_node: &ConfigNode, if_name: &str) -> Vec<VrrpGroupState>
                 virtual_ip: vip,
                 virtual_mac: MacAddr([0x00, 0x00, 0x5e, 0x00, 0x01, gid]),
                 priority: prio,
-                is_master: true,
-                master_ip: local_cidr.addr,
+                is_master: false,
+                master_ip: Ipv4Addr::UNSPECIFIED,
             });
         }
     }
@@ -2940,7 +3838,15 @@ fn parse_port_security(active: &ConfigNode) -> BTreeMap<String, PortSecurityConf
             });
             let shutdown_on_violation = inode
                 .get_path(&["mac-limit".into(), "action".into(), "shutdown".into()])
-                .is_some_and(|n| n.active);
+                .is_some_and(|n| n.active)
+                || lim_node.is_some_and(|n| {
+                    n.ordered_children().into_iter().any(|(k, c)| {
+                        c.active
+                            && k.parse::<usize>().is_ok()
+                            && c.get_path(&["action".into(), "shutdown".into()])
+                                .is_some_and(|s| s.active)
+                    })
+                });
             let static_macs = BTreeMap::new();
             let allowed_macs = collect_allowed_macs(inode);
             if lim.is_some() || shutdown_on_violation || !allowed_macs.is_empty() {
@@ -2977,7 +3883,15 @@ fn parse_port_security(active: &ConfigNode) -> BTreeMap<String, PortSecurityConf
                 .and_then(|n| n.children.get("packet-action"))
                 .or_else(|| inode.children.get("packet-action"))
                 .filter(|n| n.active)
-                .is_some_and(|n| n.children.get("shutdown").is_some_and(|s| s.active));
+                .is_some_and(|n| n.children.get("shutdown").is_some_and(|s| s.active))
+                || iml_node.is_some_and(|n| {
+                    n.ordered_children().into_iter().any(|(k, c)| {
+                        c.active
+                            && k.parse::<usize>().is_ok()
+                            && c.get_path(&["packet-action".into(), "shutdown".into()])
+                                .is_some_and(|s| s.active)
+                    })
+                });
             let allowed_macs = collect_allowed_macs(inode);
             if lim.is_some() || shutdown_on_violation || !allowed_macs.is_empty() {
                 map.insert(
@@ -4185,9 +5099,9 @@ fn validate_active_semantics(
                                         let gid = gid_s.parse::<u16>().map_err(|_| {
                                             format!("error: invalid vrrp-group '{gid_s}' on {if_name}.{uid}")
                                         })?;
-                                        if !(1..=255).contains(&gid) {
+                                        if gid > 255 {
                                             return Err(format!(
-                                                "error: vrrp-group {gid} out of range (1..=255) on {if_name}.{uid}"
+                                                "error: vrrp-group {gid} out of range (0..=255) on {if_name}.{uid}"
                                             ));
                                         }
                                         if let Some(prio_s) = gnode
@@ -4199,9 +5113,9 @@ fn validate_active_semantics(
                                             let prio = prio_s.parse::<u16>().map_err(|_| {
                                                 format!("error: invalid VRRP priority '{prio_s}' on {if_name}.{uid} group {gid}")
                                             })?;
-                                            if !(1..=254).contains(&prio) {
+                                            if !(1..=255).contains(&prio) {
                                                 return Err(format!(
-                                                    "error: VRRP priority {prio} out of range (1..=254) on {if_name}.{uid} group {gid}"
+                                                    "error: VRRP priority {prio} out of range (1..=255) on {if_name}.{uid} group {gid}"
                                                 ));
                                             }
                                         }
@@ -4337,9 +5251,9 @@ fn validate_active_semantics(
                 .filter(|n| n.active)
                 .and_then(first_active_key)
             {
-                if !matches!(it.as_str(), "virtual-router" | "vrf") {
+                if !matches!(it.as_str(), "virtual-router" | "vrf" | "forwarding") {
                     return Err(format!(
-                        "error: invalid instance-type '{it}' in routing-instance '{rname}' (expected 'virtual-router' or 'vrf')"
+                        "error: invalid instance-type '{it}' in routing-instance '{rname}' (expected 'virtual-router', 'vrf', or 'forwarding')"
                     ));
                 }
             }

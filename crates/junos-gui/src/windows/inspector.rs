@@ -1,5 +1,5 @@
 use egui::{Color32, RichText};
-use junos_core::{L2Payload, L3Payload, SimMode};
+use junos_core::{L2Payload, L3Payload, SimMode, TcpFlags};
 
 use crate::app_state::LabApp;
 
@@ -240,6 +240,29 @@ pub fn format_tcp_flags(flags: u8) -> String {
     }
 }
 
+fn tcp_flags_to_bits(tf: TcpFlags) -> u8 {
+    let mut bits = 0u8;
+    if tf.fin {
+        bits |= 0x01;
+    }
+    if tf.syn {
+        bits |= 0x02;
+    }
+    if tf.rst {
+        bits |= 0x04;
+    }
+    if tf.psh {
+        bits |= 0x08;
+    }
+    if tf.ack {
+        bits |= 0x10;
+    }
+    if tf.urg {
+        bits |= 0x20;
+    }
+    bits
+}
+
 fn inferred_tcp_flags(is_reply: bool, ok: bool, detail: &str) -> u8 {
     let upper = detail.to_ascii_uppercase();
     let mut bits = 0u8;
@@ -294,6 +317,33 @@ fn format_frame_details_styled(frame: &junos_core::EthernetFrame) -> Vec<(String
             Some(Color32::from_rgb(192, 132, 252)),
         ));
     }
+    if let Some(esp) = &frame.esp {
+        let outer = match (esp.outer_src, esp.outer_dst) {
+            (Some(s), Some(d)) => format!(" | Outer {s} -> {d}"),
+            (Some(s), None) => format!(" | Outer src={s}"),
+            (None, Some(d)) => format!(" | Outer dst={d}"),
+            (None, None) => String::new(),
+        };
+        let mut algos = Vec::new();
+        if !esp.encryption.is_empty() {
+            algos.push(esp.encryption.as_str());
+        }
+        if !esp.authentication.is_empty() {
+            algos.push(esp.authentication.as_str());
+        }
+        let algo_str = if algos.is_empty() {
+            String::new()
+        } else {
+            format!(" | {}", algos.join("/"))
+        };
+        lines.push((
+            format!(
+                "    ESP (IPsec Tunnel, Proto=50): SPI=0x{:08x} Seq={}{}{}",
+                esp.spi, esp.seq, outer, algo_str
+            ),
+            Some(Color32::from_rgb(251, 191, 36)),
+        ));
+    }
     let len_str = frame
         .l3_data_bytes
         .map(|sz| format!(" | Len={sz}B"))
@@ -310,7 +360,7 @@ fn format_frame_details_styled(frame: &junos_core::EthernetFrame) -> Vec<(String
         }
         L2Payload::Ipv4(ip) => {
             let proto_name = ip_protocol_name(ip.protocol);
-            let l4 = format_l3_payload(ip.protocol, &ip.payload);
+            let l4 = format_l3_payload(ip.protocol, &ip.payload, frame.tcp_flags);
             let col = (ip.protocol == 50).then_some(Color32::from_rgb(251, 191, 36));
             lines.push((
                 format!(
@@ -322,7 +372,7 @@ fn format_frame_details_styled(frame: &junos_core::EthernetFrame) -> Vec<(String
         }
         L2Payload::Ipv6(ip6) => {
             let nh_name = ip_protocol_name(ip6.next_header);
-            let l4 = format_l3_payload(ip6.next_header, &ip6.payload);
+            let l4 = format_l3_payload(ip6.next_header, &ip6.payload, frame.tcp_flags);
             let col = (ip6.next_header == 50).then_some(Color32::from_rgb(251, 191, 36));
             lines.push((
                 format!(
@@ -363,17 +413,15 @@ fn format_frame_details_styled(frame: &junos_core::EthernetFrame) -> Vec<(String
     lines
 }
 
-fn format_l3_payload(ip_proto: u8, payload: &L3Payload) -> String {
-    // Integrator glue note: if `L3Payload::Esp { spi, seq, .. }` is added to `packet.rs`,
-    // match it here directly and display SPI/Seq alongside the encapsulated payload.
+fn format_l3_payload(ip_proto: u8, payload: &L3Payload, tcp_flags: Option<TcpFlags>) -> String {
     if ip_proto == 50 {
-        let inner = format_l3_payload_inner(payload);
+        let inner = format_l3_payload_inner(payload, tcp_flags);
         return format!("ESP (IPsec Encrypted Payload, Proto=50) [inner: {inner}]");
     }
-    format_l3_payload_inner(payload)
+    format_l3_payload_inner(payload, tcp_flags)
 }
 
-fn format_l3_payload_inner(payload: &L3Payload) -> String {
+fn format_l3_payload_inner(payload: &L3Payload, tcp_flags: Option<TcpFlags>) -> String {
     match payload {
         L3Payload::Icmp(i) => match i {
             junos_core::IcmpPacket::EchoRequest { id, seq } => {
@@ -392,13 +440,20 @@ fn format_l3_payload_inner(payload: &L3Payload) -> String {
             path,
             status_code,
         } => {
-            // Integrator glue note: if `tcp_flags: u8` is added to `HttpProbe` in `packet.rs`,
-            // pass `*tcp_flags` directly into `format_tcp_flags(*tcp_flags)`.
-            let flags = format_tcp_flags(inferred_tcp_flags(*is_reply, *status_code < 400, ""));
+            let bits = tcp_flags
+                .map(tcp_flags_to_bits)
+                .unwrap_or_else(|| inferred_tcp_flags(*is_reply, *status_code < 400, ""));
+            let flags = format_tcp_flags(bits);
+            let seq_part = match tcp_flags {
+                Some(tf) if tf.seq != 0 || tf.ack_num != 0 => {
+                    format!(" seq={} ack={}", tf.seq, tf.ack_num)
+                }
+                _ => String::new(),
+            };
             if *is_reply {
-                format!("TCP {src_port}->{dst_port} [{flags}] HTTP {status_code}")
+                format!("TCP {src_port}->{dst_port} [{flags}]{seq_part} HTTP {status_code}")
             } else {
-                format!("TCP {src_port}->{dst_port} [{flags}] HTTP GET {path}")
+                format!("TCP {src_port}->{dst_port} [{flags}]{seq_part} HTTP GET {path}")
             }
         }
         L3Payload::Dhcp(d) => {
@@ -471,11 +526,18 @@ fn format_l3_payload_inner(payload: &L3Payload) -> String {
                 "REQ"
             };
             if !proto.is_udp() {
-                // Integrator glue note: if `tcp_flags: u8` is added to `ServiceProbe` in `packet.rs`,
-                // pass `*tcp_flags` directly into `format_tcp_flags(*tcp_flags)`.
-                let flags = format_tcp_flags(inferred_tcp_flags(*is_reply, *ok, detail));
+                let bits = tcp_flags
+                    .map(tcp_flags_to_bits)
+                    .unwrap_or_else(|| inferred_tcp_flags(*is_reply, *ok, detail));
+                let flags = format_tcp_flags(bits);
+                let seq_part = match tcp_flags {
+                    Some(tf) if tf.seq != 0 || tf.ack_num != 0 => {
+                        format!(" seq={} ack={}", tf.seq, tf.ack_num)
+                    }
+                    _ => String::new(),
+                };
                 format!(
-                    "{} TCP {src_port}->{dst_port} [{flags}] {status} ({detail})",
+                    "{} TCP {src_port}->{dst_port} [{flags}]{seq_part} {status} ({detail})",
                     proto.label()
                 )
             } else {
@@ -492,8 +554,8 @@ fn format_l3_payload_inner(payload: &L3Payload) -> String {
 mod tests {
     use super::*;
     use junos_core::{
-        DhcpOp, DhcpPacket, EthernetFrame, Ipv4Cidr, Ipv4Packet, Ipv6Cidr, Ipv6Packet, MacAddr,
-        MplsLabel, ServiceProto,
+        DhcpOp, DhcpPacket, EspHeader, EthernetFrame, Ipv4Cidr, Ipv4Packet, Ipv6Cidr, Ipv6Packet,
+        MacAddr, MplsLabel, ServiceProto, TcpFlags,
     };
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -530,10 +592,24 @@ mod tests {
             bos: true,
             ttl: 62,
         });
+        esp_frame.esp = Some(EspHeader {
+            spi: 0x1001_beef,
+            seq: 7,
+            outer_src: Some(Ipv4Addr::new(203, 0, 113, 1)),
+            outer_dst: Some(Ipv4Addr::new(203, 0, 113, 2)),
+            encryption: "aes-256-cbc".into(),
+            authentication: "hmac-sha-256-128".into(),
+        });
         let esp_lines = format_frame_details_lines(&esp_frame).join("\n");
         assert!(esp_lines.contains("EXP=5"), "missing MPLS EXP: {esp_lines}");
         assert!(esp_lines.contains("TTL=62"), "missing MPLS TTL: {esp_lines}");
         assert!(esp_lines.contains("Proto=50 (ESP)"), "missing IP proto 50: {esp_lines}");
+        assert!(esp_lines.contains("SPI=0x1001beef"), "missing ESP SPI: {esp_lines}");
+        assert!(esp_lines.contains("Seq=7"), "missing ESP Seq: {esp_lines}");
+        assert!(
+            esp_lines.contains("aes-256-cbc/hmac-sha-256-128"),
+            "missing ESP algorithms: {esp_lines}"
+        );
         assert!(esp_lines.contains("ESP (IPsec Encrypted Payload"), "missing ESP decode: {esp_lines}");
 
         // 2. NDP NS and NA
@@ -590,10 +666,10 @@ mod tests {
         assert!(na_lines.contains("NDP NA (Type 136) 2001:db8:1::1 is-at"), "{na_lines}");
         assert!(na_lines.contains(&mac_b.to_string()), "{na_lines}");
 
-        // 3. TCP flags decoding on HTTP & SSH
+        // 3. TCP flags decoding on HTTP & SSH (direct frame.tcp_flags + None fallback)
         assert_eq!(format_tcp_flags(0x02 | 0x10), "SYN,ACK");
         assert_eq!(format_tcp_flags(0x04 | 0x10), "ACK,RST");
-        let http_frame = EthernetFrame::new(
+        let mut http_frame = EthernetFrame::new(
             4,
             mac_a,
             mac_b,
@@ -615,7 +691,23 @@ mod tests {
         );
         let http_lines = format_frame_details_lines(&http_frame).join("\n");
         assert!(http_lines.contains("Proto=6 (TCP)"), "{http_lines}");
-        assert!(http_lines.contains("[SYN,PSH]"), "{http_lines}");
+        assert!(http_lines.contains("[SYN]"), "{http_lines}");
+        http_frame.tcp_flags = Some(TcpFlags {
+            syn: true,
+            ack: true,
+            psh: true,
+            seq: 100,
+            ack_num: 200,
+            ..TcpFlags::default()
+        });
+        let http_explicit = format_frame_details_lines(&http_frame).join("\n");
+        assert!(
+            http_explicit.contains("[SYN,ACK,PSH] seq=100 ack=200"),
+            "{http_explicit}"
+        );
+        http_frame.tcp_flags = None;
+        let http_fallback = format_frame_details_lines(&http_frame).join("\n");
+        assert!(http_fallback.contains("[SYN,PSH]"), "{http_fallback}");
 
         // 4. DHCP options (Opt1 mask, Opt3 router, Opt6 dns, Opt54 server)
         let dhcp_frame = EthernetFrame::new(

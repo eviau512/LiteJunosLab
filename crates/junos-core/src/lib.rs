@@ -11,8 +11,9 @@ pub mod storage;
 pub mod wireless;
 
 pub use engine::{
-    HttpProbeResult, InFlightPacket, PacketTraceRecord, PingResult, PingResultV6, SimEngine,
-    SimMode, TracerouteHop, TracerouteHopV6, TracerouteResult, TracerouteResultV6,
+    format_forwarding_table_with_options, HttpProbeResult, InFlightPacket, PacketTraceRecord,
+    PingResult, PingResultV6, SimEngine, SimMode, TracerouteHop, TracerouteHopV6,
+    TracerouteResult, TracerouteResultV6,
 };
 pub use host::{
     browser_fetch, evaluate_ipv4_firewall, evaluate_ipv6_firewall, execute_pc_command,
@@ -32,16 +33,18 @@ pub use model::{
     MacTableEntry, RouteNextHop, StaticRoute, SwitchOsMode, SwitchPortMode, Topology, VlanConfig,
 };
 pub use packet::{
-    ArpOp, ArpPacket, DhcpOp, DhcpPacket, DnsOp, DnsPacket, Dot1QTag, EthernetFrame, IcmpPacket,
-    Ipv4Packet, Ipv6Packet, L2Payload, L3Payload, MplsLabel, ServiceProto,
+    ArpOp, ArpPacket, DhcpOp, DhcpPacket, DnsOp, DnsPacket, Dot1QTag, EmbeddedFlowV4,
+    EmbeddedFlowV6, EspHeader, EthernetFrame, IcmpPacket, Ipv4Packet, Ipv6Packet, L2Payload,
+    L3Payload, MplsLabel, ServiceProto, TcpFlags,
 };
 pub use protocols::{
-    advance_commit_confirmed_timers, recompute_control_plane, BgpPeerState, DhcpRelayConfig,
-    Dot1xPortState, DynamicRoute, FirewallActionKind, FirewallFilter, FirewallMatchProto,
-    FirewallTerm, InstanceType, IsisAdjacency, JunosDhcpPool, LldpNeighbor, MplsAction,
-    MplsLfibEntry, NatKind, NatRule, OspfNeighbor, PolicyOptions, PolicyStatement, PolicyTerm,
-    PortSecurityConfig, RipNeighbor, RouteNextHopV6, RoutingInstance, RoutingProtocol,
-    StaticRouteV6, StpPortState, StpRole, StpState, VrrpGroupState,
+    advance_commit_confirmed_timers, recompute_control_plane, BfdSessionState, BgpPeerState,
+    CommunityAction, DhcpRelayConfig, Dot1xPortState, DynamicRoute, DynamicRouteV6,
+    FirewallActionKind, FirewallFilter, FirewallMatchProto, FirewallPolicer, FirewallTerm,
+    InstanceType, IsisAdjacency, JunosDhcpPool, LldpNeighbor, MplsAction, MplsLfibEntry, NatKind,
+    NatMatchScope, NatRule, OspfNeighbor, PolicyOptions, PolicyStatement, PolicyTerm,
+    PortSecurityConfig, RipNeighbor, RouteFilterMatchExt, RouteNextHopV6, RoutingInstance,
+    RoutingProtocol, RsvpLspState, StaticRouteV6, StpPortState, StpRole, StpState, VrrpGroupState,
 };
 pub use storage::{load_from_string, save_to_string, ProjectFile};
 pub use wireless::{

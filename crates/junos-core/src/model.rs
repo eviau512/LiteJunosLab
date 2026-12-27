@@ -8,10 +8,10 @@ use crate::host::{DnsRecord, HostState};
 use crate::junos::{apply_junos_config, JunosConfigState};
 use crate::protocols::security::SecurityState;
 use crate::protocols::types::{
-    BgpPeerState, DhcpRelayConfig, Dot1xPortState, DynamicRoute, FirewallFilter, IsisAdjacency,
-    JunosDhcpLease, JunosDhcpPool, LldpNeighbor, MplsLfibEntry, NatRule, OspfNeighbor,
-    PolicyOptions, PortSecurityConfig, RipNeighbor, RoutingInstance, StaticRouteV6, StpPortState,
-    VrrpGroupState,
+    BgpPeerState, DhcpRelayConfig, Dot1xPortState, DynamicRoute, DynamicRouteV6, FirewallFilter,
+    IsisAdjacency, JunosDhcpLease, JunosDhcpPool, LldpNeighbor, MplsLfibEntry, NatRule,
+    OspfNeighbor, PolicyOptions, PortSecurityConfig, RipNeighbor, RoutingInstance, StaticRouteV6,
+    StpPortState, VrrpGroupState,
 };
 use crate::wireless::{AcControllerState, AcStyle, ApState, WirelessSecurity, WlanProfile};
 
@@ -497,6 +497,101 @@ pub struct ArpEntry {
     pub interface: String,
 }
 
+mod serde_junos_dhcp_leases {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(
+        map: &BTreeMap<MacAddr, JunosDhcpLease>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let str_map: BTreeMap<String, &JunosDhcpLease> =
+            map.iter().map(|(k, v)| (k.to_string(), v)).collect();
+        str_map.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<MacAddr, JunosDhcpLease>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let str_map = BTreeMap::<String, JunosDhcpLease>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in str_map {
+            let mac = k.parse::<MacAddr>().map_err(serde::de::Error::custom)?;
+            out.insert(mac, v);
+        }
+        Ok(out)
+    }
+}
+
+mod serde_dot1x_ports {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Dot1xPortSerde {
+        enabled: bool,
+        #[serde(default)]
+        authenticated_macs: BTreeMap<String, String>,
+    }
+
+    pub fn serialize<S>(
+        map: &BTreeMap<String, Dot1xPortState>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let proxy: BTreeMap<&String, Dot1xPortSerde> = map
+            .iter()
+            .map(|(ifn, st)| {
+                (
+                    ifn,
+                    Dot1xPortSerde {
+                        enabled: st.enabled,
+                        authenticated_macs: st
+                            .authenticated_macs
+                            .iter()
+                            .map(|(m, u)| (m.to_string(), u.clone()))
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        proxy.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, Dot1xPortState>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let proxy = BTreeMap::<String, Dot1xPortSerde>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (ifn, st) in proxy {
+            let mut auth = BTreeMap::new();
+            for (m_str, u) in st.authenticated_macs {
+                let mac = m_str.parse::<MacAddr>().map_err(serde::de::Error::custom)?;
+                auth.insert(mac, u);
+            }
+            out.insert(
+                ifn,
+                Dot1xPortState {
+                    enabled: st.enabled,
+                    authenticated_macs: auth,
+                },
+            );
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub id: DeviceId,
@@ -511,11 +606,17 @@ pub struct Device {
     pub static_routes_v6: Vec<StaticRouteV6>,
     #[serde(skip)]
     pub dynamic_routes: Vec<DynamicRoute>,
+    #[serde(default)]
+    pub dynamic_routes_v6: Vec<DynamicRouteV6>,
     #[serde(skip)]
     pub mac_table: BTreeMap<(u16, MacAddr), MacTableEntry>,
     pub arp_table: BTreeMap<Ipv4Addr, ArpEntry>,
     #[serde(skip)]
+    pub arp_cache_by_if: BTreeMap<(String, Ipv4Addr), MacAddr>,
+    #[serde(skip)]
     pub ndp_table: BTreeMap<Ipv6Addr, MacAddr>,
+    #[serde(skip)]
+    pub ndp_cache_by_if: BTreeMap<(String, Ipv6Addr), MacAddr>,
     #[serde(skip)]
     pub lldp_neighbors: BTreeMap<String, LldpNeighbor>,
     #[serde(skip)]
@@ -554,11 +655,11 @@ pub struct Device {
     pub rip_neighbors: Vec<RipNeighbor>,
     #[serde(skip)]
     pub port_security: BTreeMap<String, PortSecurityConfig>,
-    #[serde(skip)]
+    #[serde(default, with = "serde_dot1x_ports")]
     pub dot1x_ports: BTreeMap<String, Dot1xPortState>,
     #[serde(skip)]
     pub junos_dhcp_pools: Vec<JunosDhcpPool>,
-    #[serde(skip)]
+    #[serde(default, with = "serde_junos_dhcp_leases")]
     pub junos_dhcp_leases: BTreeMap<MacAddr, JunosDhcpLease>,
     #[serde(skip)]
     pub dhcp_relay: Option<DhcpRelayConfig>,
@@ -697,9 +798,12 @@ impl Device {
             static_routes: Vec::new(),
             static_routes_v6: Vec::new(),
             dynamic_routes: Vec::new(),
+            dynamic_routes_v6: Vec::new(),
             mac_table: BTreeMap::new(),
             arp_table: BTreeMap::new(),
+            arp_cache_by_if: BTreeMap::new(),
             ndp_table: BTreeMap::new(),
+            ndp_cache_by_if: BTreeMap::new(),
             lldp_neighbors: BTreeMap::new(),
             stp_ports: BTreeMap::new(),
             lag_members: BTreeMap::new(),
@@ -785,6 +889,22 @@ impl Device {
         let mut out = Vec::new();
         for iface in self.interfaces.values() {
             if iface.is_up() {
+                for cidr in &iface.ipv6 {
+                    out.push((iface.name.clone(), *cidr));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn global_l3_ipv6s(&self) -> Vec<(String, Ipv6Cidr)> {
+        self.l3_ipv6s_in_vrf(None)
+    }
+
+    pub fn l3_ipv6s_in_vrf(&self, vrf: Option<&str>) -> Vec<(String, Ipv6Cidr)> {
+        let mut out = Vec::new();
+        for iface in self.interfaces.values() {
+            if iface.is_up() && iface.routing_instance.as_deref() == vrf {
                 for cidr in &iface.ipv6 {
                     out.push((iface.name.clone(), *cidr));
                 }
