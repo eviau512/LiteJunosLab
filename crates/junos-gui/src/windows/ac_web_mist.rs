@@ -180,6 +180,9 @@ pub fn render_mist_ac_web(
                             ui.colored_label(Color32::from_rgb(248, 113, 113), &state.wlan_error);
                         }
                     }
+                    if mutated {
+                        junos_core::sync_ap_adoptions(topo);
+                    }
                 }
                 MistSection::Clients => {
                     ui.heading("Connected Wi-Fi Clients");
@@ -227,4 +230,127 @@ fn sle_badge(ui: &mut egui::Ui, title: &str, pct: &str, color: Color32) {
             ui.label(RichText::new(pct).size(22.0).strong().color(color));
             ui.label(RichText::new(title).small().color(Color32::GRAY));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{render_mist_ac_web, MistAcUiState, MistSection};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+    use junos_core::{sync_ap_adoptions, Topology};
+
+    #[test]
+    fn test_mist_ac_wlan_toggle_syncs_ap_adoption_and_disconnects_clients() {
+        let mut topo = Topology::starter_wireless_ac_lab();
+        sync_ap_adoptions(&mut topo);
+
+        let ac_id = topo
+            .devices
+            .values()
+            .find(|d| d.kind == junos_core::DeviceKind::MistAc)
+            .expect("starter wireless lab has MistAc")
+            .id;
+        let ap_id = topo
+            .devices
+            .values()
+            .find(|d| d.ap.as_ref().is_some_and(|a| a.adopted_by == Some(ac_id)))
+            .expect("AP adopted by MistAc")
+            .id;
+        let ssid = topo.devices[&ac_id].ac.as_ref().unwrap().wlans[0]
+            .ssid
+            .clone();
+
+        let pc_id = topo
+            .devices
+            .values()
+            .find(|d| d.kind == junos_core::DeviceKind::Pc)
+            .expect("starter wireless lab has PC")
+            .id;
+        if let Some(d) = topo.devices.get_mut(&pc_id) {
+            if let Some(h) = &mut d.host {
+                h.wlan_connected_ap = Some(ap_id);
+                h.wlan_ssid = Some(ssid);
+            }
+            junos_core::HostState::apply_to_device_interfaces(d);
+        }
+        sync_ap_adoptions(&mut topo);
+        assert_eq!(
+            topo.devices[&pc_id].host.as_ref().unwrap().wlan_connected_ap,
+            Some(ap_id)
+        );
+        assert!(topo.devices[&ap_id].interfaces["wlan0"].link_up);
+
+        let ctx = egui::Context::default();
+        let mut ui_state = MistAcUiState {
+            section: MistSection::Wlans,
+            ..Default::default()
+        };
+
+        let run_frame = |ctx: &egui::Context,
+                         topo: &mut Topology,
+                         ui_state: &mut MistAcUiState,
+                         events: Vec<Event>|
+         -> (bool, Option<Pos2>) {
+            let mut mutated = false;
+            let mut found = None;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    mutated = render_mist_ac_web(ui, ac_id, topo, ui_state);
+                });
+            });
+            for clipped in &full.shapes {
+                if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                    if ts.galley.text() == "Active" {
+                        found = Some(ts.pos + Vec2::new(-10.0, 6.0));
+                    }
+                }
+            }
+            (mutated, found)
+        };
+
+        let (m0, pos0) = run_frame(&ctx, &mut topo, &mut ui_state, vec![]);
+        assert!(!m0);
+        let click_pos = pos0.expect("should locate Active checkbox in Mist AC UI");
+
+        let _ = run_frame(
+            &ctx,
+            &mut topo,
+            &mut ui_state,
+            vec![
+                Event::PointerMoved(click_pos),
+                Event::PointerButton {
+                    pos: click_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let (m2, _) = run_frame(
+            &ctx,
+            &mut topo,
+            &mut ui_state,
+            vec![Event::PointerButton {
+                pos: click_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(m2, "toggling Active checkbox must report mutated=true");
+        assert!(!topo.devices[&ac_id].ac.as_ref().unwrap().wlans[0].enabled);
+        assert_eq!(
+            topo.devices[&pc_id].host.as_ref().unwrap().wlan_connected_ap,
+            None,
+            "disabling WLAN via Mist AC UI must immediately disconnect associated client"
+        );
+        assert!(
+            !topo.devices[&ap_id].interfaces["wlan0"].link_up,
+            "disabling the only WLAN must immediately bring AP wlan0 down"
+        );
+    }
 }

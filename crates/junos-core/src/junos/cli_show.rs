@@ -82,7 +82,6 @@ pub(super) fn execute_show(
 
     let is_l3 = dev.kind.is_l3_capable();
     let has_switching = dev.kind.supports_ethernet_switching();
-    let is_legacy = dev.kind.is_switch() && dev.os_mode == SwitchOsMode::Legacy;
 
     let allowed = match resolved {
         "arp" | "chassis" | "cli" | "configuration" | "interfaces" | "ipv6" | "lacp" | "lldp"
@@ -90,12 +89,12 @@ pub(super) fn execute_show(
         "bgp" | "dhcp" | "firewall" | "isis" | "ldp" | "mpls" | "ospf" | "policy" | "rip"
         | "security" | "vrrp" => is_l3,
         "dot1x" | "ethernet-switching" | "spanning-tree" | "vlans" => has_switching,
-        "poe" => is_legacy,
+        "poe" => dev.kind.is_switch(),
         _ => false,
     };
     if !allowed {
         let reason = match resolved {
-            "poe" => "only supported on Legacy Non-ELS switches",
+            "poe" => "only supported on switches",
             "dot1x" | "ethernet-switching" | "spanning-tree" | "vlans" => {
                 "only supported on switching-capable devices (switches and SRX)"
             }
@@ -160,12 +159,12 @@ pub(super) fn execute_show(
         "route" => show_route(dev, tokens, arg_start + 1),
         "ospf" => show_ospf(dev, tokens, arg_start + 1),
         "bgp" => show_bgp(dev, tokens, arg_start + 1),
-        "isis" => show_isis(dev, tokens, arg_start + 1),
+        "isis" => show_isis(topo, dev, tokens, arg_start + 1),
         "rip" => show_rip(dev, tokens, arg_start + 1),
         "vrrp" => show_vrrp(dev, tokens, arg_start + 1),
         "firewall" => show_firewall(dev, tokens, arg_start + 1),
-        "lacp" => show_lacp(dev, tokens, arg_start + 1),
-        "ldp" => show_ldp(dev, tokens, arg_start + 1),
+        "lacp" => show_lacp(topo, dev, tokens, arg_start + 1),
+        "ldp" => show_ldp(topo, dev, tokens, arg_start + 1),
         "mpls" => show_mpls(dev, tokens, arg_start + 1),
         "security" => show_security(dev, tokens, arg_start + 1),
         "ipv6" => show_ipv6(dev, tokens, arg_start + 1),
@@ -279,7 +278,7 @@ fn show_configuration(
                 "error: conflicting configuration pipe stages (combine only one of '| compare', '| display set', '| display detail', '| display omit', '| display json', '| display xml', or '| display inheritance')",
             );
         }
-        if !path.is_empty() && !has_cmp && j.active.get_path(path).is_none() {
+        if !path.is_empty() && !has_cmp && !has_inh && j.active.get_path(path).is_none() {
             return CliOutput::err(format!("error: configuration path '{}' not found", path.join(" ")));
         }
         for stage in st {
@@ -378,6 +377,12 @@ fn show_configuration(
         if has_inh {
             let text = j.active.render_with_inheritance(path);
             if text.is_empty() {
+                if !path.is_empty() {
+                    return CliOutput::err(format!(
+                        "error: configuration path '{}' not found",
+                        path.join(" ")
+                    ));
+                }
                 return CliOutput::ok("## Empty configuration");
             }
             if path.is_empty() {
@@ -1666,6 +1671,70 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
         if stp_disabled {
             return CliOutput::ok("Spanning tree protocol is disabled.");
         }
+        // Collect per-VLAN VSTP instances if present in `dev.stp_ports` (`vlan:<vid>:<if>`)
+        let mut vstp_vlans: BTreeSet<u16> = BTreeSet::new();
+        if proto_name == "VSTP" {
+            for k in dev.stp_ports.keys() {
+                if let Some(rest) = k.strip_prefix("vlan:") {
+                    if let Some((vid_s, _)) = rest.split_once(':') {
+                        if let Ok(vid) = vid_s.parse::<u16>() {
+                            vstp_vlans.insert(vid);
+                        }
+                    }
+                }
+            }
+        }
+        if !vstp_vlans.is_empty() {
+            let mut out = String::new();
+            for (v_idx, vid) in vstp_vlans.iter().enumerate() {
+                if v_idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&format!(
+                    "Spanning tree interface parameters for VLAN {vid}\n\n\
+                     Interface    Port ID    Designated      Designated         Port    State  Role\n\
+                     \x20                        port ID        bridge ID          Cost\n"
+                ));
+                let mut count = 0;
+                for (idx, iface) in dev.interfaces.values().enumerate() {
+                    if !is_switch_port_candidate(dev, iface)
+                        || matches!(iface.port_mode, SwitchPortMode::Routed)
+                        || !iface.is_up()
+                    {
+                        continue;
+                    }
+                    let es_name = format_es_unit(&iface.name);
+                    if let Some(f) = filter_if {
+                        if iface.name != f && es_name != f {
+                            continue;
+                        }
+                    }
+                    let Some(sp) = crate::protocols::stp_lag::stp_port_state_for_vlan(
+                        dev,
+                        &iface.name,
+                        Some(*vid),
+                    ) else {
+                        continue;
+                    };
+                    count += 1;
+                    let pid = format!("128:{}", 513 + idx);
+                    out.push_str(&format!(
+                        "{:<12} {:>7}      {:>7}  {:<18} {:<7} {:<6} {}\n",
+                        es_name,
+                        pid,
+                        pid,
+                        sp.designated_bridge_id.as_str(),
+                        sp.cost,
+                        sp.state.label(),
+                        sp.role.label()
+                    ));
+                }
+                if count == 0 {
+                    out.push_str("(no active spanning-tree interfaces)\n");
+                }
+            }
+            return CliOutput::ok(out);
+        }
         let mut out = String::from(
             "Spanning tree interface parameters for instance 0\n\n\
              Interface    Port ID    Designated      Designated         Port    State  Role\n\
@@ -1744,19 +1813,58 @@ fn detect_stp_params(dev: &Device) -> (&'static str, String, String, String, Str
 
     let active = effective_active_config(dev);
     if let Some(pnode) = active.children.get("protocols").filter(|n| n.active) {
+        let mut found_active = false;
+        let mut any_disabled = false;
+        // Mirror `stp_lag::parse_device_stp_config` priority: VSTP > MSTP > RSTP > STP.
+        // Never let `rstp disable` short-circuit and hide an active `mstp` or `vstp` instance!
         for (name, key) in [
+            ("VSTP", "vstp"),
+            ("MSTP", "mstp"),
             ("RSTP", "rstp"),
             ("STP", "stp"),
-            ("MSTP", "mstp"),
-            ("VSTP", "vstp"),
         ] {
             if let Some(s) = pnode.children.get(key).filter(|n| n.active) {
                 if s.children.get("disable").is_some_and(|n| n.active) {
-                    proto = "None (Disabled)";
-                } else {
-                    proto = name;
+                    any_disabled = true;
+                    continue;
                 }
-                if let Some(v) = first_leaf(s, "bridge-priority") {
+                proto = name;
+                found_active = true;
+                let prio_raw = first_leaf(s, "bridge-priority")
+                    .or_else(|| {
+                        if key == "vstp" {
+                            s.children
+                                .get("vlan")
+                                .filter(|n| n.active)
+                                .and_then(|vr| {
+                                    vr.children
+                                        .get("all")
+                                        .filter(|n| n.active)
+                                        .and_then(|v| first_leaf(v, "bridge-priority"))
+                                        .or_else(|| {
+                                            vr.ordered_children()
+                                                .into_iter()
+                                                .filter(|(_, vn)| vn.active)
+                                                .find_map(|(_, vn)| {
+                                                    first_leaf(vn, "bridge-priority")
+                                                })
+                                        })
+                                })
+                        } else if key == "mstp" {
+                            s.children
+                                .get("msti")
+                                .filter(|n| n.active)
+                                .and_then(|mr| {
+                                    mr.ordered_children()
+                                        .into_iter()
+                                        .filter(|(_, mn)| mn.active)
+                                        .find_map(|(_, mn)| first_leaf(mn, "bridge-priority"))
+                                })
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(v) = prio_raw {
                     prio = parse_bridge_priority(&v)
                         .map(|p| p.to_string())
                         .unwrap_or_else(|| v.replace('k', "000"));
@@ -1772,6 +1880,9 @@ fn detect_stp_params(dev: &Device) -> (&'static str, String, String, String, Str
                 }
                 break;
             }
+        }
+        if !found_active && any_disabled {
+            proto = "None (Disabled)";
         }
     }
     (proto, prio, hello, max_age, fwd)
@@ -1831,13 +1942,9 @@ fn show_lldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
         .unwrap_or_else(|| "02:4a:00:00:00:00".to_string());
 
     if resolved == "detail" {
-        let interval = dev
-            .junos
-            .as_ref()
-            .and_then(|j| {
-                j.active
-                    .get_path(&["protocols".into(), "lldp".into(), "advertisement-interval".into()])
-            })
+        let active = effective_active_config(dev);
+        let interval = active
+            .get_path(&["protocols".into(), "lldp".into(), "advertisement-interval".into()])
             .filter(|n| n.active)
             .and_then(|n| n.children.iter().find(|(_, c)| c.active))
             .map(|(k, _)| k.as_str())
@@ -2120,10 +2227,9 @@ fn show_system(
                 "unknown 'show system services' argument",
             ));
         }
-        let configured: Vec<String> = dev
-            .junos
-            .as_ref()
-            .and_then(|j| j.active.get_path(&["system".into(), "services".into()]))
+        let active = effective_active_config(dev);
+        let configured: Vec<String> = active
+            .get_path(&["system".into(), "services".into()])
             .filter(|n| n.active)
             .map(|n| {
                 n.children
@@ -3352,7 +3458,221 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     CliOutput::ok(out)
 }
 
-fn show_isis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+struct IsisShowIfInfo {
+    name: String,
+    level_mask: u8,
+    l1_metric: u32,
+    l2_metric: u32,
+    passive: bool,
+    up: bool,
+}
+
+fn parse_iso_net_show(active: &ConfigNode) -> Option<(String, String, String)> {
+    let lo0 = active
+        .get_path(&["interfaces".into(), "lo0".into(), "unit".into()])
+        .filter(|n| n.active)?;
+    for (_, unode) in lo0.ordered_children() {
+        if !unode.active {
+            continue;
+        }
+        let Some(iso_addrs) = unode
+            .get_path(&["family".into(), "iso".into(), "address".into()])
+            .filter(|n| n.active)
+        else {
+            continue;
+        };
+        for (raw, c) in iso_addrs.ordered_children() {
+            if !c.active {
+                continue;
+            }
+            let hex: String = raw
+                .chars()
+                .filter(|ch| ch.is_ascii_hexdigit())
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+            if hex.len() >= 16 {
+                let n = hex.len();
+                let sys_id = hex[n - 14..n - 2].to_string();
+                let area = hex[..n - 14].to_string();
+                return Some((raw.clone(), area, sys_id));
+            }
+        }
+    }
+    None
+}
+
+struct IsisShowConfig {
+    enabled: bool,
+    global_level_mask: u8,
+    iso_net: Option<(String, String, String)>,
+    ifs: Vec<IsisShowIfInfo>,
+}
+
+fn collect_isis_show_config(dev: &Device) -> IsisShowConfig {
+    let active = effective_active_config(dev);
+    let iso_net = parse_iso_net_show(&active);
+    let Some(inode) = active
+        .get_path(&["protocols".into(), "isis".into()])
+        .filter(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))
+    else {
+        return IsisShowConfig {
+            enabled: false,
+            global_level_mask: 0,
+            iso_net,
+            ifs: Vec::new(),
+        };
+    };
+    let mut global_level_mask = 3u8;
+    if let Some(glvl) = inode.children.get("level").filter(|n| n.active) {
+        for (lk, lc) in &glvl.children {
+            if !lc.active {
+                continue;
+            }
+            if lc.children.get("disable").is_some_and(|n| n.active) {
+                if lk == "1" {
+                    global_level_mask &= !1;
+                } else if lk == "2" {
+                    global_level_mask &= !2;
+                }
+            }
+        }
+    }
+    if global_level_mask == 0 {
+        return IsisShowConfig {
+            enabled: false,
+            global_level_mask: 0,
+            iso_net,
+            ifs: Vec::new(),
+        };
+    }
+    let parse_if_node = |c: &ConfigNode, default_metric: u32| -> (bool, u32, u32, u8) {
+        let passive = c.children.get("passive").is_some_and(|n| n.active);
+        let base_metric = first_leaf(c, "metric")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default_metric);
+        let mut l1_metric = base_metric;
+        let mut l2_metric = base_metric;
+        let mut level = global_level_mask;
+        if let Some(lvl_n) = c.children.get("level").filter(|n| n.active) {
+            for (lk, lc) in &lvl_n.children {
+                if !lc.active {
+                    continue;
+                }
+                if lc.children.get("disable").is_some_and(|n| n.active) {
+                    if lk == "1" {
+                        level &= !1;
+                    } else if lk == "2" {
+                        level &= !2;
+                    }
+                    continue;
+                }
+                if let Some(m) = first_leaf(lc, "metric").and_then(|s| s.parse::<u32>().ok()) {
+                    if lk == "1" {
+                        l1_metric = m;
+                    } else if lk == "2" {
+                        l2_metric = m;
+                    }
+                }
+            }
+        }
+        (passive, l1_metric, l2_metric, level)
+    };
+
+    let mut explicit_ifs: std::collections::BTreeMap<String, IsisShowIfInfo> =
+        std::collections::BTreeMap::new();
+    let mut disabled_ifs: BTreeSet<String> = BTreeSet::new();
+    let mut all_node: Option<&ConfigNode> = None;
+
+    if let Some(if_root) = inode.children.get("interface").filter(|n| n.active) {
+        for (name, c) in if_root.ordered_children() {
+            if !c.active {
+                continue;
+            }
+            if c.children.get("disable").is_some_and(|n| n.active) {
+                if name != "all" {
+                    disabled_ifs.insert(crate::protocols::security::normalize_protocol_if_name(
+                        name,
+                    ));
+                }
+                continue;
+            }
+            if name == "all" {
+                all_node = Some(c);
+                continue;
+            }
+            let phys = crate::protocols::security::normalize_protocol_if_name(name);
+            let def_m = if phys.starts_with("lo0") { 0 } else { 10 };
+            let (passive, l1_metric, l2_metric, level_mask) = parse_if_node(c, def_m);
+            if level_mask == 0 {
+                continue;
+            }
+            let up = dev
+                .interfaces
+                .get(name)
+                .or_else(|| dev.interfaces.get(&phys))
+                .is_some_and(|i| i.is_up());
+            explicit_ifs.insert(
+                phys,
+                IsisShowIfInfo {
+                    name: name.clone(),
+                    level_mask,
+                    l1_metric,
+                    l2_metric,
+                    passive,
+                    up,
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<IsisShowIfInfo> = explicit_ifs.values().cloned().collect();
+    if let Some(all_c) = all_node {
+        let mut seen: BTreeSet<String> = explicit_ifs.keys().cloned().collect();
+        for (ifn, iface) in &dev.interfaces {
+            if iface.routing_instance.is_some() || iface.ipv4.is_empty() {
+                continue;
+            }
+            let phys = crate::protocols::security::normalize_protocol_if_name(ifn);
+            if disabled_ifs.contains(&phys) || !seen.insert(phys.clone()) {
+                continue;
+            }
+            let def_m = if phys.starts_with("lo0") { 0 } else { 10 };
+            let (passive, l1_metric, l2_metric, level_mask) = parse_if_node(all_c, def_m);
+            if level_mask == 0 {
+                continue;
+            }
+            out.push(IsisShowIfInfo {
+                name: format!("{phys}.0"),
+                level_mask,
+                l1_metric,
+                l2_metric,
+                passive,
+                up: iface.is_up(),
+            });
+        }
+    }
+    IsisShowConfig {
+        enabled: true,
+        global_level_mask,
+        iso_net,
+        ifs: out,
+    }
+}
+
+impl Clone for IsisShowIfInfo {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            level_mask: self.level_mask,
+            l1_metric: self.l1_metric,
+            l2_metric: self.l2_metric,
+            passive: self.passive,
+            up: self.up,
+        }
+    }
+}
+
+fn show_isis(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args
         .first()
@@ -3387,23 +3707,179 @@ fn show_isis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show isis' argument"));
         }
     };
+
+    let IsisShowConfig {
+        enabled: isis_enabled,
+        global_level_mask,
+        iso_net: local_iso,
+        ifs: local_ifs,
+    } = collect_isis_show_config(dev);
+
+    // Determine effective negotiated L1/L2 level mask for each active IS-IS adjacency
+    let adj_levels: Vec<(u8, bool, bool)> = dev
+        .isis_adjacencies
+        .iter()
+        .map(|a| {
+            let norm_if = crate::protocols::security::normalize_protocol_if_name(&a.interface);
+            let local_mask = local_ifs
+                .iter()
+                .find(|i| {
+                    crate::protocols::security::normalize_protocol_if_name(&i.name) == norm_if
+                })
+                .map(|i| i.level_mask)
+                .unwrap_or(if global_level_mask == 0 {
+                    3
+                } else {
+                    global_level_mask
+                });
+
+            let peer_dev_opt = topo
+                .peer_of(dev.id, &a.interface)
+                .and_then(|(_, pid, pif)| topo.devices.get(&pid).map(|d| (d, Some(pif))))
+                .or_else(|| {
+                    topo.devices
+                        .values()
+                        .find(|d| d.id != dev.id && d.name == a.system_name)
+                        .map(|d| (d, None))
+                });
+            let (peer_mask, areas_match) = if let Some((pdev, pif_opt)) = peer_dev_opt {
+                let IsisShowConfig {
+                    global_level_mask: p_global,
+                    iso_net: peer_iso,
+                    ifs: peer_ifs,
+                    ..
+                } = collect_isis_show_config(pdev);
+                let pm = if let Some(pif) = pif_opt {
+                    let pnorm = crate::protocols::security::normalize_protocol_if_name(&pif);
+                    peer_ifs
+                        .iter()
+                        .find(|i| {
+                            crate::protocols::security::normalize_protocol_if_name(&i.name)
+                                == pnorm
+                        })
+                        .map(|i| i.level_mask)
+                        .unwrap_or(if p_global == 0 { 3 } else { p_global })
+                } else if p_global == 0 {
+                    3
+                } else {
+                    p_global
+                };
+                let am = match (&local_iso, &peer_iso) {
+                    (Some((_, la, _)), Some((_, pa, _))) => la == pa,
+                    _ => true,
+                };
+                (pm, am)
+            } else {
+                (local_mask, true)
+            };
+            let common = local_mask & peer_mask;
+            let l1 = (common & 1) != 0 && areas_match;
+            let l2 = (common & 2) != 0;
+            let mask = (if l1 { 1 } else { 0 }) | (if l2 { 2 } else { 0 });
+            let eff_mask = if mask == 0 { local_mask } else { mask };
+            (eff_mask, (eff_mask & 1) != 0, (eff_mask & 2) != 0)
+        })
+        .collect();
+
+    let level_col = |mask: u8| -> &'static str {
+        match mask {
+            1 => "1",
+            2 => "2",
+            _ => "3",
+        }
+    };
+
     match resolved {
         "database" => {
-            let mut out = String::from(
-                "IS-IS level 2 link-state database:\nLSP ID                      Metric   Interface\n",
-            );
-            for a in &dev.isis_adjacencies {
-                out.push_str(&format!(
-                    "{:<27} {:<8} {}\n",
-                    a.system_name, a.metric, a.interface
-                ));
+            if !isis_enabled && dev.isis_adjacencies.is_empty() {
+                return CliOutput::ok("IS-IS instance is not running");
+            }
+            let show_l1 = (global_level_mask & 1) != 0
+                || adj_levels.iter().any(|(_, l1, _)| *l1);
+            let show_l2 = (global_level_mask & 2) != 0
+                || adj_levels.iter().any(|(_, _, l2)| *l2);
+            let mut out = String::new();
+            if show_l1 {
+                out.push_str(
+                    "IS-IS level 1 link-state database:\nLSP ID                      Metric   Interface\n",
+                );
+                out.push_str(&format!("{:<27} {:<8} local\n", format!("{}.00-00", dev.name), 0));
+                for (a, (_, l1, _)) in dev.isis_adjacencies.iter().zip(&adj_levels) {
+                    if *l1 {
+                        out.push_str(&format!(
+                            "{:<27} {:<8} {}\n",
+                            format!("{}.00-00", a.system_name),
+                            a.metric,
+                            a.interface
+                        ));
+                    }
+                }
+            }
+            if show_l2 {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(
+                    "IS-IS level 2 link-state database:\nLSP ID                      Metric   Interface\n",
+                );
+                out.push_str(&format!("{:<27} {:<8} local\n", format!("{}.00-00", dev.name), 0));
+                for (a, (_, _, l2)) in dev.isis_adjacencies.iter().zip(&adj_levels) {
+                    if *l2 {
+                        out.push_str(&format!(
+                            "{:<27} {:<8} {}\n",
+                            format!("{}.00-00", a.system_name),
+                            a.metric,
+                            a.interface
+                        ));
+                    }
+                }
             }
             CliOutput::ok(out)
         }
         "interface" => {
-            let mut out = String::from("IS-IS interface database:\nInterface             L CircID   State\n");
-            for a in &dev.isis_adjacencies {
-                out.push_str(&format!("{:<21} 2 0x1      {}\n", a.interface, a.state));
+            if !isis_enabled && local_ifs.is_empty() && dev.isis_adjacencies.is_empty() {
+                return CliOutput::ok("IS-IS instance is not running");
+            }
+            let mut out = String::from(
+                "IS-IS interface database:\nInterface             L CircID   State        L1/L2 Metric\n",
+            );
+            if !local_ifs.is_empty() {
+                for (idx, info) in local_ifs.iter().enumerate() {
+                    let st = if !info.up {
+                        "Down"
+                    } else if info.passive {
+                        "Passive"
+                    } else {
+                        "Up"
+                    };
+                    let l1_s = if (info.level_mask & 1) != 0 {
+                        info.l1_metric.to_string()
+                    } else {
+                        "-".to_string()
+                    };
+                    let l2_s = if (info.level_mask & 2) != 0 {
+                        info.l2_metric.to_string()
+                    } else {
+                        "-".to_string()
+                    };
+                    out.push_str(&format!(
+                        "{:<21} {} 0x{:<6x} {:<12} {l1_s}/{l2_s}\n",
+                        info.name,
+                        level_col(info.level_mask),
+                        idx + 1,
+                        st
+                    ));
+                }
+            } else {
+                for (a, (mask, _, _)) in dev.isis_adjacencies.iter().zip(&adj_levels) {
+                    out.push_str(&format!(
+                        "{:<21} {} 0x1      {:<12} {}\n",
+                        a.interface,
+                        level_col(*mask),
+                        a.state,
+                        a.metric
+                    ));
+                }
             }
             CliOutput::ok(out)
         }
@@ -3416,11 +3892,21 @@ fn show_isis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             if isis_routes.is_empty() {
                 return CliOutput::ok("IS-IS routing table:\n(no IS-IS routes)");
             }
-            let mut out = String::from("IS-IS routing table:\nPrefix              Metric  Next-hop        Via\n");
+            let mut out = String::from(
+                "IS-IS routing table:\nPrefix              Level   Metric  Next-hop        Via\n",
+            );
             for r in isis_routes {
+                let lvl = match r.preference {
+                    15 => "L1",
+                    18 => "L2",
+                    160 => "L1-ext",
+                    165 => "L2-ext",
+                    _ => "L1/L2",
+                };
                 out.push_str(&format!(
-                    "{:<19} {:<7} {:<15} {}\n",
+                    "{:<19} {:<7} {:<7} {:<15} {}\n",
                     r.prefix.to_string(),
+                    lvl,
                     r.metric,
                     r.next_hop_ip,
                     r.egress_if
@@ -3428,17 +3914,33 @@ fn show_isis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             }
             CliOutput::ok(out)
         }
-        "overview" => CliOutput::ok(format!(
-            "Instance: master\n  Adjacencies: {}\n  IS-IS routes: {}",
-            dev.isis_adjacencies.len(),
-            dev.dynamic_routes
-                .iter()
-                .filter(|r| r.protocol == RoutingProtocol::Isis)
-                .count()
-        )),
+        "overview" => {
+            let levels_str = match global_level_mask {
+                1 => "Level 1",
+                2 => "Level 2",
+                3 => "Level 1, Level 2",
+                _ => "Disabled",
+            };
+            let l1_cnt = adj_levels.iter().filter(|(_, l1, _)| *l1).count();
+            let l2_cnt = adj_levels.iter().filter(|(_, _, l2)| *l2).count();
+            let iso_str = local_iso
+                .as_ref()
+                .map(|(raw, _, _)| raw.as_str())
+                .unwrap_or("<none>");
+            CliOutput::ok(format!(
+                "Instance: master\n  ISO NET: {iso_str}\n  Enabled levels: {levels_str}\n  Adjacencies: {} (L1: {l1_cnt}, L2: {l2_cnt})\n  IS-IS routes: {}",
+                dev.isis_adjacencies.len(),
+                dev.dynamic_routes
+                    .iter()
+                    .filter(|r| r.protocol == RoutingProtocol::Isis)
+                    .count()
+            ))
+        }
         "statistics" => CliOutput::ok(format!(
-            "IS-IS statistics:\n  Active adjacencies: {}",
-            dev.isis_adjacencies.len()
+            "IS-IS statistics:\n  Active adjacencies: {} (L1: {}, L2: {})",
+            dev.isis_adjacencies.len(),
+            adj_levels.iter().filter(|(_, l1, _)| *l1).count(),
+            adj_levels.iter().filter(|(_, _, l2)| *l2).count()
         )),
         "hostname" => {
             let mut out = format!("IS-IS hostname database:\n  {} (local)\n", dev.name);
@@ -3453,10 +3955,13 @@ fn show_isis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         "adjacency" => {
             let mut out =
                 String::from("Interface             System         L State        Hold (secs)\n");
-            for a in &dev.isis_adjacencies {
+            for (a, (mask, _, _)) in dev.isis_adjacencies.iter().zip(&adj_levels) {
                 out.push_str(&format!(
-                    "{:<21} {:<14} 2 {:<12} 24\n",
-                    a.interface, a.system_name, a.state
+                    "{:<21} {:<14} {} {:<12} 24\n",
+                    a.interface,
+                    a.system_name,
+                    level_col(*mask),
+                    a.state
                 ));
             }
             CliOutput::ok(out)
@@ -3745,7 +4250,65 @@ fn show_firewall(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput
     CliOutput::ok(out)
 }
 
-fn show_lacp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShowLacpMode {
+    Static,
+    Active,
+    Passive,
+}
+
+fn device_ae_lacp_cfg(dev: &Device, ae: &str, phys: &str) -> (ShowLacpMode, bool, bool) {
+    let active = effective_active_config(dev);
+    let ae_lacp = active
+        .get_path(&[
+            "interfaces".into(),
+            ae.to_string(),
+            "aggregated-ether-options".into(),
+            "lacp".into(),
+        ])
+        .filter(|n| n.active);
+    let proto_lacp = active
+        .get_path(&["protocols".into(), "lacp".into(), "interface".into(), ae.to_string()])
+        .or_else(|| {
+            active.get_path(&[
+                "protocols".into(),
+                "lacp".into(),
+                "interface".into(),
+                phys.to_string(),
+            ])
+        })
+        .or_else(|| {
+            active.get_path(&[
+                "protocols".into(),
+                "lacp".into(),
+                "interface".into(),
+                "all".into(),
+            ])
+        })
+        .filter(|n| n.active);
+    let mode = if ae_lacp
+        .is_some_and(|n| n.children.get("active").is_some_and(|c| c.active))
+    {
+        ShowLacpMode::Active
+    } else if ae_lacp
+        .is_some_and(|n| n.children.get("passive").is_some_and(|c| c.active))
+    {
+        ShowLacpMode::Passive
+    } else if proto_lacp.is_some() {
+        ShowLacpMode::Active
+    } else {
+        ShowLacpMode::Static
+    };
+    let fast = ae_lacp
+        .and_then(|n| first_leaf(n, "periodic"))
+        .or_else(|| proto_lacp.and_then(|n| first_leaf(n, "periodic")))
+        .is_some_and(|v| v.eq_ignore_ascii_case("fast"));
+    let force_up = proto_lacp
+        .is_some_and(|n| n.children.get("force-up").is_some_and(|c| c.active));
+    (mode, fast, force_up)
+}
+
+fn show_lacp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     if args.len() > 1 {
         return CliOutput::err(syntax_caret(
@@ -3773,78 +4336,153 @@ fn show_lacp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     if dev.lag_members.is_empty() {
         return CliOutput::ok("No LACP aggregated interfaces configured.");
     }
-    let active = effective_active_config(dev);
-    let lacp_cfg_for_ae = |ae: &str| -> (bool, bool) {
-        let ae_lacp = active
-            .get_path(&[
-                "interfaces".into(),
-                ae.to_string(),
-                "aggregated-ether-options".into(),
-                "lacp".into(),
-            ])
-            .filter(|n| n.active);
-        let proto_lacp = active
-            .get_path(&["protocols".into(), "lacp".into(), "interface".into(), ae.to_string()])
-            .or_else(|| {
-                active.get_path(&[
-                    "protocols".into(),
-                    "lacp".into(),
-                    "interface".into(),
-                    "all".into(),
-                ])
-            })
-            .filter(|n| n.active);
-        let enabled = ae_lacp.is_some_and(|n| {
-            n.children.get("active").is_some_and(|c| c.active)
-                || n.children.get("passive").is_some_and(|c| c.active)
-        }) || proto_lacp.is_some();
-        let fast = ae_lacp
-            .and_then(|n| first_leaf(n, "periodic"))
-            .or_else(|| proto_lacp.and_then(|n| first_leaf(n, "periodic")))
-            .is_some_and(|v| v.eq_ignore_ascii_case("fast"));
-        (enabled, fast)
-    };
+
+    // Evaluate each member's real local + peer LACP negotiation state (mirroring `stp_lag::recompute_lags`)
+    struct MemberLacpStatus {
+        ae: String,
+        phys: String,
+        fast: bool,
+        rx: u32,
+        tx: u32,
+        recv: &'static str,
+        state: &'static str,
+    }
+    let mut rows = Vec::new();
+    for (phys, ae) in &dev.lag_members {
+        let (local_mode, fast, force_up) = device_ae_lacp_cfg(dev, ae, phys);
+        let local_up = dev.interfaces.get(phys).is_some_and(|i| i.is_up());
+        let ae_up = dev.interfaces.get(ae).is_some_and(|i| i.is_up());
+
+        let (rx, tx, recv, state) = if !local_up {
+            (0, 0, "Defaulted", "Detached")
+        } else if local_mode == ShowLacpMode::Static {
+            (0, 0, "Defaulted", "Detached (LACP not configured)")
+        } else if force_up {
+            (0, 1, "Current", "Collecting distributing")
+        } else if let Some((_, peer_id, peer_if)) = topo.peer_of(dev.id, phys) {
+            let peer_dev = &topo.devices[&peer_id];
+            let peer_phys_up = peer_dev.interfaces.get(&peer_if).is_some_and(|i| i.is_up());
+            let peer_ae = peer_dev.lag_members.get(&peer_if);
+            let peer_ae_admin_up = peer_ae
+                .and_then(|pae| peer_dev.interfaces.get(pae))
+                .is_some_and(|a| a.admin_up);
+            let peer_mode = peer_ae
+                .map(|pae| device_ae_lacp_cfg(peer_dev, pae, &peer_if).0)
+                .unwrap_or(ShowLacpMode::Static);
+
+            if !peer_phys_up || !peer_ae_admin_up || peer_mode == ShowLacpMode::Static {
+                let tx = if local_mode == ShowLacpMode::Active { 1 } else { 0 };
+                (0, tx, "Defaulted", "Detached (no LACP peer)")
+            } else if local_mode == ShowLacpMode::Passive && peer_mode == ShowLacpMode::Passive {
+                (0, 0, "Defaulted", "Detached (passive-passive mismatch)")
+            } else if ae_up {
+                (1, 1, "Current", "Collecting distributing")
+            } else {
+                (1, 1, "Current", "Attached (below minimum-links)")
+            }
+        } else {
+            let tx = if local_mode == ShowLacpMode::Active { 1 } else { 0 };
+            (0, tx, "Defaulted", "Detached (no LACP peer)")
+        };
+
+        rows.push(MemberLacpStatus {
+            ae: ae.clone(),
+            phys: phys.clone(),
+            fast,
+            rx,
+            tx,
+            recv,
+            state,
+        });
+    }
+
     if resolved == "statistics" {
         let mut out = String::from("Aggregated interface   Member interface   Rx LACPDU   Tx LACPDU\n");
-        for (phys, ae) in &dev.lag_members {
-            let (lacp_on, _) = lacp_cfg_for_ae(ae);
-            let up = dev.interfaces.get(phys).is_some_and(|i| i.is_up());
-            let (rx, tx) = if lacp_on && up { (1, 1) } else { (0, 0) };
-            out.push_str(&format!("{ae:<22} {phys:<18} {rx:<11} {tx}\n"));
+        for r in &rows {
+            out.push_str(&format!("{:<22} {:<18} {:<11} {}\n", r.ae, r.phys, r.rx, r.tx));
         }
         return CliOutput::ok(out);
     }
     if resolved == "timeouts" {
         let mut out = String::from("Aggregated interface   Member interface   Timeout   Receive\n");
-        for (phys, ae) in &dev.lag_members {
-            let (lacp_on, fast) = lacp_cfg_for_ae(ae);
-            let up = dev.interfaces.get(phys).is_some_and(|i| i.is_up());
-            let (timeout, recv) = if lacp_on && up {
-                (if fast { "Fast" } else { "Slow" }, "Current")
-            } else {
-                ("Slow", "Defaulted")
-            };
-            out.push_str(&format!("{ae:<22} {phys:<18} {timeout:<9} {recv}\n"));
+        for r in &rows {
+            let timeout = if r.fast { "Fast" } else { "Slow" };
+            out.push_str(&format!("{:<22} {:<18} {:<9} {}\n", r.ae, r.phys, timeout, r.recv));
         }
         return CliOutput::ok(out);
     }
     let mut out = String::from("Aggregated interface   Member interface   State\n");
-    for (phys, ae) in &dev.lag_members {
-        let (lacp_on, _) = lacp_cfg_for_ae(ae);
-        let up = dev.interfaces.get(phys).is_some_and(|i| i.is_up());
-        let st = if !up {
-            "Detached"
-        } else if lacp_on {
-            "Collecting distributing"
-        } else {
-            "Detached (LACP not configured)"
-        };
-        out.push_str(&format!("{ae:<22} {phys:<18} {st}\n"));
+    for r in &rows {
+        out.push_str(&format!("{:<22} {:<18} {}\n", r.ae, r.phys, r.state));
     }
     CliOutput::ok(out)
 }
 
-fn show_ldp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+struct ProtoIfSet {
+    all: bool,
+    enabled_norm: BTreeSet<String>,
+    disabled_norm: BTreeSet<String>,
+    display_order: Vec<String>,
+}
+
+fn device_proto_if_set(active: &ConfigNode, proto: &str) -> Option<ProtoIfSet> {
+    let pnode = active
+        .get_path(&["protocols".into(), proto.into()])
+        .filter(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))?;
+    let mut all = false;
+    let mut enabled_norm = BTreeSet::new();
+    let mut disabled_norm = BTreeSet::new();
+    let mut display_order = Vec::new();
+    if let Some(if_root) = pnode.children.get("interface").filter(|n| n.active) {
+        for (k, c) in if_root.ordered_children() {
+            if !c.active {
+                continue;
+            }
+            if c.children.get("disable").is_some_and(|d| d.active) {
+                if k != "all" {
+                    disabled_norm.insert(crate::protocols::security::normalize_protocol_if_name(k));
+                }
+                continue;
+            }
+            if k == "all" {
+                all = true;
+            } else {
+                enabled_norm.insert(crate::protocols::security::normalize_protocol_if_name(k));
+                display_order.push(k.clone());
+            }
+        }
+    }
+    Some(ProtoIfSet {
+        all,
+        enabled_norm,
+        disabled_norm,
+        display_order,
+    })
+}
+
+fn proto_set_allows_if(set: &ProtoIfSet, ifn: &str) -> bool {
+    let norm = crate::protocols::security::normalize_protocol_if_name(ifn);
+    if set.disabled_norm.contains(&norm) {
+        return false;
+    }
+    set.all || set.enabled_norm.contains(&norm)
+}
+
+fn device_ldp_router_id(dev: &Device) -> Option<Ipv4Addr> {
+    dev.interfaces
+        .get("lo0")
+        .and_then(|i| i.ipv4.first())
+        .map(|c| c.addr)
+        .or_else(|| {
+            effective_active_config(dev)
+                .get_path(&["routing-options".into(), "router-id".into()])
+                .filter(|n| n.active)
+                .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+                .and_then(|(k, _)| k.parse::<Ipv4Addr>().ok())
+        })
+}
+
+fn show_ldp(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     if args.len() > 1 {
         return CliOutput::err(syntax_caret(
@@ -3882,67 +4520,111 @@ fn show_ldp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         }
     };
     let active = effective_active_config(dev);
-    let ldp_node = active
-        .get_path(&["protocols".into(), "ldp".into()])
-        .filter(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active));
-    let ldp_enabled = ldp_node.is_some();
+    let ldp_cfg = device_proto_if_set(&active, "ldp");
+    let mpls_cfg = device_proto_if_set(&active, "mpls");
+    let ldp_enabled = ldp_cfg.is_some();
 
     let mut ldp_ifs: Vec<String> = Vec::new();
-    let mut ldp_all = false;
-    if let Some(ln) = ldp_node {
-        if let Some(if_root) = ln.children.get("interface").filter(|n| n.active) {
-            for (k, c) in if_root.ordered_children() {
-                if !c.active || c.children.get("disable").is_some_and(|d| d.active) {
+    if let Some(ref ldp) = ldp_cfg {
+        ldp_ifs.extend(ldp.display_order.iter().cloned());
+        if ldp.all {
+            for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.name != "lo0") {
+                let norm = crate::protocols::security::normalize_protocol_if_name(&iface.name);
+                if ldp.disabled_norm.contains(&norm) {
                     continue;
                 }
-                if k == "all" {
-                    ldp_all = true;
-                } else {
-                    ldp_ifs.push(k.clone());
+                let unit0 = format!("{}.0", iface.name);
+                if !ldp_ifs.contains(&unit0) && !ldp_ifs.contains(&iface.name) {
+                    ldp_ifs.push(unit0);
                 }
             }
         }
     }
-    if ldp_all {
-        for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.name != "lo0") {
-            let unit0 = format!("{}.0", iface.name);
-            if !ldp_ifs.contains(&unit0) && !ldp_ifs.contains(&iface.name) {
-                ldp_ifs.push(unit0);
+
+    // Discover real LDP link adjacencies & sessions across topology (IGP-agnostic: works under OSPF, IS-IS, static, etc.)
+    struct LdpAdj {
+        peer_ip: Ipv4Addr,
+        local_if: String,
+        peer_lsr_id: Ipv4Addr,
+    }
+    let mut ldp_adjs: Vec<LdpAdj> = Vec::new();
+    if let (Some(ldp), Some(mpls)) = (&ldp_cfg, &mpls_cfg) {
+        for iface in dev.interfaces.values().filter(|i| i.is_up()) {
+            if iface.name == "lo0"
+                || iface.name.starts_with("st0")
+                || dev.lag_members.contains_key(&iface.name)
+                || iface.ipv4.is_empty()
+            {
+                continue;
+            }
+            if !proto_set_allows_if(ldp, &iface.name) || !proto_set_allows_if(mpls, &iface.name) {
+                continue;
+            }
+            if !crate::protocols::mpls_vrf::interface_has_family(&active, &iface.name, "mpls") {
+                continue;
+            }
+            if !dev
+                .security
+                .allows_host_inbound_protocol_for_kind(dev.kind, &iface.name, "ldp")
+            {
+                continue;
+            }
+            for (vid, v_if, peer_ip) in
+                crate::protocols::ospf::discover_l2_peers_v4(topo, dev.id, &iface.name)
+            {
+                let vdev = &topo.devices[&vid];
+                let v_active = effective_active_config(vdev);
+                let Some(v_ldp) = device_proto_if_set(&v_active, "ldp") else {
+                    continue;
+                };
+                let Some(v_mpls) = device_proto_if_set(&v_active, "mpls") else {
+                    continue;
+                };
+                if !proto_set_allows_if(&v_ldp, &v_if) || !proto_set_allows_if(&v_mpls, &v_if) {
+                    continue;
+                }
+                if !crate::protocols::mpls_vrf::interface_has_family(&v_active, &v_if, "mpls") {
+                    continue;
+                }
+                if !vdev
+                    .security
+                    .allows_host_inbound_protocol_for_kind(vdev.kind, &v_if, "ldp")
+                {
+                    continue;
+                }
+                let peer_lsr_id = device_ldp_router_id(vdev).unwrap_or(peer_ip);
+                ldp_adjs.push(LdpAdj {
+                    peer_ip,
+                    local_if: iface.name.clone(),
+                    peer_lsr_id,
+                });
             }
         }
     }
-    let if_has_ldp = |ifn: &str| -> bool {
-        if !ldp_enabled {
-            return false;
+
+    // Deduplicate LDP sessions by peer LSR ID
+    let mut session_peers: Vec<Ipv4Addr> = Vec::new();
+    for adj in &ldp_adjs {
+        if !session_peers.contains(&adj.peer_lsr_id) {
+            session_peers.push(adj.peer_lsr_id);
         }
-        if ldp_all {
-            return true;
-        }
-        let base = ifn.strip_suffix(".0").unwrap_or(ifn);
-        ldp_ifs.iter().any(|li| {
-            let lbase = li.strip_suffix(".0").unwrap_or(li);
-            li == ifn || lbase == base
-        })
-    };
+    }
 
     match resolved {
         "neighbor" => {
             if !ldp_enabled {
                 return CliOutput::ok("LDP instance is not running");
             }
-            let nbrs: Vec<_> = dev
-                .ospf_neighbors
-                .iter()
-                .filter(|n| if_has_ldp(&n.interface))
-                .collect();
-            if nbrs.is_empty() {
+            if ldp_adjs.is_empty() {
                 return CliOutput::ok("No LDP neighbors.");
             }
-            let mut out = String::from("Address                             Interface          Label space ID     Hold time\n");
-            for n in nbrs {
+            let mut out = String::from(
+                "Address                             Interface          Label space ID     Hold time\n",
+            );
+            for n in &ldp_adjs {
                 out.push_str(&format!(
                     "{:<35} {:<18} {}:0   15\n",
-                    n.neighbor_ip, n.interface, n.neighbor_id
+                    n.peer_ip, n.local_if, n.peer_lsr_id
                 ));
             }
             CliOutput::ok(out)
@@ -3951,19 +4633,16 @@ fn show_ldp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             if !ldp_enabled {
                 return CliOutput::ok("LDP instance is not running");
             }
-            let peers: Vec<_> = dev
-                .ospf_neighbors
-                .iter()
-                .filter(|n| if_has_ldp(&n.interface))
-                .collect();
-            if peers.is_empty() {
+            if session_peers.is_empty() {
                 return CliOutput::ok("No LDP sessions.");
             }
-            let mut out = String::from("Address                             State       Connection  Hold time  Adv. Mode\n");
-            for n in peers {
+            let mut out = String::from(
+                "Address                             State       Connection  Hold time  Adv. Mode\n",
+            );
+            for lsr in &session_peers {
                 out.push_str(&format!(
                     "{:<35} Operational Open        30         DU\n",
-                    n.neighbor_id
+                    lsr
                 ));
             }
             CliOutput::ok(out)
@@ -3975,33 +4654,26 @@ fn show_ldp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             if ldp_ifs.is_empty() {
                 return CliOutput::ok("No LDP interfaces configured.");
             }
-            let mut out = String::from("Interface            Label space ID        Nbr count   Next hello\n");
-            let rid = dev
-                .interfaces
-                .get("lo0")
-                .and_then(|i| i.ipv4.first())
-                .map(|c| c.addr.to_string())
+            let mut out = String::from(
+                "Interface            Label space ID        Nbr count   Next hello\n",
+            );
+            let rid = device_ldp_router_id(dev)
+                .map(|ip| ip.to_string())
                 .unwrap_or_else(|| "0.0.0.0".into());
             for ifn in &ldp_ifs {
-                let base = ifn.strip_suffix(".0").unwrap_or(ifn);
-                let cnt = dev
-                    .ospf_neighbors
+                let norm = crate::protocols::security::normalize_protocol_if_name(ifn);
+                let cnt = ldp_adjs
                     .iter()
-                    .filter(|n| n.interface == *ifn || n.interface == base)
+                    .filter(|n| {
+                        crate::protocols::security::normalize_protocol_if_name(&n.local_if) == norm
+                    })
                     .count();
                 out.push_str(&format!("{ifn:<20} {rid}:0        {cnt:<11} 5\n"));
             }
             CliOutput::ok(out)
         }
         "overview" => {
-            let sess_cnt = if ldp_enabled {
-                dev.ospf_neighbors
-                    .iter()
-                    .filter(|n| if_has_ldp(&n.interface))
-                    .count()
-            } else {
-                0
-            };
+            let sess_cnt = if ldp_enabled { session_peers.len() } else { 0 };
             CliOutput::ok(format!(
                 "LDP overview:\n  Status: {}\n  Interfaces: {}\n  Sessions: {}\n  LFIB entries: {}",
                 if ldp_enabled { "Enabled" } else { "Disabled" },

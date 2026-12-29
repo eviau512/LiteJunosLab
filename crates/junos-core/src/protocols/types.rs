@@ -455,9 +455,13 @@ pub struct PolicyTerm {
     pub from_prefix_lists: Vec<String>,
     #[serde(default)]
     pub from_prefix_list_filters: Vec<(String, RouteFilterMatchExt)>,
+    #[serde(default)]
+    pub from_prefix_list_filter_inline_actions: Vec<Option<bool>>,
     pub from_route_filters: Vec<(Ipv4Cidr, RouteFilterMatch)>,
     #[serde(default)]
     pub from_route_filters_ext: Vec<(Ipv4Cidr, RouteFilterMatchExt)>,
+    #[serde(default)]
+    pub from_route_filter_inline_actions: Vec<Option<bool>>,
     #[serde(default)]
     pub from_as_paths: Vec<String>,
     #[serde(default)]
@@ -466,6 +470,10 @@ pub struct PolicyTerm {
     pub has_unrecognized_match: bool,
     pub local_pref: Option<u32>,
     pub metric: Option<u32>,
+    #[serde(default)]
+    pub external_type: Option<u8>,
+    #[serde(default)]
+    pub origin_override: Option<String>,
     pub next_hop_self: bool,
     #[serde(default)]
     pub load_balance_per_packet: bool,

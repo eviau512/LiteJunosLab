@@ -505,6 +505,7 @@ fn build_jncis_vrrp_nat() -> Topology {
         &[
             "set interfaces ge-0/0/0 unit 0 family inet address 192.168.10.2/24 vrrp-group 10 virtual-address 192.168.10.1",
             "set interfaces ge-0/0/0 unit 0 family inet address 192.168.10.2/24 vrrp-group 10 priority 200",
+            "set interfaces ge-0/0/0 unit 0 family inet address 192.168.10.2/24 vrrp-group 10 accept-data",
             "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
             "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services ping",
             "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic protocols vrrp",
@@ -524,6 +525,7 @@ fn build_jncis_vrrp_nat() -> Topology {
         &[
             "set interfaces ge-0/0/0 unit 0 family inet address 192.168.10.3/24 vrrp-group 10 virtual-address 192.168.10.1",
             "set interfaces ge-0/0/0 unit 0 family inet address 192.168.10.3/24 vrrp-group 10 priority 100",
+            "set interfaces ge-0/0/0 unit 0 family inet address 192.168.10.3/24 vrrp-group 10 accept-data",
             "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.3/24",
             "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services ping",
             "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic protocols vrrp",

@@ -15,12 +15,6 @@ use crate::protocols::types::{
     BgpPeerState, DynamicRoute, IsisAdjacency, RipNeighbor, RoutingProtocol,
 };
 
-/// Temporary Wave-1 compatibility guard so legacy IS-IS tests without `family iso`
-/// (`p0_p1_protocols_tests.rs`, `audit_protocols_fixes_tests.rs:test_p1_13`) remain green.
-/// Whenever ANY IS-IS router in the topology configures `family iso` (or `lo0` ISO NET),
-/// full `family iso` + NET + Area ID + distinct System ID validation activates strictly!
-const COMPAT_ALLOW_LEGACY_ISIS_WITHOUT_ANY_FAMILY_ISO: bool = true;
-
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
     node.children
         .iter()
@@ -42,28 +36,6 @@ fn active_keys(node: &ConfigNode) -> Vec<String> {
 
 fn is_loopback_if(if_name: &str) -> bool {
     if_name == "lo0" || if_name.starts_with("lo0.")
-}
-
-fn device_has_any_family(active: &ConfigNode, family: &str) -> bool {
-    let Some(ifs) = active.children.get("interfaces").filter(|n| n.active) else {
-        return false;
-    };
-    for if_node in ifs.children.values().filter(|n| n.active) {
-        if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
-            for u_node in units.children.values().filter(|n| n.active) {
-                if u_node
-                    .children
-                    .get("family")
-                    .filter(|n| n.active)
-                    .and_then(|f| f.children.get(family))
-                    .is_some_and(|n| n.active)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Parses an ISO NSAP / NET address (e.g. `49.0001.0000.0000.0001.00`) into
@@ -431,14 +403,6 @@ pub fn recompute_isis(topo: &mut Topology) {
         return;
     }
 
-    // Activate strict ISO validation whenever ANY IS-IS router configures `family iso`
-    // (or when the temporary legacy compat flag is disabled).
-    let enforce_iso = !COMPAT_ALLOW_LEGACY_ISIS_WITHOUT_ANY_FAMILY_ISO
-        || cfgs.keys().any(|(did, _)| {
-            expanded_active(&topo.devices[did])
-                .is_some_and(|act| device_has_any_family(&act, "iso"))
-        });
-
     let mut adj_l1: BTreeMap<IsisNode, Vec<IsisSpfEdge>> = BTreeMap::new();
     let mut adj_l2: BTreeMap<IsisNode, Vec<IsisSpfEdge>> = BTreeMap::new();
     let mut adjs_out: BTreeMap<DeviceId, Vec<IsisAdjacency>> = BTreeMap::new();
@@ -447,7 +411,9 @@ pub fn recompute_isis(topo: &mut Topology) {
         let (uid, u_vrf) = unode;
         let udev = &topo.devices[uid];
         let u_active = expanded_active(udev);
-        if enforce_iso && ucfg.iso_net.is_none() {
+        // Authentic Junos / ISO 10589: IS-IS always requires a `lo0 family iso address <NET>`
+        // and `family iso` on every participating transit interface.
+        if ucfg.iso_net.is_none() {
             continue;
         }
         for icfg in &ucfg.ifs {
@@ -460,16 +426,15 @@ pub fn recompute_isis(topo: &mut Topology) {
             if !uiface.is_up() || uiface.routing_instance.as_deref() != u_vrf.as_deref() {
                 continue;
             }
-            if enforce_iso
-                && !u_active
-                    .as_deref()
-                    .is_some_and(|a| interface_has_family(a, &icfg.if_name, "iso"))
+            if !u_active
+                .as_deref()
+                .is_some_and(|a| interface_has_family(a, &icfg.if_name, "iso"))
             {
                 continue;
             }
             if !udev
                 .security
-                .allows_host_inbound_protocol(&icfg.if_name, "isis")
+                .allows_host_inbound_protocol_for_kind(udev.kind, &icfg.if_name, "isis")
             {
                 continue;
             }
@@ -483,15 +448,17 @@ pub fn recompute_isis(topo: &mut Topology) {
                 let Some(vcfg) = cfgs.get(&vnode) else {
                     continue;
                 };
-                if enforce_iso && vcfg.iso_net.is_none() {
+                if vcfg.iso_net.is_none() {
                     continue;
                 }
-                if !vdev.security.allows_host_inbound_protocol(&v_if, "isis") {
+                if !vdev
+                    .security
+                    .allows_host_inbound_protocol_for_kind(vdev.kind, &v_if, "isis")
+                {
                     continue;
                 }
-                if enforce_iso
-                    && !expanded_active(vdev)
-                        .is_some_and(|a| interface_has_family(&a, &v_if, "iso"))
+                if !expanded_active(vdev)
+                    .is_some_and(|a| interface_has_family(&a, &v_if, "iso"))
                 {
                     continue;
                 }
@@ -930,12 +897,18 @@ pub fn recompute_rip(topo: &mut Topology) {
             {
                 continue;
             }
-            if !udev.security.allows_host_inbound_protocol(local_if, "rip") {
+            if !udev
+                .security
+                .allows_host_inbound_protocol_for_kind(udev.kind, local_if, "rip")
+            {
                 continue;
             }
             for (vid, v_if, pip) in discover_l2_peers_v4(topo, *uid, local_if) {
                 let vdev = &topo.devices[&vid];
-                if !vdev.security.allows_host_inbound_protocol(&v_if, "rip") {
+                if !vdev
+                    .security
+                    .allows_host_inbound_protocol_for_kind(vdev.kind, &v_if, "rip")
+                {
                     continue;
                 }
                 let v_vrf = vdev
@@ -1274,42 +1247,13 @@ fn parse_loops(node: &ConfigNode) -> Option<u8> {
         .map(|v| v.max(1))
 }
 
-/// Inspects expanded Junos policy config for `then origin igp|egp|incomplete`.
-fn policy_origin_override(dev: &Device, policy_name: &str) -> Option<u8> {
-    let active = expanded_active(dev)?;
-    let stmt = active
-        .get_path(&[
-            "policy-options".into(),
-            "policy-statement".into(),
-            policy_name.into(),
-        ])
-        .filter(|n| n.active)?;
-    let check_then = |node: &ConfigNode| -> Option<u8> {
-        let orig = node
-            .children
-            .get("then")
-            .filter(|n| n.active)?
-            .children
-            .get("origin")
-            .filter(|n| n.active)?;
-        let k = first_active_key(orig)?;
-        match k.as_str() {
-            "igp" => Some(0),
-            "egp" => Some(1),
-            "incomplete" => Some(2),
-            _ => None,
-        }
-    };
-    if let Some(troot) = stmt.children.get("term").filter(|n| n.active) {
-        for (_, tnode) in troot.ordered_children() {
-            if tnode.active {
-                if let Some(o) = check_then(tnode) {
-                    return Some(o);
-                }
-            }
-        }
+fn parse_origin_code(s: &str) -> Option<u8> {
+    match s.to_ascii_lowercase().as_str() {
+        "igp" => Some(0),
+        "egp" => Some(1),
+        "incomplete" => Some(2),
+        _ => None,
     }
-    check_then(stmt)
 }
 
 fn parse_bgp_cfg(dev: &Device, vrf: Option<&str>) -> Option<BgpRouterCfg> {
@@ -1884,9 +1828,10 @@ fn evaluate_bgp_sessions(
             } else {
                 resolve_next_hops_with_metric(udev, u_vrf.as_deref(), ncfg.peer_ip, u_underlay).0
             };
-            let u_inbound_ok = u_hops
-                .iter()
-                .any(|(uif, _)| udev.security.allows_host_inbound_protocol(uif, "bgp"));
+            let u_inbound_ok = u_hops.iter().any(|(uif, _)| {
+                udev.security
+                    .allows_host_inbound_protocol_for_kind(udev.kind, uif, "bgp")
+            });
 
             // Authentic Junos TCP source IP selection:
             // If `local-address` is configured, source IP is strictly `local-address`;
@@ -1978,10 +1923,10 @@ fn evaluate_bgp_sessions(
                                 )
                                 .0
                             };
-                        if !p_hops
-                            .iter()
-                            .any(|(pif, _)| pdev.security.allows_host_inbound_protocol(pif, "bgp"))
-                        {
+                        if !p_hops.iter().any(|(pif, _)| {
+                            pdev.security
+                                .allows_host_inbound_protocol_for_kind(pdev.kind, pif, "bgp")
+                        }) {
                             continue;
                         }
                         let p_egress_ips: Vec<Ipv4Addr> = p_hops
@@ -2306,8 +2251,31 @@ fn recompute_active_rib_for_prefix(
         (None, false) => best_bgp,
         (None, true) => Vec::new(),
         (Some(s), false) => {
-            // P0-14: Floating static routes (pref > 170) NEVER block BGP (pref 170)!
-            if 170 < s.preference {
+            if s.is_seeded_l3vpn {
+                // Compare local VRF BGP (`best_bgp`) against remote MP-iBGP L3VPN (`s`) using
+                // authentic RFC 4271 best-path rules so L3VPN (pref 170) NEVER unconditionally
+                // overrides local VRF eBGP!
+                let b = &best_bgp[0];
+                let b_rank = (b.local_pref, Reverse(b.as_path.len()), Reverse(b.origin));
+                let s_rank = (s.local_pref, Reverse(s.as_path.len()), Reverse(s.origin));
+                match b_rank.cmp(&s_rank) {
+                    std::cmp::Ordering::Greater => best_bgp,
+                    std::cmp::Ordering::Less => vec![s.clone()],
+                    std::cmp::Ordering::Equal => {
+                        if b.as_path.first() == s.as_path.first() && b.med != s.med {
+                            if b.med < s.med {
+                                best_bgp
+                            } else {
+                                vec![s.clone()]
+                            }
+                        } else {
+                            // Prefer local VRF eBGP (and local VRF BGP on tie) over remote MP-iBGP L3VPN
+                            best_bgp
+                        }
+                    }
+                }
+            } else if 170 < s.preference {
+                // P0-14: Floating static routes (pref > 170) NEVER block BGP (pref 170)!
                 best_bgp
             } else {
                 vec![s.clone()]
@@ -2509,7 +2477,11 @@ fn run_bgp_convergence(
                                     if ev.next_hop_self {
                                         next_hop = *local_src;
                                     }
-                                    if let Some(o) = policy_origin_override(udev, pol) {
+                                    if let Some(o) = ev
+                                        .origin_override
+                                        .as_deref()
+                                        .and_then(parse_origin_code)
+                                    {
                                         origin = o;
                                     }
                                     if !ev.as_path_prepend.is_empty() {
@@ -2543,7 +2515,11 @@ fn run_bgp_convergence(
                                     if ev.next_hop_self {
                                         next_hop = *local_src;
                                     }
-                                    if let Some(o) = policy_origin_override(udev, pol) {
+                                    if let Some(o) = ev
+                                        .origin_override
+                                        .as_deref()
+                                        .and_then(parse_origin_code)
+                                    {
                                         origin = o;
                                     }
                                     if !ev.as_path_prepend.is_empty() {
@@ -2677,7 +2653,11 @@ fn run_bgp_convergence(
                                     if let Some(m) = ev.metric {
                                         med = m;
                                     }
-                                    if let Some(o) = policy_origin_override(pdev, ipol) {
+                                    if let Some(o) = ev
+                                        .origin_override
+                                        .as_deref()
+                                        .and_then(parse_origin_code)
+                                    {
                                         origin = o;
                                     }
                                     if !ev.as_path_prepend.is_empty() {
@@ -2706,7 +2686,11 @@ fn run_bgp_convergence(
                                     if let Some(m) = ev.metric {
                                         med = m;
                                     }
-                                    if let Some(o) = policy_origin_override(pdev, ipol) {
+                                    if let Some(o) = ev
+                                        .origin_override
+                                        .as_deref()
+                                        .and_then(parse_origin_code)
+                                    {
                                         origin = o;
                                     }
                                     if !ev.as_path_prepend.is_empty() {
@@ -2761,42 +2745,26 @@ fn run_bgp_convergence(
             }
         }
 
-        let mut changed = false;
-        let mut dirty_keys: BTreeSet<(BgpNode, Ipv4Cidr)> = BTreeSet::new();
+        // Build the complete refreshed Adj-RIB-In for this round so any route a peer stopped
+        // advertising (due to best-path change, split-horizon, `no-export`, or policy withdrawal)
+        // is immediately withdrawn instead of persisting forever!
+        let mut next_adj_rib_in: BgpAdjRibInMap = BTreeMap::new();
         for (pnode, adj_key, cand) in updates {
-            let pfx = adj_key.2;
-            let p_adj = adj_rib_in.entry(pnode.clone()).or_default();
-            if p_adj.get(&adj_key) != Some(&cand) {
-                p_adj.insert(adj_key, cand);
-                dirty_keys.insert((pnode, pfx));
-            }
+            next_adj_rib_in
+                .entry(pnode)
+                .or_default()
+                .insert(adj_key, cand);
         }
-        for (pnode, pfx) in dirty_keys {
-            let pdev = &topo.devices[&pnode.0];
-            let p_underlay = underlay_routes.and_then(|m| m.get(&pnode)).map(Vec::as_slice);
-            let p_seed = seeds.get(&pnode).and_then(|s| s.get(&pfx));
-            let p_adj = &adj_rib_in[&pnode];
-            let new_best = recompute_active_rib_for_prefix(
-                pdev,
-                pnode.1.as_deref(),
-                pfx,
-                p_seed,
-                p_adj,
-                p_underlay,
-            );
-            let node_active = active_ribs.entry(pnode).or_default();
-            if node_active.get(&pfx) != Some(&new_best) {
-                if new_best.is_empty() {
-                    node_active.remove(&pfx);
-                } else {
-                    node_active.insert(pfx, new_best);
-                }
-                changed = true;
-            }
-        }
-        if !changed {
+        if next_adj_rib_in == *adj_rib_in {
             break;
         }
+        *adj_rib_in = next_adj_rib_in;
+        let next_active_ribs = rebuild_all_active_ribs(topo, seeds, adj_rib_in, underlay_routes);
+        if next_active_ribs == active_ribs {
+            active_ribs = next_active_ribs;
+            break;
+        }
+        active_ribs = next_active_ribs;
     }
 
     active_ribs
@@ -2843,48 +2811,65 @@ fn collect_bgp_routes(
                 continue;
             }
             let primary = &entries[0];
-            let mut resolved_hops: Vec<(Ipv4Addr, String)> = Vec::new();
-            let mut mpls_push_labels: Vec<u32> = Vec::new();
+            // Group ECMP next-hops by their MPLS push label stack so identical/empty label stacks
+            // coalesce into `ecmp_next_hops`, while BGP-over-LDP ECMP paths pointing at distinct
+            // egress PEs emit one `DynamicRoute` per distinct label stack so each hop pushes its
+            // own PE transport label (never copying PE1's label onto PE2's hop!).
+            type LabelHopGroup = (Vec<u32>, Vec<(Ipv4Addr, String)>);
+            let mut label_groups: Vec<LabelHopGroup> = Vec::new();
 
-            for (idx, e) in entries.iter().enumerate() {
+            for e in entries {
                 // P0-8: Check `inet.3` LDP transport LSP FIRST for BGP-free MPLS cores!
                 if let Some((egress_if, nh, labels, _)) =
                     resolve_inet3_lsp(dev, vrf.as_deref(), e.next_hop)
                 {
                     let pair = (nh, egress_if);
-                    if !resolved_hops.contains(&pair) {
-                        resolved_hops.push(pair);
-                    }
-                    if idx == 0 {
-                        mpls_push_labels = labels;
+                    if let Some((_, hops)) = label_groups.iter_mut().find(|(l, _)| *l == labels) {
+                        if !hops.contains(&pair) {
+                            hops.push(pair);
+                        }
+                    } else {
+                        label_groups.push((labels, vec![pair]));
                     }
                 } else {
                     let (hops, _) =
                         resolve_next_hops_with_metric(dev, vrf.as_deref(), e.next_hop, u_routes);
-                    for (egress_if, nh) in hops {
-                        let pair = (nh, egress_if);
-                        if !resolved_hops.contains(&pair) {
-                            resolved_hops.push(pair);
+                    if !hops.is_empty() {
+                        let target_hops = if let Some((_, existing)) =
+                            label_groups.iter_mut().find(|(l, _)| l.is_empty())
+                        {
+                            existing
+                        } else {
+                            label_groups.push((Vec::new(), Vec::new()));
+                            &mut label_groups.last_mut().unwrap().1
+                        };
+                        for (egress_if, nh) in hops {
+                            let pair = (nh, egress_if);
+                            if !target_hops.contains(&pair) {
+                                target_hops.push(pair);
+                            }
                         }
                     }
                 }
             }
-            if !resolved_hops.is_empty() {
-                let (first_nh, first_if) = resolved_hops.remove(0);
-                out_routes.push(DynamicRoute {
-                    protocol: RoutingProtocol::Bgp,
-                    prefix: net,
-                    next_hop_ip: first_nh,
-                    egress_if: first_if,
-                    preference: 170,
-                    metric: primary.med,
-                    vrf: vrf.clone(),
-                    mpls_push_labels,
-                    as_path: primary.as_path.clone(),
-                    local_pref: primary.local_pref,
-                    med: primary.med,
-                    ecmp_next_hops: resolved_hops,
-                });
+            for (mpls_push_labels, mut resolved_hops) in label_groups {
+                if !resolved_hops.is_empty() {
+                    let (first_nh, first_if) = resolved_hops.remove(0);
+                    out_routes.push(DynamicRoute {
+                        protocol: RoutingProtocol::Bgp,
+                        prefix: net,
+                        next_hop_ip: first_nh,
+                        egress_if: first_if,
+                        preference: 170,
+                        metric: primary.med,
+                        vrf: vrf.clone(),
+                        mpls_push_labels,
+                        as_path: primary.as_path.clone(),
+                        local_pref: primary.local_pref,
+                        med: primary.med,
+                        ecmp_next_hops: resolved_hops,
+                    });
+                }
             }
         }
         out_map.insert(node.clone(), out_routes);
@@ -2941,16 +2926,18 @@ pub fn recompute_bgp(topo: &mut Topology) {
     let final_routes = if est_b > est_a {
         peer_states = peer_states_b;
         peer_dev_lookup = peer_dev_lookup_b;
+        // Start Phase B from a clean Adj-RIB-In so stale Phase A routes are never reused!
+        let mut adj_rib_in_b: BgpAdjRibInMap = BTreeMap::new();
         let active_b = run_bgp_convergence(
             topo,
             &cfgs,
             &sessions_b,
             &seeds,
-            &mut adj_rib_in,
+            &mut adj_rib_in_b,
             Some(&underlay_routes),
         );
         let (routes_b, counts_b) =
-            collect_bgp_routes(topo, &active_b, &adj_rib_in, Some(&underlay_routes));
+            collect_bgp_routes(topo, &active_b, &adj_rib_in_b, Some(&underlay_routes));
         counts_map = counts_b;
         routes_b
     } else {

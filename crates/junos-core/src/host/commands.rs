@@ -817,17 +817,22 @@ fn cmd_arp(topo: &mut Topology, dev_id: DeviceId, args: &[&str]) -> String {
             if let Some(&target) = args.get(1) {
                 if target == "*" {
                     dev.arp_table.clear();
+                    dev.arp_cache_by_if.clear();
                     return "ARP cache cleared.".into();
                 }
                 let Ok(ip) = target.parse::<Ipv4Addr>() else {
                     return format!("Invalid IP address: {target}");
                 };
-                if dev.arp_table.remove(&ip).is_some() {
+                let removed_legacy = dev.arp_table.remove(&ip).is_some();
+                let before_by_if = dev.arp_cache_by_if.len();
+                dev.arp_cache_by_if.retain(|(_, e_ip), _| *e_ip != ip);
+                if removed_legacy || dev.arp_cache_by_if.len() < before_by_if {
                     return format!("Deleted ARP entry for {ip}.");
                 }
                 return format!("No ARP entry found for {ip}.");
             }
             dev.arp_table.clear();
+            dev.arp_cache_by_if.clear();
             "ARP cache cleared.".into()
         }
         "-s" | "/s" => {
@@ -843,6 +848,7 @@ fn cmd_arp(topo: &mut Topology, dev_id: DeviceId, args: &[&str]) -> String {
             };
             if let Some(dev) = topo.devices.get_mut(&dev_id) {
                 let if_name = active_host_interface(dev).to_string();
+                dev.arp_cache_by_if.insert((if_name.clone(), ip), mac);
                 dev.arp_table.insert(
                     ip,
                     ArpEntry {

@@ -174,6 +174,40 @@ impl UndoHistory {
     }
 }
 
+fn find_commit_rollback_notice<'a>(
+    notices: &'a [String],
+    expired_name: &str,
+    restored_name: Option<&str>,
+) -> Option<&'a str> {
+    if let Some(restored) = restored_name {
+        let exact = format!("{expired_name} (restored {restored}):");
+        if let Some(n) = notices.iter().find(|n| n.starts_with(&exact)) {
+            return Some(n.as_str());
+        }
+    }
+    let colon = format!("{expired_name}:");
+    let paren = format!("{expired_name} (");
+    if let Some(n) = notices
+        .iter()
+        .find(|n| n.starts_with(&colon) || n.starts_with(&paren))
+    {
+        return Some(n.as_str());
+    }
+    if let Some(restored) = restored_name {
+        let restored_tag = format!("(restored {restored}):");
+        let restored_colon = format!("{restored}:");
+        let restored_paren = format!("{restored} (");
+        if let Some(n) = notices.iter().find(|n| {
+            n.contains(&restored_tag)
+                || n.starts_with(&restored_colon)
+                || n.starts_with(&restored_paren)
+        }) {
+            return Some(n.as_str());
+        }
+    }
+    None
+}
+
 fn migrate_config_node_os_mode(node: &ConfigNode, target: SwitchOsMode) -> ConfigNode {
     let mut tmp = JunosConfigState {
         active: node.clone(),
@@ -383,17 +417,26 @@ impl LabApp {
                 if !expired {
                     continue;
                 }
-                let prefix = format!("{dev_name}: ");
-                let notice = notices
-                    .iter()
-                    .find(|n| n.starts_with(&prefix))
-                    .cloned()
+                let restored_name = self.topology.devices.get(did).map(|d| d.name.as_str());
+                let notice = find_commit_rollback_notice(&notices, dev_name, restored_name)
+                    .map(str::to_string)
                     .unwrap_or_else(|| {
+                        let restored_suffix = restored_name
+                            .map(|r| format!(" (restored {r})"))
+                            .unwrap_or_default();
                         format!(
-                            "{dev_name}: commit confirmed timer expired — automatically rolled back to previous config"
+                            "{dev_name}{restored_suffix}: commit confirmed timer expired — automatically rolled back to previous config; unconfirmed config preserved in rollback 1"
                         )
                     });
                 if let Some(win) = self.cli_windows.get_mut(did) {
+                    if let Some(dev) = self.topology.devices.get(did) {
+                        let badge = if dev.kind.is_switch() {
+                            format!(" [{}]", dev.os_mode.label())
+                        } else {
+                            format!(" [{}]", dev.kind.sku_name())
+                        };
+                        win.title = format!("{}{badge}", dev.name);
+                    }
                     append_rollback_notice(win, &notice);
                 }
                 for pc_win in self.pc_windows.values_mut() {
@@ -960,6 +1003,95 @@ mod tests {
         assert!(
             cli_scroll.contains("commit confirmed timer expired"),
             "CLI scrollback missing rollback notice: {cli_scroll}"
+        );
+        assert!(
+            cli_scroll.contains("R1-TEMP (restored R1-BASE):"),
+            "CLI scrollback must contain exact restored hostname notice: {cli_scroll}"
+        );
+        assert!(
+            cli_scroll.contains("rollback 1"),
+            "CLI scrollback must mention rollback 1 preservation: {cli_scroll}"
+        );
+    }
+
+    #[test]
+    fn test_p0_22_renamed_hostname_rollback_notice_reaches_cli_and_pc_remote_terminals() {
+        use junos_core::{execute_cli_line, ServiceProto};
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let mut app = super::LabApp::new(None, &ctx);
+        app.reset_topology("P0-22 Rename Test".into(), Topology::new(), "Test".into());
+        let r1 = app.topology.add_device(DeviceKind::Router, [100.0, 100.0]);
+        let pc1 = app.topology.add_device(DeviceKind::Pc, [260.0, 100.0]);
+        app.open_device_console(r1);
+        app.open_device_console(pc1);
+
+        // Attach PC SSH and RS-232 Serial sessions to R1
+        if let Some(pc_win) = app.pc_windows.get_mut(&pc1) {
+            pc_win.remote_target = Some((r1, ServiceProto::Ssh, "lab".into()));
+            pc_win.serial_connected = true;
+            pc_win.serial_target_dev = Some(r1);
+        }
+
+        // Baseline commit with original hostname + comment
+        let sess = app.cli_sessions.entry(r1).or_default();
+        for cmd in [
+            "configure",
+            "set system host-name CORE-ORIG",
+            "commit comment \"baseline\"",
+        ] {
+            let out = execute_cli_line(&mut app.topology, &mut app.engine, r1, sess, cmd);
+            assert!(!out.is_error, "{cmd}: {}", out.text);
+        }
+
+        // Unconfirmed commit changes `system host-name`
+        for cmd in [
+            "set system host-name CORE-BROKEN",
+            "commit confirmed 1",
+        ] {
+            let out = execute_cli_line(&mut app.topology, &mut app.engine, r1, sess, cmd);
+            assert!(!out.is_error, "{cmd}: {}", out.text);
+        }
+        assert_eq!(app.topology.devices[&r1].name, "CORE-BROKEN");
+
+        // Trigger expiration via real wall-clock timestamps
+        let t0 = Instant::now();
+        assert!(app.tick_commit_confirmed_at(t0).is_empty());
+        let notices = app.tick_commit_confirmed_at(t0 + Duration::from_secs(60));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(app.topology.devices[&r1].name, "CORE-ORIG");
+
+        // Exact notice from services.rs (including comment, restored hostname, and rollback 1)
+        let exact = &notices[0];
+        assert!(exact.contains("CORE-BROKEN (restored CORE-ORIG):"), "notice: {exact}");
+        assert!(exact.contains("baseline"), "notice should include commit comment: {exact}");
+        assert!(exact.contains("rollback 1"), "notice should mention rollback 1: {exact}");
+
+        // Delivered verbatim into open CLI window scrollback
+        let cli_scroll = app.cli_windows[&r1]
+            .scrollback
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            cli_scroll.contains(exact),
+            "CLI scrollback must receive exact notice '{exact}', got:\n{cli_scroll}"
+        );
+        assert!(app.cli_windows[&r1].title.starts_with("CORE-ORIG"));
+
+        // Delivered verbatim into open PC SSH and RS-232 Serial terminal outputs too
+        let pc_win = &app.pc_windows[&pc1];
+        assert!(
+            pc_win.term_output.iter().any(|l| l.contains(exact)),
+            "PC SSH terminal missing exact notice: {:?}",
+            pc_win.term_output
+        );
+        assert!(
+            pc_win.serial_output.iter().any(|l| l.contains(exact)),
+            "PC Serial terminal missing exact notice: {:?}",
+            pc_win.serial_output
         );
     }
 

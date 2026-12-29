@@ -217,14 +217,16 @@ fn test_p1_isis_rip_and_dhcp_relay() {
     let _ = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0");
     let _ = topo.connect(r2, "ge-0/0/1", r3, "ge-0/0/0");
 
-    // R1 <-> R2 IS-IS, R2 <-> R3 RIP
+    // R1 <-> R2 IS-IS (with authentic `family iso` + lo0 ISO NET), R2 <-> R3 RIP
     cfg(
         &mut topo,
         &mut engine,
         r1,
         &[
             "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/30",
+            "set interfaces ge-0/0/0 unit 0 family iso",
             "set interfaces lo0 unit 0 family inet address 10.11.11.1/24",
+            "set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0001.00",
             "set protocols isis interface ge-0/0/0",
             "set protocols isis interface lo0",
         ],
@@ -234,8 +236,11 @@ fn test_p1_isis_rip_and_dhcp_relay() {
         &mut engine,
         r2,
         &[
+            "set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0002.00",
             "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.2/30",
+            "set interfaces ge-0/0/0 unit 0 family iso",
             "set interfaces ge-0/0/1 unit 0 family inet address 10.2.0.1/30",
+            "set interfaces ge-0/0/1 unit 0 family iso",
             "set protocols isis interface ge-0/0/0",
             "set protocols isis interface ge-0/0/1",
             "set protocols rip group rip-grp neighbor ge-0/0/1",

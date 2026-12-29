@@ -574,3 +574,479 @@ fn test_junos_system_services_login_and_snmp_enforcement() {
     let loaded = load_from_string(&json).unwrap();
     assert_eq!(loaded.topology.devices.len(), topo.devices.len());
 }
+
+#[test]
+fn test_ipv6_l2_port_accepts_vlan_access_rejects_tagged_and_trunk_requires_native_vlan() {
+    // End-to-end L2 VLAN filtering via `browser_fetch` over IPv6 (`apps.rs::port_accepts_vlan`):
+    // 1. Router sub-interface `ge-0/0/0.10` emits 802.1Q tagged VID=10 frames.
+    //    When Switch port `ge-0/0/0` is configured as ACCESS VLAN 10, tagged frames MUST be rejected!
+    //    Once switched to TRUNK allowing VLAN 10, tagged frames succeed.
+    let mut topo = Topology::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let sw = topo.add_device(DeviceKind::L2Switch, [150.0, 0.0]);
+    let srv = topo.add_device(DeviceKind::Pc, [300.0, 0.0]);
+    let mut engine = SimEngine::new();
+
+    topo.connect(r1, "ge-0/0/0", sw, "ge-0/0/0").unwrap();
+    topo.connect(sw, "ge-0/0/1", srv, "eth0").unwrap();
+
+    if let Some(d) = topo.devices.get_mut(&srv) {
+        d.name = "SRV-VLAN10".into();
+        if let Some(h) = &mut d.host {
+            h.eth0_ipv6 = "2001:db8:10::100/64".parse().ok();
+            h.ipv6_gateway = "2001:db8:10::1".parse().ok();
+            h.services.http_enabled = true;
+            h.services.http_title = "VLAN10 Web".into();
+        }
+        HostState::apply_to_device_interfaces(d);
+    }
+
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "configure",
+            "set interfaces ge-0/0/0 vlan-tagging",
+            "set interfaces ge-0/0/0 unit 10 vlan-id 10",
+            "set interfaces ge-0/0/0 unit 10 family inet6 address 2001:db8:10::1/64",
+            "commit",
+        ],
+    );
+
+    // Switch port toward router is misconfigured as ACCESS VLAN 10 (must REJECT 802.1Q tagged VID=10!)
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        sw,
+        &[
+            "configure",
+            "set vlans V10 vlan-id 10",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members V10",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members V10",
+            "commit",
+        ],
+    );
+
+    let tagged_on_access = browser_fetch(&mut topo, &mut engine, r1, "http://[2001:db8:10::100]/");
+    assert!(
+        matches!(tagged_on_access, BrowserFetchResult::Error(_)),
+        "Access port MUST reject 802.1Q tagged frames, got: {tagged_on_access:?}"
+    );
+
+    // Fix switch port toward router to TRUNK allowing V10 -> now succeeds!
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        sw,
+        &[
+            "configure",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+            "commit",
+        ],
+    );
+    let tagged_on_trunk = browser_fetch(&mut topo, &mut engine, r1, "http://[2001:db8:10::100]/");
+    assert!(
+        matches!(tagged_on_trunk, BrowserFetchResult::WebPage { status_code: 200, .. }),
+        "Trunk port allowing VLAN 10 must forward tagged frames, got: {tagged_on_trunk:?}"
+    );
+
+    // 2. Trunk port with NO `native-vlan-id` MUST reject untagged frames (even when VLAN 1 is allowed!),
+    //    and MUST forward them ONLY after `native-vlan-id` is explicitly configured!
+    let mut topo2 = Topology::new();
+    let pc_a = topo2.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let sw2 = topo2.add_device(DeviceKind::L2Switch, [150.0, 0.0]);
+    let pc_b = topo2.add_device(DeviceKind::Pc, [300.0, 0.0]);
+    let mut engine2 = SimEngine::new();
+
+    topo2.connect(pc_a, "eth0", sw2, "ge-0/0/0").unwrap();
+    topo2.connect(sw2, "ge-0/0/1", pc_b, "eth0").unwrap();
+
+    if let Some(d) = topo2.devices.get_mut(&pc_a) {
+        if let Some(h) = &mut d.host {
+            h.eth0_ipv6 = "2001:db8:99::10/64".parse().ok();
+        }
+        HostState::apply_to_device_interfaces(d);
+    }
+    if let Some(d) = topo2.devices.get_mut(&pc_b) {
+        if let Some(h) = &mut d.host {
+            h.eth0_ipv6 = "2001:db8:99::20/64".parse().ok();
+            h.services.http_enabled = true;
+            h.services.http_title = "Native VLAN Web".into();
+        }
+        HostState::apply_to_device_interfaces(d);
+    }
+
+    // Put ge-0/0/0 into TRUNK allowing default (VLAN 1) & V99 with NO native-vlan-id, ge-0/0/1 in ACCESS default
+    run_junos_cmds(
+        &mut topo2,
+        &mut engine2,
+        sw2,
+        &[
+            "configure",
+            "set vlans V99 vlan-id 99",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ default V99 ]",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members default",
+            "commit",
+        ],
+    );
+
+    // Untagged frame from PC-A MUST be rejected on ge-0/0/0 (no native-vlan-id -> NEVER default to VLAN 1!)
+    let untagged_no_native =
+        browser_fetch(&mut topo2, &mut engine2, pc_a, "http://[2001:db8:99::20]/");
+    assert!(
+        matches!(untagged_no_native, BrowserFetchResult::Error(_)),
+        "Trunk without native-vlan-id MUST reject untagged frames (never default to VLAN 1), got: {untagged_no_native:?}"
+    );
+
+    // Configure explicit `native-vlan-id 99` on ge-0/0/0 and move ge-0/0/1 to access V99 -> now succeeds!
+    run_junos_cmds(
+        &mut topo2,
+        &mut engine2,
+        sw2,
+        &[
+            "configure",
+            "set interfaces ge-0/0/0 native-vlan-id 99",
+            "delete interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members default",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members V99",
+            "commit",
+        ],
+    );
+    let untagged_with_native =
+        browser_fetch(&mut topo2, &mut engine2, pc_a, "http://[2001:db8:99::20]/");
+    assert!(
+        matches!(untagged_with_native, BrowserFetchResult::WebPage { status_code: 200, .. }),
+        "Trunk with explicit native-vlan-id 99 must accept untagged frames into VLAN 99, got: {untagged_with_native:?}"
+    );
+}
+
+#[test]
+fn test_p0_17_apply_groups_and_except_for_snmp_and_ssh_remote_access() {
+    let mut topo = Topology::starter_pc_services_lab();
+    let mut engine = SimEngine::new();
+    let ws1 = topo
+        .devices
+        .values()
+        .find(|d| d.name == "Workstation-1")
+        .unwrap()
+        .id;
+    let r1 = topo.devices.values().find(|d| d.name == "R1").unwrap().id;
+
+    // 1. Configure SSH, login user, and SNMP community via container-level `apply-groups`
+    //    AND wildcard `<*>` SNMP client ACL (previously missed by raw `junos.active` reads!).
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "configure",
+            "set groups MGMT-GRP system services ssh root-login deny",
+            "set groups MGMT-GRP system login user secops class super-user",
+            "set groups MGMT-GRP snmp community grp-ro authorization read-only",
+            "set groups SNMP-ACL snmp community <*> clients 10.10.1.0/24",
+            "set system services netconf",
+            "set system apply-groups MGMT-GRP",
+            "set snmp apply-groups [ MGMT-GRP SNMP-ACL ]",
+            "commit",
+        ],
+    );
+
+    // SSH inherited from `system apply-groups MGMT-GRP` works for `secops`, denies `root`,
+    // and rejects `telnet` (since `system services` has explicit mgmt services without telnet).
+    assert!(
+        execute_pc_command_full(&mut topo, &mut engine, ws1, "ssh secops@10.10.1.1")
+            .remote_session
+            .is_some(),
+        "SSH for inherited user `secops` should succeed via container-level apply-groups"
+    );
+    let root_denied = execute_pc_command_full(&mut topo, &mut engine, ws1, "ssh root@10.10.1.1");
+    assert!(
+        root_denied.remote_session.is_none() && root_denied.output.contains("root-login is denied"),
+        "inherited root-login deny must be enforced: {}",
+        root_denied.output
+    );
+    let telnet_denied = execute_pc_command_full(&mut topo, &mut engine, ws1, "telnet 10.10.1.1");
+    assert!(
+        telnet_denied.remote_session.is_none(),
+        "telnet must be refused when only ssh/netconf are configured"
+    );
+
+    // SNMP community `grp-ro` inherited via `snmp apply-groups MGMT-GRP` + `<*>` ACL from `SNMP-ACL`
+    assert!(
+        snmp_mib_query(&mut topo, &mut engine, ws1, "10.10.1.1", "grp-ro", "sysName.0").is_ok(),
+        "SNMP community `grp-ro` inherited via container apply-groups should succeed"
+    );
+    assert!(
+        snmp_mib_query(&mut topo, &mut engine, ws1, "10.10.1.1", "public", "sysName.0").is_err(),
+        "default `public` must be rejected once snmp community is inherited"
+    );
+
+    // Restrict `<*>` ACL to another subnet -> `ws1` (10.10.1.10) is now denied by wildcard group ACL!
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "configure",
+            "delete groups SNMP-ACL snmp community <*> clients 10.10.1.0/24",
+            "set groups SNMP-ACL snmp community <*> clients 10.99.0.0/24",
+            "commit",
+        ],
+    );
+    assert!(
+        snmp_mib_query(&mut topo, &mut engine, ws1, "10.10.1.1", "grp-ro", "sysName.0").is_err(),
+        "wildcard `<*>` SNMP client ACL from apply-groups must block non-matching client"
+    );
+
+    // `apply-groups-except SNMP-ACL` exempts `snmp` from the restrictive ACL -> succeeds again!
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "configure",
+            "set snmp apply-groups-except SNMP-ACL",
+            "commit",
+        ],
+    );
+    assert!(
+        snmp_mib_query(&mut topo, &mut engine, ws1, "10.10.1.1", "grp-ro", "sysName.0").is_ok(),
+        "apply-groups-except must exclude SNMP-ACL and allow `grp-ro` again"
+    );
+}
+
+#[test]
+fn test_pc_arp_delete_and_static_sync_arp_cache_by_if() {
+    let mut topo = Topology::starter_pc_services_lab();
+    let mut engine = SimEngine::new();
+    let ws1 = topo
+        .devices
+        .values()
+        .find(|d| d.name == "Workstation-1")
+        .unwrap()
+        .id;
+
+    // Ping populates ARP cache (both legacy arp_table and per-interface arp_cache_by_if)
+    let ping = execute_pc_command(&mut topo, &mut engine, ws1, "ping -n 1 10.10.1.1");
+    assert!(
+        ping.contains("1 packets received") || ping.contains("Received = 1"),
+        "ping: {ping}"
+    );
+    assert!(!topo.devices[&ws1].arp_table.is_empty());
+
+    // `arp -d *` must clear BOTH arp_table AND arp_cache_by_if
+    let del_all = execute_pc_command(&mut topo, &mut engine, ws1, "arp -d *");
+    assert!(del_all.contains("cleared"), "del_all: {del_all}");
+    assert!(topo.devices[&ws1].arp_table.is_empty());
+    assert!(topo.devices[&ws1].arp_cache_by_if.is_empty());
+
+    // `arp -s` must populate BOTH arp_table AND arp_cache_by_if, and `arp -d <ip>` clears both
+    let add = execute_pc_command(&mut topo, &mut engine, ws1, "arp -s 10.10.1.99 02:aa:bb:cc:dd:ee");
+    assert!(add.contains("Added"), "add: {add}");
+    assert!(topo.devices[&ws1]
+        .arp_cache_by_if
+        .contains_key(&("eth0".to_string(), Ipv4Addr::new(10, 10, 1, 99))));
+    let del_one = execute_pc_command(&mut topo, &mut engine, ws1, "arp -d 10.10.1.99");
+    assert!(del_one.contains("Deleted"), "del_one: {del_one}");
+    assert!(!topo.devices[&ws1]
+        .arp_cache_by_if
+        .contains_key(&("eth0".to_string(), Ipv4Addr::new(10, 10, 1, 99))));
+}
+
+#[test]
+fn test_r2_audit_ipv6_l4_probe_srx_zero_zone_packet_mode_and_vstp_blocking() {
+    // 1. IPv6 L4 probe (`browser_fetch`) across 0-zone SRX MUST fail closed (Default Deny),
+    //    and succeed once `family inet6 mode packet-based` is configured!
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let client = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+        let srx = topo.add_device(DeviceKind::Srx, [120.0, 0.0]);
+        let server = topo.add_device(DeviceKind::Pc, [240.0, 0.0]);
+
+        topo.connect(client, "eth0", srx, "ge-0/0/0").unwrap();
+        topo.connect(srx, "ge-0/0/1", server, "eth0").unwrap();
+
+        for (id, name, ip6, gw6, http) in [
+            (client, "C6", "2001:db8:1::10/64", "2001:db8:1::1", false),
+            (server, "S6", "2001:db8:2::10/64", "2001:db8:2::1", true),
+        ] {
+            let d = topo.devices.get_mut(&id).unwrap();
+            d.name = name.into();
+            let h = d.host.as_mut().unwrap();
+            h.eth0_ipv6 = Some(ip6.parse().unwrap());
+            h.ipv6_gateway = Some(gw6.parse().unwrap());
+            h.services.http_enabled = http;
+            h.services.http_title = "IPv6 SRX Server".into();
+            HostState::apply_to_device_interfaces(d);
+        }
+
+        // 0-zone SRX (no zones, no packet-mode)
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "configure",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+                "commit",
+            ],
+        );
+
+        let transit_denied = browser_fetch(&mut topo, &mut engine, client, "http://[2001:db8:2::10]/");
+        assert!(
+            matches!(transit_denied, BrowserFetchResult::Error(ref e) if e.contains("Security policy")),
+            "0-zone SRX must DENY transit IPv6 HTTP probe by default: {transit_denied:?}"
+        );
+
+        // Local host-inbound to 0-zone SRX IPv6 HTTP must also be denied by default
+        let local_denied = browser_fetch(&mut topo, &mut engine, client, "http://[2001:db8:1::1]/");
+        assert!(
+            matches!(local_denied, BrowserFetchResult::Error(ref e) if e.contains("host-inbound-traffic")),
+            "0-zone SRX must DENY local IPv6 host-inbound probe by default: {local_denied:?}"
+        );
+
+        // `family inet mode packet-based` (IPv4 only!) must NOT open IPv6!
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "configure",
+                "set security forwarding-options family inet mode packet-based",
+                "commit",
+            ],
+        );
+        let still_denied = browser_fetch(&mut topo, &mut engine, client, "http://[2001:db8:2::10]/");
+        assert!(
+            matches!(still_denied, BrowserFetchResult::Error(ref e) if e.contains("Security policy")),
+            "IPv4 packet-based mode must NOT allow IPv6 transit on 0-zone SRX: {still_denied:?}"
+        );
+
+        // `family inet6 mode packet-based` allows IPv6 transit!
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "configure",
+                "set security forwarding-options family inet6 mode packet-based",
+                "commit",
+            ],
+        );
+        let ok = browser_fetch(&mut topo, &mut engine, client, "http://[2001:db8:2::10]/");
+        assert!(
+            matches!(ok, BrowserFetchResult::WebPage { status_code: 200, .. }),
+            "family inet6 mode packet-based must permit IPv6 HTTP transit on 0-zone SRX: {ok:?}"
+        );
+    }
+
+    // 2. Per-VLAN VSTP blocking in `find_l2_peer_v6` blocks VLAN 20 while keeping VLAN 10 forwarding!
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let sw = topo.add_device(DeviceKind::L2Switch, [120.0, 0.0]);
+        let srv10 = topo.add_device(DeviceKind::Pc, [240.0, -40.0]);
+        let srv20 = topo.add_device(DeviceKind::Pc, [240.0, 40.0]);
+
+        topo.connect(r1, "ge-0/0/0", sw, "ge-0/0/0").unwrap();
+        topo.connect(sw, "ge-0/0/1", srv10, "eth0").unwrap();
+        topo.connect(sw, "ge-0/0/2", srv20, "eth0").unwrap();
+
+        for (id, name, ip6, gw6) in [
+            (srv10, "SRV10", "2001:db8:10::10/64", "2001:db8:10::1"),
+            (srv20, "SRV20", "2001:db8:20::10/64", "2001:db8:20::1"),
+        ] {
+            let d = topo.devices.get_mut(&id).unwrap();
+            d.name = name.into();
+            let h = d.host.as_mut().unwrap();
+            h.eth0_ipv6 = Some(ip6.parse().unwrap());
+            h.ipv6_gateway = Some(gw6.parse().unwrap());
+            h.services.http_enabled = true;
+            h.services.http_title = name.into();
+            HostState::apply_to_device_interfaces(d);
+        }
+
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "configure",
+                "set interfaces ge-0/0/0 vlan-tagging",
+                "set interfaces ge-0/0/0 unit 10 vlan-id 10",
+                "set interfaces ge-0/0/0 unit 10 family inet6 address 2001:db8:10::1/64",
+                "set interfaces ge-0/0/0 unit 20 vlan-id 20",
+                "set interfaces ge-0/0/0 unit 20 family inet6 address 2001:db8:20::1/64",
+                "commit",
+            ],
+        );
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            sw,
+            &[
+                "configure",
+                "set vlans v10 vlan-id 10",
+                "set vlans v20 vlan-id 20",
+                "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+                "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ v10 v20 ]",
+                "set interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access",
+                "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members v10",
+                "set interfaces ge-0/0/2 unit 0 family ethernet-switching interface-mode access",
+                "set interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members v20",
+                "commit",
+            ],
+        );
+
+        // Simulate per-VLAN VSTP blocking ONLY VLAN 20 on trunk `ge-0/0/0` (while base stp_ports is Forwarding!)
+        {
+            let sw_dev = topo.devices.get_mut(&sw).unwrap();
+            let mk_stp = |role, state| junos_core::protocols::types::StpPortState {
+                role,
+                state,
+                cost: 20000,
+                root_id: "32768.00:00:00:00:00:01".into(),
+                designated_bridge_id: "32768.00:00:00:00:00:01".into(),
+            };
+            sw_dev.stp_ports.insert(
+                "ge-0/0/0".into(),
+                mk_stp(
+                    junos_core::protocols::types::StpRole::Designated,
+                    junos_core::protocols::types::StpState::Forwarding,
+                ),
+            );
+            sw_dev.stp_ports.insert(
+                junos_core::protocols::stp_lag::vstp_port_key(10, "ge-0/0/0"),
+                mk_stp(
+                    junos_core::protocols::types::StpRole::Designated,
+                    junos_core::protocols::types::StpState::Forwarding,
+                ),
+            );
+            sw_dev.stp_ports.insert(
+                junos_core::protocols::stp_lag::vstp_port_key(20, "ge-0/0/0"),
+                mk_stp(
+                    junos_core::protocols::types::StpRole::Alternate,
+                    junos_core::protocols::types::StpState::Blocking,
+                ),
+            );
+        }
+
+        let res10 = browser_fetch(&mut topo, &mut engine, r1, "http://[2001:db8:10::10]/");
+        assert!(
+            matches!(res10, BrowserFetchResult::WebPage { status_code: 200, .. }),
+            "VLAN 10 (VSTP Forwarding) must succeed: {res10:?}"
+        );
+        let res20 = browser_fetch(&mut topo, &mut engine, r1, "http://[2001:db8:20::10]/");
+        assert!(
+            matches!(res20, BrowserFetchResult::Error(_)),
+            "VLAN 20 (VSTP Blocking on trunk ge-0/0/0) must be blocked in IPv6 L4 probe: {res20:?}"
+        );
+    }
+}

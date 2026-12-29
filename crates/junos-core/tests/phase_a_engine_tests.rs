@@ -8,9 +8,11 @@ use junos_core::protocols::types::{
     DynamicRoute, DynamicRouteV6, MplsAction, MplsLfibEntry, RoutingProtocol,
 };
 use junos_core::labs::{build_lab, verify_lab};
+use junos_core::wireless::{WirelessSecurity, WlanProfile};
 use junos_core::{
-    execute_cli_line, load_from_string, save_to_string, CliSession, DeviceId, DeviceKind,
-    HostState, HttpProbeResult, Ipv4Cidr, Ipv6Cidr, MacAddr, SimEngine, Topology,
+    execute_cli_line, load_from_string, recompute_control_plane, save_to_string, CliSession,
+    DeviceId, DeviceKind, HostState, HttpProbeResult, Ipv4Cidr, Ipv6Cidr, MacAddr, SimEngine,
+    Topology,
 };
 
 fn cfg_commit(topo: &mut Topology, engine: &mut SimEngine, dev: DeviceId, cmds: &[&str]) {
@@ -547,6 +549,80 @@ fn test_p0_5_no_auto_proxy_arp_and_nat_off_hit_count_and_port_no_translation() {
     assert!(
         off_hits >= 1,
         "NatLookupResult::Off must increment hit_count on source-nat off rule, got {off_hits}"
+    );
+
+    // Real end-to-end verification of `port no-translation`:
+    // Two internal clients behind a single-IP `port no-translation` pool both send HTTP from port 54321.
+    // Client 1 succeeds preserving port 54321 (NOT remapped); colliding Client 2 MUST be dropped (NOT overwrite Client 1!).
+    let mut nt_topo = Topology::new();
+    let mut nt_eng = SimEngine::new();
+    let c1 = nt_topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let c2 = nt_topo.add_device(DeviceKind::Pc, [0.0, 80.0]);
+    let sw = nt_topo.add_device(DeviceKind::L2Switch, [100.0, 40.0]);
+    let fw = nt_topo.add_device(DeviceKind::Srx, [200.0, 40.0]);
+    let web = nt_topo.add_device(DeviceKind::Pc, [300.0, 40.0]);
+
+    nt_topo.connect(c1, "eth0", sw, "ge-0/0/0").unwrap();
+    nt_topo.connect(c2, "eth0", sw, "ge-0/0/1").unwrap();
+    nt_topo.connect(sw, "ge-0/0/2", fw, "ge-0/0/0").unwrap();
+    nt_topo.connect(fw, "ge-0/0/1", web, "eth0").unwrap();
+
+    setup_pc_v4(&mut nt_topo, c1, "C1", "10.0.1.10/24", Some("10.0.1.1"));
+    setup_pc_v4(&mut nt_topo, c2, "C2", "10.0.1.20/24", Some("10.0.1.1"));
+    setup_pc_v4(&mut nt_topo, web, "Web", "203.0.113.10/24", Some("203.0.113.1"));
+    nt_topo.devices.get_mut(&web).unwrap().host.as_mut().unwrap().services.http_enabled = true;
+
+    cfg_commit(
+        &mut nt_topo,
+        &mut nt_eng,
+        fw,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0",
+            "set security policies from-zone trust to-zone untrust policy allow-all match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone untrust policy allow-all then permit",
+            "set security nat source pool P-NOPORT address 203.0.113.50/32",
+            "set security nat source pool P-NOPORT port no-translation",
+            "set security nat proxy-arp interface ge-0/0/1.0 address 203.0.113.50/32",
+            "set security nat source rule-set rs-noport from zone trust",
+            "set security nat source rule-set rs-noport to zone untrust",
+            "set security nat source rule-set rs-noport rule r1 match source-address 10.0.1.0/24",
+            "set security nat source rule-set rs-noport rule r1 then source-nat pool P-NOPORT",
+        ],
+    );
+
+    assert!(
+        matches!(
+            nt_eng.probe_http(&mut nt_topo, c1, "203.0.113.10".parse().unwrap(), 80, "/"),
+            HttpProbeResult::Reachable { status_code: 200, .. }
+        ),
+        "First client behind port no-translation pool must succeed preserving source port 54321"
+    );
+    let active_nat_key = (
+        "203.0.113.50".parse::<Ipv4Addr>().unwrap(),
+        "203.0.113.10".parse::<Ipv4Addr>().unwrap(),
+        6u8,
+        54321u16,
+        80u16,
+    );
+    assert_eq!(
+        nt_topo.devices[&fw].nat_sessions.get(&active_nat_key).copied(),
+        Some("10.0.1.10".parse().unwrap()),
+        "Client 1 mapping must be recorded on 203.0.113.50:54321"
+    );
+    assert!(
+        matches!(
+            nt_eng.probe_http(&mut nt_topo, c2, "203.0.113.10".parse().unwrap(), 80, "/"),
+            HttpProbeResult::Unreachable { .. }
+        ),
+        "Colliding second client on same 1-IP port no-translation pool must be dropped (not remap or clobber)"
+    );
+    assert_eq!(
+        nt_topo.devices[&fw].nat_sessions.get(&active_nat_key).copied(),
+        Some("10.0.1.10".parse().unwrap()),
+        "Colliding port no-translation flow must NOT overwrite Client 1's active NAT session"
     );
 }
 
@@ -1333,4 +1409,1327 @@ fn test_all_three_new_labs_verify_cleanly() {
             report.checks
         );
     }
+}
+
+// ============================================================================
+// Review R2 Honest End-to-End Tests (every data-plane P0 + 3 unwired checks + WLAN)
+// ============================================================================
+
+#[test]
+fn test_r2_p0_1_zero_zone_srx_default_deny_and_packet_mode_family_isolation() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_a = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+    let pc_b = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+
+    topo.connect(pc_a, "eth0", srx, "ge-0/0/0").unwrap();
+    topo.connect(srx, "ge-0/0/1", pc_b, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc_a, "PC-A", "10.1.0.10/24", Some("10.1.0.1"));
+    setup_pc_v6(&mut topo, pc_a, "PC-A", "2001:db8:1::10/64", Some("2001:db8:1::1"));
+    setup_pc_v4(&mut topo, pc_b, "PC-B", "10.2.0.10/24", Some("10.2.0.1"));
+    setup_pc_v6(&mut topo, pc_b, "PC-B", "2001:db8:2::10/64", Some("2001:db8:2::1"));
+
+    // 0-zone SRX: interfaces configured, NO security zones, NO packet-mode -> MUST deny BOTH host-inbound & transit!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/24",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.2.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+        ],
+    );
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_a, "10.1.0.1".parse().unwrap(), 1).received,
+        0,
+        "0-zone SRX must deny host-inbound IPv4 ping on unbound interface"
+    );
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_a, "10.2.0.10".parse().unwrap(), 1).received,
+        0,
+        "0-zone SRX must deny IPv4 transit traffic on unbound interfaces"
+    );
+    assert_eq!(
+        engine.run_ping_v6(&mut topo, pc_a, "2001:db8:1::1".parse().unwrap(), 1).received,
+        0,
+        "0-zone SRX must deny host-inbound IPv6 ping on unbound interface"
+    );
+    assert_eq!(
+        engine.run_ping_v6(&mut topo, pc_a, "2001:db8:2::10".parse().unwrap(), 1).received,
+        0,
+        "0-zone SRX must deny IPv6 transit traffic on unbound interfaces"
+    );
+
+    // `family mpls mode packet-based` MUST NOT bypass IPv4 or IPv6 security enforcement!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &["set security forwarding-options family mpls mode packet-based"],
+    );
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_a, "10.2.0.10".parse().unwrap(), 1).received,
+        0,
+        "family mpls packet-based must NOT bypass IPv4 security"
+    );
+    assert_eq!(
+        engine.run_ping_v6(&mut topo, pc_a, "2001:db8:2::10".parse().unwrap(), 1).received,
+        0,
+        "family mpls packet-based must NOT bypass IPv6 security"
+    );
+
+    // Explicit `family inet mode packet-based` allows IPv4 ONLY (IPv6 stays denied!)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &["set security forwarding-options family inet mode packet-based"],
+    );
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_a, "10.2.0.10".parse().unwrap(), 1).received,
+        1,
+        "family inet packet-based must permit IPv4 transit"
+    );
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_a, "10.1.0.1".parse().unwrap(), 1).received,
+        1,
+        "family inet packet-based must permit IPv4 host-inbound"
+    );
+    assert_eq!(
+        engine.run_ping_v6(&mut topo, pc_a, "2001:db8:2::10".parse().unwrap(), 1).received,
+        0,
+        "family inet packet-based must NOT permit IPv6 transit"
+    );
+
+    // Pure Router with 0 zones remains completely normal!
+    let mut r_topo = Topology::new();
+    let mut r_eng = SimEngine::new();
+    let rp1 = r_topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let r1 = r_topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let rp2 = r_topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+    r_topo.connect(rp1, "eth0", r1, "ge-0/0/0").unwrap();
+    r_topo.connect(r1, "ge-0/0/1", rp2, "eth0").unwrap();
+    setup_pc_v4(&mut r_topo, rp1, "RP1", "10.1.0.10/24", Some("10.1.0.1"));
+    setup_pc_v4(&mut r_topo, rp2, "RP2", "10.2.0.10/24", Some("10.2.0.1"));
+    cfg_commit(
+        &mut r_topo,
+        &mut r_eng,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.2.0.1/24",
+        ],
+    );
+    assert_eq!(
+        r_eng.run_ping(&mut r_topo, rp1, "10.2.0.10".parse().unwrap(), 1).received,
+        1,
+        "0-zone Router must still forward freely"
+    );
+}
+
+#[test]
+fn test_r2_p0_2_ipsec_proposal_set_esp_traffic_selector_and_on_traffic() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_ok = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let pc_bad = topo.add_device(DeviceKind::Pc, [0.0, 80.0]);
+    let sw_l = topo.add_device(DeviceKind::L2Switch, [80.0, 40.0]);
+    let srx1 = topo.add_device(DeviceKind::Srx, [180.0, 40.0]);
+    let srx2 = topo.add_device(DeviceKind::Srx, [300.0, 40.0]);
+    let pc_rem = topo.add_device(DeviceKind::Pc, [420.0, 40.0]);
+
+    topo.connect(pc_ok, "eth0", sw_l, "ge-0/0/0").unwrap();
+    topo.connect(pc_bad, "eth0", sw_l, "ge-0/0/1").unwrap();
+    topo.connect(sw_l, "ge-0/0/2", srx1, "ge-0/0/0").unwrap();
+    topo.connect(srx1, "ge-0/0/1", srx2, "ge-0/0/1").unwrap();
+    topo.connect(srx2, "ge-0/0/0", pc_rem, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc_ok, "PC-OK", "10.10.0.10/24", Some("10.10.0.1"));
+    setup_pc_v4(&mut topo, pc_bad, "PC-Bad", "10.99.0.10/24", Some("10.99.0.1"));
+    setup_pc_v4(&mut topo, pc_rem, "PC-Rem", "10.20.0.10/24", Some("10.20.0.1"));
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.1/24",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.99.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.1/30",
+            "set interfaces st0 unit 0 family inet address 169.254.1.1/30",
+            "set routing-options static route 10.20.0.0/24 next-hop st0.0",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0 host-inbound-traffic system-services ike",
+            "set security zones security-zone vpn interfaces st0.0",
+            "set security policies from-zone trust to-zone vpn policy p-out match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone vpn policy p-out then permit",
+            "set security policies from-zone vpn to-zone trust policy p-in match source-address any destination-address any application any",
+            "set security policies from-zone vpn to-zone trust policy p-in then permit",
+            "set security ike policy ike-p proposal-set standard",
+            "set security ike policy ike-p pre-shared-key ascii-text SecretKey123",
+            "set security ike gateway gw-2 ike-policy ike-p",
+            "set security ike gateway gw-2 address 198.51.100.2",
+            "set security ike gateway gw-2 external-interface ge-0/0/1.0",
+            "set security ipsec policy ipsec-p proposal-set standard",
+            "set security ipsec vpn v1 bind-interface st0.0",
+            "set security ipsec vpn v1 establish-tunnels on-traffic",
+            "set security ipsec vpn v1 ike gateway gw-2",
+            "set security ipsec vpn v1 ike ipsec-policy ipsec-p",
+            "set security ipsec vpn v1 traffic-selector ts1 local-ip 10.10.0.0/24",
+            "set security ipsec vpn v1 traffic-selector ts1 remote-ip 10.20.0.0/24",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx2,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.20.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.2/30",
+            "set interfaces st0 unit 0 family inet address 169.254.1.2/30",
+            "set routing-options static route 10.10.0.0/24 next-hop st0.0",
+            "set routing-options static route 10.99.0.0/24 next-hop st0.0",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0 host-inbound-traffic system-services ike",
+            "set security zones security-zone vpn interfaces st0.0",
+            "set security policies from-zone trust to-zone vpn policy p-out match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone vpn policy p-out then permit",
+            "set security policies from-zone vpn to-zone trust policy p-in match source-address any destination-address any application any",
+            "set security policies from-zone vpn to-zone trust policy p-in then permit",
+            "set security ike policy ike-p proposal-set standard",
+            "set security ike policy ike-p pre-shared-key ascii-text SecretKey123",
+            "set security ike gateway gw-1 ike-policy ike-p",
+            "set security ike gateway gw-1 address 198.51.100.1",
+            "set security ike gateway gw-1 external-interface ge-0/0/1.0",
+            "set security ipsec policy ipsec-p proposal-set standard",
+            "set security ipsec vpn v1 bind-interface st0.0",
+            "set security ipsec vpn v1 establish-tunnels on-traffic",
+            "set security ipsec vpn v1 ike gateway gw-1",
+            "set security ipsec vpn v1 ike ipsec-policy ipsec-p",
+            "set security ipsec vpn v1 traffic-selector ts1 local-ip 10.20.0.0/24",
+            "set security ipsec vpn v1 traffic-selector ts1 remote-ip 10.10.0.0/24",
+        ],
+    );
+
+    // Genuine E2E check: `recompute_ipsec_sas` (run during `cfg_commit`) MUST keep both peers'
+    // `establish-tunnels on-traffic` SAs DOWN prior to interesting traffic (zero manual overrides!),
+    // while keeping `st0.0` standby `link_up` so static routes via `st0.0` can trigger negotiation.
+    assert!(
+        !topo.devices[&srx1].security.ike_gateways["gw-2"].established
+            && !topo.devices[&srx1].security.ipsec_vpns["v1"].established
+            && !topo.devices[&srx2].security.ike_gateways["gw-1"].established
+            && !topo.devices[&srx2].security.ipsec_vpns["v1"].established,
+        "establish-tunnels on-traffic SAs must remain DOWN after commit before interesting traffic arrives"
+    );
+    assert!(
+        topo.devices[&srx1].interfaces["st0.0"].is_up(),
+        "compatible on-traffic st0.0 must stay standby link_up for route resolution"
+    );
+
+    // 1. Non-matching source (10.99.0.10) is dropped by traffic-selector AND does NOT bring up the on-traffic SA!
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_bad, "10.20.0.10".parse().unwrap(), 1).received,
+        0,
+        "Traffic outside configured traffic-selector must be dropped on st0.0"
+    );
+    assert!(
+        !topo.devices[&srx1].security.ipsec_vpns["v1"].established,
+        "Non-matching traffic must not establish on-traffic SA"
+    );
+
+    // 2. Matching traffic (10.10.0.10 -> 10.20.0.10) brings up on-traffic SA & stamps proposal-set `standard` algos!
+    engine.clear_traces();
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_ok, "10.20.0.10".parse().unwrap(), 2).received,
+        2,
+        "Interesting traffic matching traffic-selector must establish on-traffic SA and pass"
+    );
+    assert!(topo.devices[&srx1].security.ipsec_vpns["v1"].established);
+    assert!(topo.devices[&srx2].security.ipsec_vpns["v1"].established);
+    // Subsequent control-plane recompute MUST keep the traffic-triggered SA UP!
+    junos_core::protocols::security::recompute_ipsec_sas(&mut topo);
+    assert!(
+        topo.devices[&srx1].security.ipsec_vpns["v1"].established
+            && topo.devices[&srx2].security.ipsec_vpns["v1"].established,
+        "traffic-triggered on-traffic SA must persist across recompute_ipsec_sas until cleared"
+    );
+    let esp = engine
+        .trace_log
+        .iter()
+        .find_map(|r| {
+            (r.device_id == srx2 && r.ingress_if == "st0.0")
+                .then(|| r.inbound_frame.esp.clone())
+                .flatten()
+        })
+        .expect("ESP metadata must be stamped on st0.0 frame");
+    assert_eq!(
+        esp.encryption, "aes-256-cbc",
+        "proposal-set standard must stamp aes-256-cbc (not fallback aes-128-cbc): {esp:?}"
+    );
+    assert_eq!(
+        esp.authentication, "hmac-sha-256-128",
+        "proposal-set standard must stamp hmac-sha-256-128: {esp:?}"
+    );
+
+    // 3. Negotiated `proposal-set` (`compatible` vs `basic`) stamps common `3des-cbc` / `hmac-sha1-96`
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx1,
+        &[
+            "set security ike policy ike-p proposal-set compatible",
+            "set security ipsec policy ipsec-p proposal-set compatible",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx2,
+        &[
+            "set security ike policy ike-p proposal-set basic",
+            "set security ipsec policy ipsec-p proposal-set basic",
+        ],
+    );
+    engine.clear_traces();
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_ok, "10.20.0.10".parse().unwrap(), 1).received,
+        1
+    );
+    let esp_basic = engine
+        .trace_log
+        .iter()
+        .find_map(|r| {
+            (r.device_id == srx2 && r.ingress_if == "st0.0")
+                .then(|| r.inbound_frame.esp.clone())
+                .flatten()
+        })
+        .expect("ESP metadata must be stamped after compatible/basic renegotiation");
+    assert_eq!(esp_basic.encryption, "3des-cbc");
+    assert_eq!(esp_basic.authentication, "hmac-sha1-96");
+}
+
+#[test]
+fn test_r2_p0_3_and_p0_4_real_icmp_id_session_and_deactivated_policy_invalidates_fast_path() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+    let srv = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+
+    topo.connect(pc, "eth0", srx, "ge-0/0/0").unwrap();
+    topo.connect(srx, "ge-0/0/1", srv, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc, "PC", "10.1.0.10/24", Some("10.1.0.1"));
+    setup_pc_v4(&mut topo, srv, "Srv", "203.0.113.10/24", Some("203.0.113.1"));
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0",
+            "set security policies from-zone trust to-zone untrust policy allow-icmp match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone untrust policy allow-icmp then permit",
+        ],
+    );
+
+    assert_eq!(
+        engine.run_ping(&mut topo, pc, "203.0.113.10".parse().unwrap(), 1).received,
+        1
+    );
+    let sess = topo.devices[&srx]
+        .security
+        .flow_sessions
+        .iter()
+        .find(|s| s.protocol == 1)
+        .expect("ICMP flow session recorded");
+    assert_eq!(
+        sess.src_port, 0x1000,
+        "ICMP flow session must store real ICMP Echo ID (0x1000), not 0!"
+    );
+
+    // Deactivating the permitting policy MUST immediately invalidate cached fast-path session!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &["deactivate security policies from-zone trust to-zone untrust policy allow-icmp"],
+    );
+    assert_eq!(
+        engine.run_ping(&mut topo, pc, "203.0.113.10".parse().unwrap(), 1).received,
+        0,
+        "Deactivating policy must immediately invalidate cached fast-path session (p.enabled check)"
+    );
+}
+
+#[test]
+fn test_r2_p0_6_static_nat_subnet_non_first_ip_http_and_service_probe() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let ext = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+    let srv = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+
+    topo.connect(ext, "eth0", srx, "ge-0/0/0").unwrap();
+    topo.connect(srx, "ge-0/0/1", srv, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, ext, "Ext", "203.0.113.10/24", Some("203.0.113.1"));
+    // Non-first IP in 10.1.0.0/28 -> offset +5 maps to 203.0.113.21 in 203.0.113.16/28!
+    setup_pc_v4(&mut topo, srv, "Srv5", "10.1.0.5/24", Some("10.1.0.1"));
+    {
+        let h = topo.devices.get_mut(&srv).unwrap().host.as_mut().unwrap();
+        h.services.http_enabled = true;
+        h.services.ftp_enabled = true;
+    }
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.1.0.1/24",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security policies from-zone untrust to-zone trust policy allow-in match source-address any destination-address any application any",
+            "set security policies from-zone untrust to-zone trust policy allow-in then permit",
+            "set security nat static rule-set rs-sub from zone untrust",
+            "set security nat static rule-set rs-sub rule r28 match destination-address 203.0.113.16/28",
+            "set security nat static rule-set rs-sub rule r28 then static-nat prefix 10.1.0.0/28",
+            "set security nat proxy-arp interface ge-0/0/0.0 address 203.0.113.16/28",
+        ],
+    );
+
+    let http = engine.probe_http(&mut topo, ext, "203.0.113.21".parse().unwrap(), 80, "/");
+    assert!(
+        matches!(http, HttpProbeResult::Reachable { ac_device_id, status_code: 200, .. } if ac_device_id == srv),
+        "probe_http must resolve Static NAT /28 non-first IP (203.0.113.21 -> 10.1.0.5): {http:?}"
+    );
+    let ftp = engine.probe_service(
+        &mut topo,
+        ext,
+        "203.0.113.21".parse().unwrap(),
+        ServiceProto::Ftp,
+        21,
+        "LIST",
+    );
+    assert!(
+        matches!(ftp, Ok((rid, _)) if rid == srv),
+        "ServiceProbe must resolve Static NAT /28 non-first IP responder to Srv5: {ftp:?}"
+    );
+}
+
+#[test]
+fn test_r2_p0_7_egress_and_lo0_filters_receive_actual_tcp_flags() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let web = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+
+    topo.connect(pc, "eth0", r1, "ge-0/0/0").unwrap();
+    topo.connect(r1, "ge-0/0/1", web, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc, "PC", "10.1.0.10/24", Some("10.1.0.1"));
+    setup_pc_v4(&mut topo, web, "Web", "10.2.0.10/24", Some("10.2.0.1"));
+    topo.devices.get_mut(&web).unwrap().host.as_mut().unwrap().services.http_enabled = true;
+
+    // Egress filter on ge-0/0/1 permits ONLY `tcp-established` (blocks initial SYN!)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.2.0.1/24",
+            "set firewall family inet filter OUT-EST term allow-est from protocol tcp",
+            "set firewall family inet filter OUT-EST term allow-est from tcp-established",
+            "set firewall family inet filter OUT-EST term allow-est then accept",
+            "set firewall family inet filter OUT-EST term deny-init from protocol tcp",
+            "set firewall family inet filter OUT-EST term deny-init then discard",
+            "set firewall family inet filter OUT-EST term allow-other then accept",
+            "set interfaces ge-0/0/1 unit 0 family inet filter output OUT-EST",
+        ],
+    );
+    // Initial HTTP GET carries SYN (not ACK/RST), so egress `tcp-established` must NOT match -> dropped!
+    assert!(
+        matches!(
+            engine.probe_http(&mut topo, pc, "10.2.0.10".parse().unwrap(), 80, "/"),
+            HttpProbeResult::Unreachable { .. }
+        ),
+        "Egress filter with tcp-established must receive real SYN tcp_flags and drop initial HTTP GET"
+    );
+
+    // Now place `tcp-established` filter on ge-0/0/0 output (where HTTP reply SYN-ACK exits toward PC)
+    // and remove from ge-0/0/1 -> HTTP request passes out ge-0/0/1 and SYN-ACK reply matches `tcp-established` on ge-0/0/0!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "delete interfaces ge-0/0/1 unit 0 family inet filter output",
+            "set interfaces ge-0/0/0 unit 0 family inet filter output OUT-EST",
+        ],
+    );
+    assert!(
+        matches!(
+            engine.probe_http(&mut topo, pc, "10.2.0.10".parse().unwrap(), 80, "/"),
+            HttpProbeResult::Reachable { status_code: 200, .. }
+        ),
+        "Egress filter with tcp-established must allow HTTP reply carrying SYN-ACK tcp_flags"
+    );
+
+    // Verify `lo0` output filter also receives real TCP flags (SSH reply carries SYN-ACK -> matches `tcp-established`)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set system services ssh",
+            "set firewall family inet filter LO0-OUT term drop-est from protocol tcp",
+            "set firewall family inet filter LO0-OUT term drop-est from tcp-established",
+            "set firewall family inet filter LO0-OUT term drop-est then discard",
+            "set firewall family inet filter LO0-OUT term allow-all then accept",
+            "set interfaces lo0 unit 0 family inet filter output LO0-OUT",
+        ],
+    );
+    assert!(
+        engine
+            .probe_service(&mut topo, pc, "10.1.0.1".parse().unwrap(), ServiceProto::Ssh, 22, "SSH")
+            .is_err(),
+        "lo0 output filter matching tcp-established must drop SSH reply carrying SYN-ACK"
+    );
+}
+
+#[test]
+fn test_r2_p0_10_mpls_no_propagate_ttl_no_inflation_and_popvrf_ttl1_local_delivery() {
+    let mut topo = build_lab("jncis-mpls-l3vpn").expect("build mpls l3vpn lab");
+    let mut engine = SimEngine::new();
+    let pe1 = topo.devices.values().find(|d| d.name == "PE1").unwrap().id;
+    let pe2 = topo.devices.values().find(|d| d.name == "PE2").unwrap().id;
+    let ce1 = topo.devices.values().find(|d| d.name == "CE1").unwrap().id;
+    let ce2 = topo.devices.values().find(|d| d.name == "CE2").unwrap().id;
+
+    // 1. Enable `no-propagate-ttl` on PE1 ONLY (PE2 still propagates on PopVrf):
+    // CE1 sends TTL=20 -> PE1 decrements IP TTL to 19 and pushes MPLS TTL=255.
+    // On PE2 PopVrf, RFC 3443 min(inner=19, mpls=253) keeps inner IP TTL <= 19 (NEVER inflated to 253!).
+    cfg_commit(&mut topo, &mut engine, pe1, &["set protocols mpls no-propagate-ttl"]);
+    engine.clear_traces();
+    let ping_res = engine.run_ping_with_ttl(&mut topo, ce1, "172.16.2.2".parse().unwrap(), 1, 20);
+    assert_eq!(ping_res.received, 1);
+    let ce2_in_ttl = engine
+        .trace_log
+        .iter()
+        .find_map(|r| {
+            if r.device_id == ce2 {
+                if let L2Payload::Ipv4(ip) = &r.inbound_frame.payload {
+                    if matches!(ip.payload, L3Payload::Icmp(IcmpPacket::EchoRequest { .. })) {
+                        return Some(ip.ttl);
+                    }
+                }
+            }
+            None
+        })
+        .expect("CE2 must receive EchoRequest");
+    assert!(
+        ce2_in_ttl <= 19,
+        "RFC 3443: MPLS Pop/PopVrf must NEVER inflate inner IP TTL above 19 under no-propagate-ttl, got {ce2_in_ttl}"
+    );
+
+    // 2. PopVrf TTL=1 addressed to PE2's OWN VRF interface IP (172.16.2.1):
+    // Remove `no-propagate-ttl` on PE1 so TTL propagates hop-by-hop:
+    // CE1 -> PE1 (TTL 4 -> 3, pushes MPLS TTL=3) -> P1 (3 -> 2) -> P2 (2 -> 1, PHP pops transport, VPN label arrives at PE2 with MPLS TTL=1!)
+    cfg_commit(&mut topo, &mut engine, pe1, &["delete protocols mpls no-propagate-ttl"]);
+    engine.clear_traces();
+    let ping_pe2_ttl4 = engine.run_ping_with_ttl(&mut topo, ce1, "172.16.2.1".parse().unwrap(), 1, 4);
+    assert_eq!(
+        ping_pe2_ttl4.received, 1,
+        "PopVrf packet arriving at PE2 with MPLS TTL=1 addressed to PE2's own VRF IP must deliver locally!"
+    );
+    let saw_ttl1_at_pe2 = engine.trace_log.iter().any(|r| {
+        r.device_id == pe2
+            && !r.inbound_frame.mpls_labels.is_empty()
+            && r.inbound_frame.mpls_labels[0].ttl == 1
+    });
+    assert!(
+        saw_ttl1_at_pe2,
+        "Test must genuinely exercise MPLS TTL=1 arriving at PE2 PopVrf"
+    );
+}
+
+#[test]
+fn test_r2_p0_12_p0_13_roas_vrf_arp_isolation_storage_and_dynamic_routes_v6_skip() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let sw = topo.add_device(DeviceKind::L2Switch, [100.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+    let pc_a = topo.add_device(DeviceKind::Pc, [0.0, -50.0]);
+    let pc_b = topo.add_device(DeviceKind::Pc, [0.0, 50.0]);
+
+    topo.connect(pc_a, "eth0", sw, "ge-0/0/0").unwrap();
+    topo.connect(pc_b, "eth0", sw, "ge-0/0/1").unwrap();
+    topo.connect(sw, "ge-0/0/2", r1, "ge-0/0/0").unwrap();
+
+    // Overlapping IP 10.10.0.10 in TWO distinct VRFs on ROAS sub-interfaces ge-0/0/0.10 & ge-0/0/0.20!
+    setup_pc_v4(&mut topo, pc_a, "PC-VRF-A", "10.10.0.10/24", Some("10.10.0.1"));
+    setup_pc_v4(&mut topo, pc_b, "PC-VRF-B", "10.10.0.10/24", Some("10.10.0.1"));
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw,
+        &[
+            "set vlans V10 vlan-id 10",
+            "set vlans V20 vlan-id 20",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members V10",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members V20",
+            "set interfaces ge-0/0/2 unit 0 family ethernet-switching interface-mode trunk",
+            "set interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members [ V10 V20 ]",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 vlan-tagging",
+            "set interfaces ge-0/0/0 unit 10 vlan-id 10",
+            "set interfaces ge-0/0/0 unit 10 family inet address 10.10.0.1/24",
+            "set interfaces ge-0/0/0 unit 20 vlan-id 20",
+            "set interfaces ge-0/0/0 unit 20 family inet address 10.10.0.1/24",
+            "set routing-instances VRF-A instance-type virtual-router",
+            "set routing-instances VRF-A interface ge-0/0/0.10",
+            "set routing-instances VRF-B instance-type virtual-router",
+            "set routing-instances VRF-B interface ge-0/0/0.20",
+        ],
+    );
+
+    assert_eq!(
+        engine.run_ping_in_vrf(&mut topo, r1, "10.10.0.10".parse().unwrap(), 1, 64, Some("VRF-A")).received,
+        1
+    );
+    assert_eq!(
+        engine.run_ping_in_vrf(&mut topo, r1, "10.10.0.10".parse().unwrap(), 1, 64, Some("VRF-B")).received,
+        1
+    );
+    let mac_a = topo.devices[&pc_a].interfaces["eth0"].mac;
+    let mac_b = topo.devices[&pc_b].interfaces["eth0"].mac;
+    assert_ne!(mac_a, mac_b);
+    assert_eq!(
+        topo.devices[&r1].arp_cache_by_if.get(&("ge-0/0/0.10".into(), "10.10.0.10".parse().unwrap())).copied(),
+        Some(mac_a)
+    );
+    assert_eq!(
+        topo.devices[&r1].arp_cache_by_if.get(&("ge-0/0/0.20".into(), "10.10.0.10".parse().unwrap())).copied(),
+        Some(mac_b)
+    );
+
+    // P0-13: `dynamic_routes_v6` must NOT serialize into `.jlab`, while overlapping VRF ARP MUST survive reload!
+    topo.devices.get_mut(&r1).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+        protocol: RoutingProtocol::Ospf,
+        prefix: "2001:db8:77::/64".parse().unwrap(),
+        next_hop_ip: "2001:db8:1::2".parse().unwrap(),
+        egress_if: "ge-0/0/0.10".into(),
+        preference: 10,
+        metric: 1,
+        vrf: None,
+        mpls_push_labels: Vec::new(),
+        as_path: Vec::new(),
+        local_pref: 100,
+        med: 0,
+        ecmp_next_hops: Vec::new(),
+    });
+    let json = save_to_string("vrf-arp-and-v6-skip", &topo).unwrap();
+    assert!(
+        !json.contains("dynamic_routes_v6") && !json.contains("2001:db8:77::"),
+        "Runtime dynamic_routes_v6 must be #[serde(skip)] and never serialized into .jlab"
+    );
+    let loaded = load_from_string(&json).unwrap();
+    let r1_loaded = &loaded.topology.devices[&r1];
+    assert!(r1_loaded.dynamic_routes_v6.is_empty());
+    assert_eq!(
+        r1_loaded.arp_cache_by_if.get(&("ge-0/0/0.10".into(), "10.10.0.10".parse().unwrap())).copied(),
+        Some(mac_a),
+        "Overlapping VRF-A ARP entry must survive .jlab reload"
+    );
+    assert_eq!(
+        r1_loaded.arp_cache_by_if.get(&("ge-0/0/0.20".into(), "10.10.0.10".parse().unwrap())).copied(),
+        Some(mac_b),
+        "Overlapping VRF-B ARP entry must survive .jlab reload"
+    );
+
+    // Verify no cross-subinterface ARP bleed if ge-0/0/0.20 cache is cleared (must NOT reuse ge-0/0/0.10's MAC!)
+    let mut loaded_topo = loaded.topology;
+    loaded_topo
+        .devices
+        .get_mut(&r1)
+        .unwrap()
+        .arp_cache_by_if
+        .remove(&("ge-0/0/0.20".into(), "10.10.0.10".parse().unwrap()));
+    engine.clear_traces();
+    assert_eq!(
+        engine
+            .run_ping_in_vrf(&mut loaded_topo, r1, "10.10.0.10".parse().unwrap(), 1, 64, Some("VRF-B"))
+            .received,
+        1
+    );
+    let bled_mac_a_on_v20 = engine.trace_log.iter().any(|r| {
+        r.device_id == sw
+            && r.inbound_frame.vlan_tag.is_some_and(|t| t.vid == 20)
+            && r.inbound_frame.dst_mac == mac_a
+    });
+    assert!(
+        !bled_mac_a_on_v20,
+        "lookup_arp_for_egress must NEVER bleed ge-0/0/0.10 MAC onto ge-0/0/0.20"
+    );
+}
+
+#[test]
+fn test_r2_unwired_1_vstp_per_vlan_blocking_e2e() {
+    // Ring of 2 switches connected by TWO trunk links (ge-0/0/0 and ge-0/0/1).
+    // SW1 is VSTP Root for VLAN 10 (prio 4k), SW2 is VSTP Root for VLAN 20 (prio 4k).
+    // Verify per-VLAN VSTP actually blocks the ALTN link in the data plane per VLAN while forwarding on the other!
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let sw1 = topo.add_device(DeviceKind::L2Switch, [100.0, 0.0]);
+    let sw2 = topo.add_device(DeviceKind::L2Switch, [250.0, 0.0]);
+    let pc10_a = topo.add_device(DeviceKind::Pc, [0.0, -40.0]);
+    let pc10_b = topo.add_device(DeviceKind::Pc, [350.0, -40.0]);
+    let pc20_a = topo.add_device(DeviceKind::Pc, [0.0, 40.0]);
+    let pc20_b = topo.add_device(DeviceKind::Pc, [350.0, 40.0]);
+
+    topo.connect(sw1, "ge-0/0/0", sw2, "ge-0/0/0").unwrap();
+    topo.connect(sw1, "ge-0/0/1", sw2, "ge-0/0/1").unwrap();
+    topo.connect(pc10_a, "eth0", sw1, "ge-0/0/2").unwrap();
+    topo.connect(pc20_a, "eth0", sw1, "ge-0/0/3").unwrap();
+    topo.connect(pc10_b, "eth0", sw2, "ge-0/0/2").unwrap();
+    topo.connect(pc20_b, "eth0", sw2, "ge-0/0/3").unwrap();
+
+    setup_pc_v4(&mut topo, pc10_a, "PC10-A", "10.10.0.1/24", None);
+    setup_pc_v4(&mut topo, pc10_b, "PC10-B", "10.10.0.2/24", None);
+    setup_pc_v4(&mut topo, pc20_a, "PC20-A", "10.20.0.1/24", None);
+    setup_pc_v4(&mut topo, pc20_b, "PC20-B", "10.20.0.2/24", None);
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw1,
+        &[
+            "set vlans V10 vlan-id 10",
+            "set vlans V20 vlan-id 20",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ V10 V20 ]",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode trunk",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members [ V10 V20 ]",
+            "set interfaces ge-0/0/2 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members V10",
+            "set interfaces ge-0/0/3 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/3 unit 0 family ethernet-switching vlan members V20",
+            "set protocols rstp disable",
+            "set protocols vstp vlan 10 bridge-priority 4k",
+            "set protocols vstp vlan 20 bridge-priority 32k",
+            // Prefer ge-0/0/1 for VLAN 20 by raising cost on ge-0/0/0!
+            "set protocols vstp vlan 20 interface ge-0/0/0 cost 200000",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw2,
+        &[
+            "set vlans V10 vlan-id 10",
+            "set vlans V20 vlan-id 20",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ V10 V20 ]",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode trunk",
+            "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members [ V10 V20 ]",
+            "set interfaces ge-0/0/2 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members V10",
+            "set interfaces ge-0/0/3 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/3 unit 0 family ethernet-switching vlan members V20",
+            "set protocols rstp disable",
+            "set protocols vstp vlan 10 bridge-priority 32k",
+            "set protocols vstp vlan 20 bridge-priority 4k",
+            // Prefer ge-0/0/0 for VLAN 10 by raising cost on ge-0/0/1!
+            "set protocols vstp vlan 10 interface ge-0/0/1 cost 200000",
+        ],
+    );
+    recompute_control_plane(&mut topo);
+
+    // VLAN 10: ge-0/0/1 blocked on SW2, traffic flows strictly over ge-0/0/0
+    engine.clear_traces();
+    assert_eq!(
+        engine.run_ping(&mut topo, pc10_a, "10.10.0.2".parse().unwrap(), 1).received,
+        1
+    );
+    let v10_used_ge0 = engine
+        .trace_log
+        .iter()
+        .any(|r| r.device_id == sw2 && r.ingress_if == "ge-0/0/0" && r.dropped_reason.is_none());
+    let v10_blocked_ge1 = engine
+        .trace_log
+        .iter()
+        .filter(|r| r.device_id == sw2 && r.ingress_if == "ge-0/0/1")
+        .all(|r| r.dropped_reason.is_some());
+    assert!(v10_used_ge0, "VLAN 10 must forward over ge-0/0/0");
+    assert!(v10_blocked_ge1, "VLAN 10 must block ge-0/0/1 on SW2 via VSTP");
+
+    // VLAN 20: ge-0/0/0 blocked on SW1, traffic flows strictly over ge-0/0/1
+    engine.clear_traces();
+    assert_eq!(
+        engine.run_ping(&mut topo, pc20_a, "10.20.0.2".parse().unwrap(), 1).received,
+        1
+    );
+    let v20_used_ge1 = engine
+        .trace_log
+        .iter()
+        .any(|r| r.device_id == sw2 && r.ingress_if == "ge-0/0/1" && r.dropped_reason.is_none());
+    let v20_never_egressed_ge0 = !engine.trace_log.iter().any(|r| {
+        r.device_id == sw1
+            && r.outputs
+                .iter()
+                .any(|(oif, f)| oif == "ge-0/0/0" && f.vlan_tag.is_some_and(|t| t.vid == 20))
+    });
+    assert!(v20_used_ge1, "VLAN 20 must forward over ge-0/0/1");
+    assert!(
+        v20_never_egressed_ge0,
+        "SW1 must NOT egress VLAN 20 frames on VSTP-blocked ge-0/0/0"
+    );
+}
+
+#[test]
+fn test_r2_unwired_2_vrrp_accept_data_e2e() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let sw = topo.add_device(DeviceKind::L2Switch, [100.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Router, [200.0, -40.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [200.0, 40.0]);
+    let dst = topo.add_device(DeviceKind::Pc, [320.0, -40.0]);
+
+    topo.connect(pc, "eth0", sw, "ge-0/0/0").unwrap();
+    topo.connect(sw, "ge-0/0/1", r1, "ge-0/0/0").unwrap();
+    topo.connect(sw, "ge-0/0/2", r2, "ge-0/0/0").unwrap();
+    topo.connect(r1, "ge-0/0/1", dst, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc, "PC", "10.10.0.50/24", Some("10.10.0.1"));
+    setup_pc_v4(&mut topo, dst, "Dst", "10.20.0.10/24", Some("10.20.0.1"));
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.2/24 vrrp-group 10 virtual-address 10.10.0.1",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.2/24 vrrp-group 10 priority 200",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.20.0.1/24",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.3/24 vrrp-group 10 virtual-address 10.10.0.1",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.3/24 vrrp-group 10 priority 100",
+        ],
+    );
+    recompute_control_plane(&mut topo);
+
+    // 1. Transit traffic through VIP gateway ALWAYS works even without `accept-data`!
+    assert_eq!(
+        engine.run_ping(&mut topo, pc, "10.20.0.10".parse().unwrap(), 1).received,
+        1,
+        "Transit routing via VRRP VIP must work without accept-data"
+    );
+    // 2. Local ping to non-owner VIP (prio 200) WITHOUT `accept-data` MUST be dropped!
+    assert_eq!(
+        engine.run_ping(&mut topo, pc, "10.10.0.1".parse().unwrap(), 1).received,
+        0,
+        "Non-owner VRRP VIP without accept-data must drop local ping"
+    );
+    // 3. Configure `accept-data` -> local ping to VIP now succeeds!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &["set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.2/24 vrrp-group 10 accept-data"],
+    );
+    assert_eq!(
+        engine.run_ping(&mut topo, pc, "10.10.0.1".parse().unwrap(), 2).received,
+        2,
+        "VRRP VIP with accept-data configured must respond to local ping"
+    );
+}
+
+#[test]
+fn test_r2_unwired_3_per_route_ecmp_policy_and_fbf_active_route_display() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let src = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [220.0, -60.0]);
+    let r3 = topo.add_device(DeviceKind::Router, [220.0, 60.0]);
+
+    topo.connect(src, "eth0", r1, "ge-0/0/0").unwrap();
+    topo.connect(r1, "ge-0/0/1", r2, "ge-0/0/0").unwrap();
+    topo.connect(r1, "ge-0/0/2", r3, "ge-0/0/0").unwrap();
+
+    setup_pc_v4(&mut topo, src, "Src", "10.0.0.10/24", Some("10.0.0.1"));
+
+    // Forwarding-table export policy enables ECMP ONLY for 192.168.10.0/24, NOT for 192.168.20.0/24!
+    // Also configure an `instance-type forwarding` (FBF) table to verify active (`*`) display.
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.12.1/30",
+            "set interfaces ge-0/0/2 unit 0 family inet address 10.0.13.1/30",
+            "set policy-options policy-statement LB-PARTIAL term t-lb from route-filter 192.168.10.0/24 exact",
+            "set policy-options policy-statement LB-PARTIAL term t-lb then load-balance per-packet",
+            "set policy-options policy-statement LB-PARTIAL term t-rest then accept",
+            "set routing-options forwarding-table export LB-PARTIAL",
+            "set routing-instances FBF-ISP2 instance-type forwarding",
+            "set routing-instances FBF-ISP2 routing-options static route 0.0.0.0/0 next-hop 10.0.13.2",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+            "set interfaces lo0 unit 0 family inet address 192.168.10.1/32",
+            "set interfaces lo0 unit 0 family inet address 192.168.20.1/32",
+            "set routing-options static route 10.0.0.0/24 next-hop 10.0.12.1",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r3,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.13.2/30",
+            "set interfaces lo0 unit 0 family inet address 192.168.10.1/32",
+            "set interfaces lo0 unit 0 family inet address 192.168.20.1/32",
+            "set routing-options static route 10.0.0.0/24 next-hop 10.0.13.1",
+        ],
+    );
+
+    // Inject two 2-way ECMP routes on R1: 192.168.10.0/24 (allowed ECMP) and 192.168.20.0/24 (denied ECMP)
+    for prefix_s in ["192.168.10.0/24", "192.168.20.0/24"] {
+        topo.devices.get_mut(&r1).unwrap().dynamic_routes.push(DynamicRoute {
+            protocol: RoutingProtocol::Ospf,
+            prefix: prefix_s.parse().unwrap(),
+            next_hop_ip: "10.0.12.2".parse().unwrap(),
+            egress_if: "ge-0/0/1".into(),
+            preference: 10,
+            metric: 10,
+            vrf: None,
+            mpls_push_labels: Vec::new(),
+            as_path: Vec::new(),
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: vec![("10.0.13.2".parse().unwrap(), "ge-0/0/2".into())],
+        });
+    }
+
+    // 1. `show route` marks BOTH next-hops active (`>`) for 192.168.10.0/24, and ONLY primary (`>`) for 192.168.20.0/24!
+    let rt_10 = format_routing_table_with_options(&topo.devices[&r1], Some("inet.0"), Some("192.168.10.0/24"), None);
+    let rt_20 = format_routing_table_with_options(&topo.devices[&r1], Some("inet.0"), Some("192.168.20.0/24"), None);
+    assert!(
+        rt_10.contains("> to 10.0.12.2") && rt_10.contains("> to 10.0.13.2"),
+        "ECMP-permitted prefix 192.168.10.0/24 must mark both next-hops active:\n{rt_10}"
+    );
+    assert!(
+        rt_20.contains("> to 10.0.12.2") && !rt_20.contains("> to 10.0.13.2"),
+        "Non-ECMP prefix 192.168.20.0/24 must NOT mark secondary next-hop active:\n{rt_20}"
+    );
+
+    // 2. Data-plane probe with varied TCP dst_ports: 192.168.10.1 fans out across BOTH R2 & R3, while 192.168.20.1 hits ONLY R2!
+    let mut hit_10 = std::collections::BTreeSet::new();
+    let mut hit_20 = std::collections::BTreeSet::new();
+    for port in 1000u16..1016 {
+        engine.clear_traces();
+        let _ = engine.probe_service(&mut topo, src, "192.168.10.1".parse().unwrap(), ServiceProto::Tcp, port, "t");
+        for r in &engine.trace_log {
+            if r.device_id == r2 || r.device_id == r3 {
+                hit_10.insert(r.device_id);
+            }
+        }
+        engine.clear_traces();
+        let _ = engine.probe_service(&mut topo, src, "192.168.20.1".parse().unwrap(), ServiceProto::Tcp, port, "t");
+        for r in &engine.trace_log {
+            if r.device_id == r2 || r.device_id == r3 {
+                hit_20.insert(r.device_id);
+            }
+        }
+    }
+    assert_eq!(hit_10.len(), 2, "192.168.10.0/24 must load-balance across BOTH R2 and R3: {hit_10:?}");
+    assert_eq!(hit_20, [r2].into_iter().collect(), "192.168.20.0/24 must use ONLY primary R2: {hit_20:?}");
+
+    // 3. FBF `instance-type forwarding` static route must display as ACTIVE (`*`) in `FBF-ISP2.inet.0`!
+    let fbf_tbl = format_routing_table_with_options(&topo.devices[&r1], Some("FBF-ISP2.inet.0"), None, None);
+    assert!(
+        fbf_tbl.contains("*[Static/5]") && fbf_tbl.contains("10.0.13.2"),
+        "FBF instance-type forwarding route must be shown as active (`*`):\n{fbf_tbl}"
+    );
+}
+
+#[test]
+fn test_r2_wireless_ap_deleted_or_disabled_wlan_drops_frames() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let l3sw = topo.add_device(DeviceKind::L3Switch, [100.0, 0.0]);
+    let ac = topo.add_device(DeviceKind::MistAc, [100.0, 100.0]);
+    let ap = topo.add_device(DeviceKind::WirelessAp, [200.0, 0.0]);
+    let client = topo.add_device(DeviceKind::Pc, [300.0, 0.0]);
+
+    topo.connect(l3sw, "ge-0/0/0", ap, "ge-0/0/0").unwrap();
+    topo.connect(l3sw, "ge-0/0/1", ac, "ge-0/0/0").unwrap();
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        l3sw,
+        &[
+            "set vlans default l3-interface irb.1",
+            "set vlans CORP vlan-id 100",
+            "set vlans CORP l3-interface irb.100",
+            "set interfaces irb unit 1 family inet address 10.1.0.1/24",
+            "set interfaces irb unit 100 family inet address 10.100.0.1/24",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ default CORP ]",
+        ],
+    );
+    topo.devices.get_mut(&ac).unwrap().ac.as_mut().unwrap().wlans = vec![WlanProfile {
+        id: 1,
+        ssid: "Corp-WiFi".into(),
+        vlan_id: 100,
+        security: WirelessSecurity::Open,
+        enabled: true,
+    }];
+    topo.devices.get_mut(&ap).unwrap().ap.as_mut().unwrap().adopted_by = Some(ac);
+
+    {
+        let d = topo.devices.get_mut(&client).unwrap();
+        d.name = "Laptop".into();
+        let h = d.host.as_mut().unwrap();
+        h.wlan_connected_ap = Some(ap);
+        h.wlan_ssid = Some("Corp-WiFi".into());
+        h.wlan_ip = "10.100.0.10/24".parse().ok();
+        h.gateway = "10.100.0.1".parse().ok();
+        HostState::apply_to_device_interfaces(d);
+    }
+    topo.recompute_link_states();
+
+    // Baseline: enabled Corp-WiFi bridges to VLAN 100
+    assert_eq!(
+        engine.run_ping(&mut topo, client, "10.100.0.1".parse().unwrap(), 1).received,
+        1
+    );
+
+    // Delete the WLAN on AC WITHOUT disconnecting the stale client -> frames MUST BE DROPPED (NEVER bridge onto VLAN 1!)
+    topo.devices.get_mut(&ac).unwrap().ac.as_mut().unwrap().remove_wlan(1);
+    {
+        let d = topo.devices.get_mut(&client).unwrap();
+        let h = d.host.as_mut().unwrap();
+        h.wlan_ip = "10.1.0.10/24".parse().ok();
+        h.gateway = "10.1.0.1".parse().ok();
+        HostState::apply_to_device_interfaces(d);
+    }
+    engine.clear_traces();
+    assert_eq!(
+        engine.run_ping(&mut topo, client, "10.1.0.1".parse().unwrap(), 1).received,
+        0,
+        "Deleted WLAN frame MUST be dropped by AP and NEVER fall back to VLAN 1!"
+    );
+    let dropped_on_ap = engine.trace_log.iter().any(|r| {
+        r.device_id == ap
+            && r.ingress_if == "wlan0"
+            && r.dropped_reason.as_deref().is_some_and(|s| s.contains("deleted"))
+    });
+    assert!(dropped_on_ap, "AP must explicitly drop deleted-WLAN frame");
+}
+
+#[test]
+fn test_r2_ipv6_fbf_preserves_ingress_vrf_and_mpls_preserves_icmp_embedded_and_ecmp_mpls_labels() {
+    // 1. IPv6 FBF preserves `ingress_vrf` for local IP & screen checks while routing transit via `lookup_vrf`
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+        let r1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let r_alt = topo.add_device(DeviceKind::Router, [220.0, 0.0]);
+
+        topo.connect(pc, "eth0", r1, "ge-0/0/0").unwrap();
+        topo.connect(r1, "ge-0/0/1", r_alt, "ge-0/0/0").unwrap();
+
+        setup_pc_v6(&mut topo, pc, "PC6", "2001:db8:1::10/64", Some("2001:db8:1::1"));
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_alt,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:99::2/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:cafe::1/128",
+                "set routing-options rib inet6.0 static route 2001:db8:1::/64 next-hop 2001:db8:99::1",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:99::1/64",
+                "set routing-instances FBF6 instance-type forwarding",
+                "set routing-instances FBF6 routing-options rib FBF6.inet6.0 static route 2001:db8:cafe::/64 next-hop 2001:db8:99::2",
+                "set firewall family inet6 filter FBF6-IN term t1 from destination-address 2001:db8:cafe::/64",
+                "set firewall family inet6 filter FBF6-IN term t1 then routing-instance FBF6",
+                "set firewall family inet6 filter FBF6-IN term t1 then accept",
+                "set firewall family inet6 filter FBF6-IN term t-all then accept",
+                "set interfaces ge-0/0/0 unit 0 family inet6 filter input FBF6-IN",
+            ],
+        );
+        // Local IPv6 ping to R1's ge-0/0/0 (2001:db8:1::1) still works AND FBF6-redirected ping to 2001:db8:cafe::1 works!
+        assert_eq!(
+            engine.run_ping_v6(&mut topo, pc, "2001:db8:1::1".parse().unwrap(), 1).received,
+            1
+        );
+        assert_eq!(
+            engine.run_ping_v6(&mut topo, pc, "2001:db8:cafe::1".parse().unwrap(), 1).received,
+            1,
+            "IPv6 FBF must route transit via lookup_vrf FBF6 without corrupting ingress_vrf"
+        );
+        let fbf6_tbl = format_routing_table_with_options(&topo.devices[&r1], Some("FBF6.inet6.0"), None, None);
+        assert!(
+            fbf6_tbl.contains("*[Static/5]"),
+            "FBF6 instance-type forwarding IPv6 route must show active (`*`):\n{fbf6_tbl}"
+        );
+    }
+
+    // 2. Option B per-next-hop distinct MPLS labels across tied `DynamicRoute` ECMP entries
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let src = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+        let pe = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let p1 = topo.add_device(DeviceKind::Router, [220.0, -50.0]);
+        let p2 = topo.add_device(DeviceKind::Router, [220.0, 50.0]);
+
+        topo.connect(src, "eth0", pe, "ge-0/0/0").unwrap();
+        topo.connect(pe, "ge-0/0/1", p1, "ge-0/0/0").unwrap();
+        topo.connect(pe, "ge-0/0/2", p2, "ge-0/0/0").unwrap();
+        setup_pc_v4(&mut topo, src, "Src", "10.0.0.10/24", Some("10.0.0.1"));
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/30",
+                "set interfaces ge-0/0/2 unit 0 family inet address 10.0.2.1/30",
+                "set policy-options policy-statement LB-ALL then load-balance per-packet",
+                "set routing-options forwarding-table export LB-ALL",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            p1,
+            &["set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.2/30"],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            p2,
+            &["set interfaces ge-0/0/0 unit 0 family inet address 10.0.2.2/30"],
+        );
+
+        // Two separate tied BGP DynamicRoute entries with DISTINCT MPLS label stacks (Option B contract!)
+        let pe_dev = topo.devices.get_mut(&pe).unwrap();
+        pe_dev.dynamic_routes.push(DynamicRoute {
+            protocol: RoutingProtocol::Bgp,
+            prefix: "198.51.100.0/24".parse().unwrap(),
+            next_hop_ip: "10.0.1.2".parse().unwrap(),
+            egress_if: "ge-0/0/1".into(),
+            preference: 170,
+            metric: 0,
+            vrf: None,
+            mpls_push_labels: vec![300111],
+            as_path: vec![65002],
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        pe_dev.dynamic_routes.push(DynamicRoute {
+            protocol: RoutingProtocol::Bgp,
+            prefix: "198.51.100.0/24".parse().unwrap(),
+            next_hop_ip: "10.0.2.2".parse().unwrap(),
+            egress_if: "ge-0/0/2".into(),
+            preference: 170,
+            metric: 0,
+            vrf: None,
+            mpls_push_labels: vec![300222],
+            as_path: vec![65002],
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+
+        let mut p1_labels = std::collections::BTreeSet::new();
+        let mut p2_labels = std::collections::BTreeSet::new();
+        for port in 2000u16..2020 {
+            engine.clear_traces();
+            let _ = engine.probe_service(
+                &mut topo,
+                src,
+                "198.51.100.10".parse().unwrap(),
+                ServiceProto::Tcp,
+                port,
+                "x",
+            );
+            for r in &engine.trace_log {
+                if let Some(top) = r.inbound_frame.mpls_labels.first() {
+                    if r.device_id == p1 {
+                        p1_labels.insert(top.label);
+                    } else if r.device_id == p2 {
+                        p2_labels.insert(top.label);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            p1_labels,
+            [300111].into_iter().collect(),
+            "ECMP hop P1 must receive strictly its own label 300111: {p1_labels:?}"
+        );
+        assert_eq!(
+            p2_labels,
+            [300222].into_iter().collect(),
+            "ECMP hop P2 must receive strictly its own label 300222: {p2_labels:?}"
+        );
+    }
+
+    // 3. MPLS Swap/Pop preserves `icmp_embedded_v4` across label-switched core (P0-3)
+    {
+        let mut topo = build_lab("jncis-mpls-l3vpn").expect("build mpls l3vpn lab");
+        let mut engine = SimEngine::new();
+        let ce1 = topo.devices.values().find(|d| d.name == "CE1").unwrap().id;
+        let pe1 = topo.devices.values().find(|d| d.name == "PE1").unwrap().id;
+        let p2 = topo.devices.values().find(|d| d.name == "P2").unwrap().id;
+        let pe2 = topo.devices.values().find(|d| d.name == "PE2").unwrap().id;
+
+        // Add static reject route on CE2 (or TTL expiry at PE2) so ICMP error returns across MPLS Swap/Pop!
+        // With TTL=5 from CE1 -> PE1 (5->4) -> P1 (4->3) -> P2 (3->2, PHP Pop) -> PE2 (PopVrf 2->1 -> expires? Wait: 172.16.2.2 is CE2, TTL=5 -> arrives CE2? Let's trace TTL=1..6!)
+        engine.clear_traces();
+        let tr = engine.run_traceroute(&mut topo, ce1, "172.16.2.2".parse().unwrap(), 8);
+        assert!(tr.reached, "L3VPN traceroute must reach CE2: {:?}", tr.hops);
+        let saw_embedded_across_mpls = engine.trace_log.iter().any(|r| {
+            (r.device_id == p2 || r.device_id == pe1 || r.device_id == pe2)
+                && !r.inbound_frame.mpls_labels.is_empty()
+                && r.inbound_frame.icmp_embedded_v4.is_some()
+        });
+        assert!(
+            saw_embedded_across_mpls,
+            "ICMP TimeExceeded returning over MPLS Swap/Pop must preserve icmp_embedded_v4 metadata"
+        );
+    }
+}
+
+#[test]
+fn test_r2_audit_probe_http_dnat_pool_range_multi_client_isolation() {
+    // Auditor R2 regression (#127 #4): `probe_http` must match `client_ip` in `dnat_reverse_proto`
+    // so two clients hitting a DNAT pool range VIP (`to <end>`) that hash to different backend HTTP
+    // servers resolve strictly to their own backend server (not always Client 1's backend!).
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let sw_ext = topo.add_device(DeviceKind::L2Switch, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [120.0, 0.0]);
+    let sw_srv = topo.add_device(DeviceKind::L2Switch, [240.0, 0.0]);
+    let srv_a = topo.add_device(DeviceKind::Pc, [360.0, -40.0]);
+    let srv_b = topo.add_device(DeviceKind::Pc, [360.0, 40.0]);
+
+    topo.connect(sw_ext, "ge-0/0/0", srx, "ge-0/0/0").unwrap();
+    topo.connect(srx, "ge-0/0/1", sw_srv, "ge-0/0/0").unwrap();
+    topo.connect(sw_srv, "ge-0/0/1", srv_a, "eth0").unwrap();
+    topo.connect(sw_srv, "ge-0/0/2", srv_b, "eth0").unwrap();
+
+    for (srv, name, ip) in [
+        (srv_a, "WEB-A", "10.0.10.10/24"),
+        (srv_b, "WEB-B", "10.0.10.11/24"),
+    ] {
+        setup_pc_v4(&mut topo, srv, name, ip, Some("10.0.10.1"));
+        topo.devices
+            .get_mut(&srv)
+            .unwrap()
+            .host
+            .as_mut()
+            .unwrap()
+            .services
+            .http_enabled = true;
+    }
+
+    // Create several external clients until we have two clients whose DNAT range hash selects
+    // distinct backends (10.0.10.10 vs 10.0.10.11).
+    let mut clients = Vec::new();
+    for i in 1u8..=6 {
+        let c = topo.add_device(DeviceKind::Pc, [-100.0, f32::from(i) * 20.0]);
+        topo.connect(c, "eth0", sw_ext, &format!("ge-0/0/{i}")).unwrap();
+        setup_pc_v4(
+            &mut topo,
+            c,
+            &format!("Client-{i}"),
+            &format!("198.51.100.{}/24", 10 + i),
+            Some("198.51.100.1"),
+        );
+        clients.push(c);
+    }
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.10.1/24",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone dmz interfaces ge-0/0/1.0",
+            "set security policies from-zone untrust to-zone dmz policy allow-web match source-address any destination-address any application any",
+            "set security policies from-zone untrust to-zone dmz policy allow-web then permit",
+            "set security nat destination pool web-pool address 10.0.10.10/32 to 10.0.10.11/32",
+            "set security nat destination rule-set rs1 from zone untrust",
+            "set security nat destination rule-set rs1 rule r1 match destination-address 198.51.100.100/32",
+            "set security nat destination rule-set rs1 rule r1 then destination-nat pool web-pool",
+            "set security nat proxy-arp interface ge-0/0/0.0 address 198.51.100.100/32",
+        ],
+    );
+
+    let vip: Ipv4Addr = "198.51.100.100".parse().unwrap();
+    let mut resolved_servers = std::collections::BTreeSet::new();
+    for &c in &clients {
+        match engine.probe_http(&mut topo, c, vip, 80, "/") {
+            junos_core::engine::HttpProbeResult::Reachable { ac_device_id, .. } => {
+                resolved_servers.insert(ac_device_id);
+            }
+            other => panic!("Client {c:?} HTTP probe via DNAT pool range failed: {other:?}"),
+        }
+    }
+    assert!(
+        resolved_servers.contains(&srv_a) && resolved_servers.contains(&srv_b),
+        "probe_http across DNAT pool range must resolve BOTH WEB-A and WEB-B per client (not collapse to Client 1's server): {resolved_servers:?}"
+    );
 }

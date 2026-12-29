@@ -762,6 +762,7 @@ fn test_audit_svi_ipv6_ping_ndp_ra_and_vrrp() {
             "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members v10",
             "set interfaces irb unit 10 family inet address 10.10.10.2/24 vrrp-group 10 virtual-address 10.10.10.1",
             "set interfaces irb unit 10 family inet address 10.10.10.2/24 vrrp-group 10 priority 120",
+            "set interfaces irb unit 10 family inet address 10.10.10.2/24 vrrp-group 10 accept-data",
             "set interfaces irb unit 10 family inet6 address 2001:db8:10::1/64",
         ],
     );
@@ -776,6 +777,7 @@ fn test_audit_svi_ipv6_ping_ndp_ra_and_vrrp() {
             "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members v10",
             "set interfaces irb unit 10 family inet address 10.10.10.3/24 vrrp-group 10 virtual-address 10.10.10.1",
             "set interfaces irb unit 10 family inet address 10.10.10.3/24 vrrp-group 10 priority 100",
+            "set interfaces irb unit 10 family inet address 10.10.10.3/24 vrrp-group 10 accept-data",
         ],
     );
 

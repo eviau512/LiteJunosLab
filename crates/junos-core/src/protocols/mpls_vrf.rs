@@ -10,16 +10,6 @@ use crate::protocols::types::{
     DynamicRoute, InstanceType, MplsAction, MplsLfibEntry, RoutingProtocol, VrrpGroupState,
 };
 
-/// Temporary Wave-1 compatibility guards so unmodified `labs.rs` (`jncis-mpls-l3vpn`)
-/// and `audit_protocols_fixes_tests.rs` (`test_p1_15`) stay green until `integrator-3`
-/// merges `p0-engine-model`'s updated `labs.rs` and optionally updates `test_p1_15`.
-/// Whenever ANY PE configures an explicit BGP `family` (e.g. `family inet-vpn` or
-/// `family inet unicast`) or ANY LDP router configures `family mpls`, strict Junos/RFC
-/// enforcement activates automatically regardless of these flags.
-const COMPAT_ALLOW_LEGACY_L3VPN_WITHOUT_EXPLICIT_VPN_FAMILY: bool = true;
-const COMPAT_ALLOW_LEGACY_L3VPN_WITHOUT_ANY_BGP: bool = true;
-const COMPAT_ALLOW_LEGACY_LDP_WITHOUT_ANY_FAMILY_MPLS: bool = true;
-
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
     node.children
         .iter()
@@ -245,7 +235,7 @@ pub fn recompute_vrrp(topo: &mut Topology) {
         for v in &dev.vrrp_groups {
             let vrrp_allowed = dev
                 .security
-                .allows_host_inbound_protocol(&v.interface, "vrrp");
+                .allows_host_inbound_protocol_for_kind(dev.kind, &v.interface, "vrrp");
             let local_ip = if vrrp_allowed {
                 dev.interfaces
                     .get(&v.interface)
@@ -329,7 +319,10 @@ pub fn recompute_vrrp(topo: &mut Topology) {
         let peers = discover_l2_peers_v4(topo, did, ifn);
         for (pid, pif, _) in peers {
             let pdev = &topo.devices[&pid];
-            if !pdev.security.allows_host_inbound_protocol(&pif, "vrrp") {
+            if !pdev
+                .security
+                .allows_host_inbound_protocol_for_kind(pdev.kind, &pif, "vrrp")
+            {
                 continue;
             }
             let Some(peer_owning_ip) = pdev
@@ -434,28 +427,6 @@ pub(crate) fn interface_has_family(active: &ConfigNode, if_name: &str, family: &
             family.into(),
         ])
         .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))
-}
-
-fn device_has_any_family(active: &ConfigNode, family: &str) -> bool {
-    let Some(ifs) = active.children.get("interfaces").filter(|n| n.active) else {
-        return false;
-    };
-    for if_node in ifs.children.values().filter(|n| n.active) {
-        if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
-            for u_node in units.children.values().filter(|n| n.active) {
-                if u_node
-                    .children
-                    .get("family")
-                    .filter(|n| n.active)
-                    .and_then(|f| f.children.get(family))
-                    .is_some_and(|n| n.active)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn mpls_ldp_interfaces(dev: &Device) -> Option<(bool, BTreeSet<String>)> {
@@ -669,38 +640,9 @@ fn resolve_igp_for_fec(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv
     best.map(|(_, _, ifn, nh)| (ifn, nh))
 }
 
-fn device_bgp_config_flags(dev: &Device) -> (bool, bool, bool) {
-    let Some(active) = expanded_active(dev) else {
-        return (false, false, false);
-    };
-    let Some(bgp) = active
-        .get_path(&["protocols".into(), "bgp".into()])
-        .filter(|n| n.active)
-    else {
-        return (false, false, false);
-    };
-    let disabled = bgp.children.get("disable").is_some_and(|n| n.active);
-    let mut explicit_family = bgp.children.get("family").is_some_and(|n| n.active);
-    if let Some(groot) = bgp.children.get("group").filter(|n| n.active) {
-        for gnode in groot.children.values().filter(|n| n.active) {
-            if gnode.children.get("family").is_some_and(|n| n.active) {
-                explicit_family = true;
-            }
-            if let Some(nroot) = gnode.children.get("neighbor").filter(|n| n.active) {
-                for nnode in nroot.children.values().filter(|n| n.active) {
-                    if nnode.children.get("family").is_some_and(|n| n.active) {
-                        explicit_family = true;
-                    }
-                }
-            }
-        }
-    }
-    (true, disabled, explicit_family)
-}
-
-/// Checks whether an established MP-BGP `family inet-vpn` signaling path exists from
-/// `eg_pe` to `in_pe` (either directly peered or reflected through one or more MP-BGP
-/// Route Reflectors with `cluster` configured).
+/// Checks whether a bidirectionally established MP-BGP `family inet-vpn` signaling path
+/// exists from `eg_pe` to `in_pe` (either directly peered or reflected through one or
+/// more MP-BGP Route Reflectors with `cluster` configured).
 fn can_exchange_vpnv4(topo: &Topology, eg_pe: DeviceId, in_pe: DeviceId) -> bool {
     let ip_owner: BTreeMap<Ipv4Addr, DeviceId> = topo
         .devices
@@ -731,6 +673,16 @@ fn can_exchange_vpnv4(topo: &Topology, eg_pe: DeviceId, in_pe: DeviceId) -> bool
             if v == u {
                 continue;
             }
+            let rev_established = topo.devices.get(&v).is_some_and(|vdev| {
+                vdev.bgp_peers.iter().any(|vp| {
+                    vp.established
+                        && vp.families.iter().any(|f| f == "inet-vpn")
+                        && ip_owner.get(&vp.peer_ip) == Some(&u)
+                })
+            });
+            if !rev_established {
+                continue;
+            }
             // Respect RFC 4456 iBGP split-horizon: iBGP->iBGP requires either sender-side
             // or receiver-side to be an RR client!
             let to_client = peer.cluster_id.is_some();
@@ -740,6 +692,7 @@ fn can_exchange_vpnv4(topo: &Topology, eg_pe: DeviceId, in_pe: DeviceId) -> bool
             let next_from_client = peer.is_ibgp && topo.devices.get(&v).is_some_and(|vdev| {
                 vdev.bgp_peers.iter().any(|vp| {
                     vp.established
+                        && vp.families.iter().any(|f| f == "inet-vpn")
                         && vp.cluster_id.is_some()
                         && ip_owner.get(&vp.peer_ip) == Some(&u)
                 })
@@ -771,16 +724,9 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
     }
     let ldp_nodes: BTreeSet<DeviceId> = ldp_cfgs.keys().copied().collect();
 
-    // Enforce `family mpls` strictly whenever ANY LDP router configures `family mpls`
-    // (or when the temporary legacy compat flag is disabled).
-    let enforce_family_mpls = !COMPAT_ALLOW_LEGACY_LDP_WITHOUT_ANY_FAMILY_MPLS
-        || ldp_nodes.iter().any(|id| {
-            expanded_active(&topo.devices[id])
-                .is_some_and(|act| device_has_any_family(&act, "mpls"))
-        });
-
-    // Build MPLS/LDP adjacency graph across up physical, LAG (`ae*`), sub-interface, and SVI interfaces
-    // enabled under both MPLS & LDP (honoring `family mpls` and SRX `host-inbound-traffic protocols ldp`).
+    // Build MPLS/LDP adjacency graph across up physical, LAG (`ae*`), sub-interface, and SVI
+    // interfaces enabled under both MPLS & LDP, strictly enforcing `family mpls` and SRX
+    // `host-inbound-traffic protocols ldp`.
     let mut adj: BTreeMap<DeviceId, Vec<(String, DeviceId, Ipv4Addr, u32)>> = BTreeMap::new();
     for &uid in &ldp_nodes {
         let dev = &topo.devices[&uid];
@@ -798,14 +744,16 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             if !*u_all && !u_ifs.contains(&norm) {
                 continue;
             }
-            if enforce_family_mpls
-                && !u_active
-                    .as_deref()
-                    .is_some_and(|a| interface_has_family(a, &iface.name, "mpls"))
+            if !u_active
+                .as_deref()
+                .is_some_and(|a| interface_has_family(a, &iface.name, "mpls"))
             {
                 continue;
             }
-            if !dev.security.allows_host_inbound_protocol(&iface.name, "ldp") {
+            if !dev
+                .security
+                .allows_host_inbound_protocol_for_kind(dev.kind, &iface.name, "ldp")
+            {
                 continue;
             }
             let metric = igp_link_metric(dev, &iface.name);
@@ -813,12 +761,13 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                 if let Some((v_all, v_ifs)) = ldp_cfgs.get(&vid) {
                     let vdev = &topo.devices[&vid];
                     let v_norm = crate::protocols::security::normalize_protocol_if_name(&v_if);
-                    let v_mpls_ok = !enforce_family_mpls
-                        || expanded_active(vdev)
-                            .is_some_and(|a| interface_has_family(&a, &v_if, "mpls"));
+                    let v_mpls_ok = expanded_active(vdev)
+                        .is_some_and(|a| interface_has_family(&a, &v_if, "mpls"));
                     if (*v_all || v_ifs.contains(&v_norm))
                         && v_mpls_ok
-                        && vdev.security.allows_host_inbound_protocol(&v_if, "ldp")
+                        && vdev
+                            .security
+                            .allows_host_inbound_protocol_for_kind(vdev.kind, &v_if, "ldp")
                     {
                         adj.entry(uid)
                             .or_default()
@@ -953,7 +902,8 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
         }
     }
 
-    // MP-BGP L3VPN: exchange VRF routes between PEs with RD + matching vrf-target (RT) + MP-BGP + LDP LSP
+    // MP-BGP L3VPN: exchange VRF routes strictly between PEs with RD + matching vrf-target (RT)
+    // + established MP-BGP (`family inet-vpn`) signaling + active LDP transport LSP.
     let pe_ids: Vec<DeviceId> = ldp_nodes
         .iter()
         .copied()
@@ -964,15 +914,6 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                 .any(|ri| ri.instance_type == InstanceType::Vrf)
         })
         .collect();
-
-    let pe_bgp_flags: BTreeMap<DeviceId, (bool, bool, bool)> = pe_ids
-        .iter()
-        .map(|&id| (id, device_bgp_config_flags(&topo.devices[&id])))
-        .collect();
-    let any_pe_has_bgp = pe_bgp_flags.values().any(|&(has_bgp, _, _)| has_bgp);
-    let any_pe_explicit_family = pe_bgp_flags
-        .values()
-        .any(|&(_, _, explicit_fam)| explicit_fam);
 
     let mut svc_counter: BTreeMap<DeviceId, u32> = BTreeMap::new();
     let mut vpn_routes: BTreeMap<DeviceId, Vec<DynamicRoute>> = BTreeMap::new();
@@ -1037,41 +978,14 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                     },
                 );
 
-                // Export to any remote PE whose VRF imports a matching RT, has MP-BGP signaling,
-                // and has an active LDP transport LSP to `eg_pe`.
+                // Export to any remote PE whose VRF imports a matching RT, has established
+                // MP-BGP (`family inet-vpn`) signaling, and has an active LDP transport LSP to `eg_pe`.
                 for &in_pe in &pe_ids {
                     if in_pe == eg_pe {
                         continue;
                     }
                     let in_dev = &topo.devices[&in_pe];
-                    let (eg_has_bgp, eg_bgp_dis, _) = pe_bgp_flags[&eg_pe];
-                    let (in_has_bgp, in_bgp_dis, _) = pe_bgp_flags[&in_pe];
-                    if eg_bgp_dis || in_bgp_dis {
-                        continue;
-                    }
-                    let strict_mpbgp = !COMPAT_ALLOW_LEGACY_L3VPN_WITHOUT_EXPLICIT_VPN_FAMILY
-                        || any_pe_explicit_family
-                        || (any_pe_has_bgp && (!eg_has_bgp || !in_has_bgp));
-                    let mpbgp_ok = if strict_mpbgp {
-                        can_exchange_vpnv4(topo, eg_pe, in_pe)
-                    } else if any_pe_has_bgp {
-                        // Legacy guard for unmodified `labs.rs` (`jncis-mpls-l3vpn`) before `p0-engine-model` merges:
-                        // requires both PEs to have non-disabled BGP configured targeting each other's loopback.
-                        can_exchange_vpnv4(topo, eg_pe, in_pe)
-                            || (eg_has_bgp
-                                && in_has_bgp
-                                && in_dev.bgp_peers.iter().any(|p| {
-                                    p.peer_ip == eg_lo && p.local_as == p.peer_as
-                                })
-                                && eg_dev.bgp_peers.iter().any(|p| {
-                                    loopback_of(in_dev) == Some(p.peer_ip)
-                                        && p.local_as == p.peer_as
-                                }))
-                    } else {
-                        // Legacy guard for unmodified `audit_protocols_fixes_tests.rs:test_p1_15`
-                        COMPAT_ALLOW_LEGACY_L3VPN_WITHOUT_ANY_BGP
-                    };
-                    if !mpbgp_ok {
+                    if !can_exchange_vpnv4(topo, eg_pe, in_pe) {
                         continue;
                     }
 
@@ -1104,6 +1018,18 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                             .iter()
                             .any(|t| in_ri.vrf_import_targets.contains(t));
                         if rt_match {
+                            // Do not let remote MP-iBGP L3VPN (metric 1) overshadow a winning
+                            // local VRF eBGP route for the exact same prefix!
+                            let beaten_by_local_vrf_bgp = in_dev.dynamic_routes.iter().any(|r| {
+                                r.protocol == RoutingProtocol::Bgp
+                                    && r.vrf.as_deref() == Some(in_vrf_name.as_str())
+                                    && r.prefix == prefix
+                                    && (r.local_pref, Reverse(r.as_path.len()))
+                                        >= (orig_lp, Reverse(orig_as_path.len()))
+                            });
+                            if beaten_by_local_vrf_bgp {
+                                continue;
+                            }
                             // P0-9: L3VPN VRF routes live strictly in `<vrf>.inet.0`!
                             vpn_routes.entry(in_pe).or_default().push(DynamicRoute {
                                 protocol: RoutingProtocol::L3Vpn,

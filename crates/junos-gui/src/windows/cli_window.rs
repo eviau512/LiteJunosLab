@@ -31,11 +31,134 @@ pub fn append_rollback_notice(win: &mut CliWindowState, notice: &str) {
 }
 
 pub fn append_history_resync_notice(win: &mut CliWindowState, action_desc: &str) {
+    win.pager_active = false;
     push_scrollback(
         win,
         format!("--- [{action_desc}] Configuration state resynced ---"),
         false,
     );
+    win.scroll_to_bottom = true;
+}
+
+pub(crate) fn is_more_prompt_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("---(more") && t.ends_with("---")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PagerAction {
+    NextPage,
+    NextLine,
+    Quit,
+}
+
+/// Consumes single-key pager interactions (`Space`, `f`/`F`, `Enter`, `q`/`Q`) before `TextEdit`
+/// sees them so `---(more` pagination advances or exits cleanly without losing focus or
+/// leaking characters into the input buffer.
+pub(crate) fn consume_pager_action(ui: &mut egui::Ui) -> Option<PagerAction> {
+    ui.input_mut(|i| {
+        let mut action: Option<PagerAction> = None;
+        for ev in &i.events {
+            match ev {
+                egui::Event::Key {
+                    key: Key::Space,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(Modifiers::NONE) => {
+                    action = Some(PagerAction::NextPage);
+                    break;
+                }
+                egui::Event::Text(t) if t == " " => {
+                    action = Some(PagerAction::NextPage);
+                    break;
+                }
+                egui::Event::Key {
+                    key: Key::F,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(Modifiers::NONE)
+                    || modifiers.matches_exact(Modifiers::SHIFT) =>
+                {
+                    action = Some(PagerAction::NextPage);
+                    break;
+                }
+                egui::Event::Text(t) if t.eq_ignore_ascii_case("f") => {
+                    action = Some(PagerAction::NextPage);
+                    break;
+                }
+                egui::Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(Modifiers::NONE) => {
+                    action = Some(PagerAction::NextLine);
+                    break;
+                }
+                egui::Event::Key {
+                    key: Key::Q,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(Modifiers::NONE)
+                    || modifiers.matches_exact(Modifiers::SHIFT) =>
+                {
+                    action = Some(PagerAction::Quit);
+                    break;
+                }
+                egui::Event::Text(t) if t.eq_ignore_ascii_case("q") => {
+                    action = Some(PagerAction::Quit);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(act) = action {
+            i.events.retain(|ev| match act {
+                PagerAction::NextPage => !matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: Key::Space | Key::F,
+                        pressed: true,
+                        ..
+                    }
+                ) && !matches!(ev, egui::Event::Text(t) if t == " " || t.eq_ignore_ascii_case("f")),
+                PagerAction::NextLine => !matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        ..
+                    }
+                ),
+                PagerAction::Quit => !matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: Key::Q,
+                        pressed: true,
+                        ..
+                    }
+                ) && !matches!(ev, egui::Event::Text(t) if t.eq_ignore_ascii_case("q")),
+            });
+        }
+        action
+    })
+}
+
+fn apply_pager_output(win: &mut CliWindowState, session: &CliSession, out: junos_core::CliOutput) {
+    if win
+        .scrollback
+        .last()
+        .is_some_and(|(line, _)| is_more_prompt_line(line))
+    {
+        win.scrollback.pop();
+    }
+    if !out.text.is_empty() {
+        push_scrollback(win, &out.text, out.is_error);
+    }
+    win.pager_active = session.is_paging();
     win.scroll_to_bottom = true;
 }
 
@@ -47,6 +170,7 @@ pub struct CliWindowState {
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
     pub history_draft: Option<String>,
+    pub pager_active: bool,
     pub scroll_to_bottom: bool,
     pub open: bool,
     pub needs_focus: bool,
@@ -67,6 +191,7 @@ impl CliWindowState {
             history: Vec::new(),
             history_idx: None,
             history_draft: None,
+            pager_active: false,
             scroll_to_bottom: true,
             open: true,
             needs_focus: true,
@@ -99,7 +224,11 @@ fn reset_loading_state(session: &mut CliSession) {
     session.loading_relative = false;
     session.loading_override = false;
     session.loading_hierarchical = false;
+    session.loading_replace = false;
+    session.loading_patch = false;
+    session.loading_update = false;
     session.loading_buffer.clear();
+    session.clear_pager();
 }
 
 fn junos_config_snapshot(topo: &Topology, dev_id: DeviceId) -> Option<Vec<u8>> {
@@ -174,7 +303,13 @@ pub fn show_cli_window(
         .resizable(true)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if session.loading_set {
+                if win.pager_active {
+                    ui.label(
+                        RichText::new("[pager: Space/f=page, Enter=line, q=quit]")
+                            .monospace()
+                            .color(Color32::from_rgb(251, 191, 36)),
+                    );
+                } else if session.loading_set {
                     ui.label(
                         RichText::new(loading_banner_text(session))
                             .monospace()
@@ -213,6 +348,8 @@ pub fn show_cli_window(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Clear").clicked() {
                         win.scrollback.clear();
+                        session.clear_pager();
+                        win.pager_active = false;
                         win.scroll_to_bottom = true;
                         win.needs_focus = true;
                     }
@@ -242,8 +379,9 @@ pub fn show_cli_window(
                         let out = execute_cli_line(topo, engine, dev_id, session, cmd);
                         push_scrollback(win, format!("{before_prompt}{cmd}"), false);
                         if !out.text.is_empty() {
-                            push_scrollback(win, out.text, out.is_error);
+                            push_scrollback(win, &out.text, out.is_error);
                         }
+                        win.pager_active = session.is_paging();
                         win.scroll_to_bottom = true;
                         win.needs_focus = true;
                     }
@@ -262,7 +400,11 @@ pub fn show_cli_window(
                     ui.set_height(ui.available_height());
 
                     let input_id = ui.id().with(("cli_input", dev_id.0));
-                    let prompt = session.prompt(&dev_name);
+                    let prompt = if win.pager_active {
+                        "---(more)--- ".to_string()
+                    } else {
+                        session.prompt(&dev_name)
+                    };
 
                     egui::ScrollArea::vertical()
                         .id_salt(("cli_scroll", dev_id.0))
@@ -316,6 +458,10 @@ pub fn show_cli_window(
                                 }
                                 if let Some(old) = sc.cancel_line {
                                     push_scrollback(win, format!("{prompt}{old}^C"), false);
+                                    if win.pager_active || session.is_paging() {
+                                        session.clear_pager();
+                                        win.pager_active = false;
+                                    }
                                     reset_loading_state(session);
                                     win.scroll_to_bottom = true;
                                 }
@@ -333,8 +479,9 @@ pub fn show_cli_window(
                                     push_scrollback(win, format!("{prompt}^D"), false);
                                     let out = execute_cli_line(topo, engine, dev_id, session, "^D");
                                     if !out.text.is_empty() {
-                                        push_scrollback(win, out.text, out.is_error);
+                                        push_scrollback(win, &out.text, out.is_error);
                                     }
+                                    win.pager_active = session.is_paging();
                                     if junos_config_snapshot(topo, dev_id) != before_snap {
                                         mutated = true;
                                         if undo_before.is_none() {
@@ -348,10 +495,47 @@ pub fn show_cli_window(
                                     win.scroll_to_bottom = true;
                                 }
 
-                                let prev_input = win.input.clone();
                                 let had_focus = ctx.memory(|m| m.has_focus(input_id));
+                                // When `---(more` pagination is active and input is empty, handle
+                                // Space (next page), Enter (next line), and q/Q (quit) immediately.
+                                if (win.pager_active || session.is_paging())
+                                    && had_focus
+                                    && win.input.is_empty()
+                                {
+                                    if let Some(pager_act) = consume_pager_action(ui) {
+                                        let pager_cmd = match pager_act {
+                                            PagerAction::NextPage => " ",
+                                            PagerAction::NextLine => "",
+                                            PagerAction::Quit => "q",
+                                        };
+                                        let out = execute_cli_line(
+                                            topo, engine, dev_id, session, pager_cmd,
+                                        );
+                                        if pager_act == PagerAction::Quit {
+                                            if win
+                                                .scrollback
+                                                .last()
+                                                .is_some_and(|(line, _)| is_more_prompt_line(line))
+                                            {
+                                                win.scrollback.pop();
+                                            }
+                                            if !out.text.is_empty() {
+                                                push_scrollback(win, &out.text, out.is_error);
+                                            }
+                                            session.clear_pager();
+                                            win.pager_active = false;
+                                            win.scroll_to_bottom = true;
+                                        } else {
+                                            apply_pager_output(win, session, out);
+                                        }
+                                        ctx.request_repaint();
+                                    }
+                                }
+
+                                let prev_input = win.input.clone();
+                                let suppress_completions = session.loading_set || win.pager_active;
                                 let tab_pressed = had_focus
-                                    && !session.loading_set
+                                    && !suppress_completions
                                     && consume_key_exact(ui, Modifiers::NONE, Key::Tab);
 
                                 let output = egui::TextEdit::singleline(&mut win.input)
@@ -391,7 +575,7 @@ pub fn show_cli_window(
                                 // Space-bar Junos auto-completion (respect `set cli complete-on-space`)
                                 if should_trigger_space_completion(
                                     session.complete_on_space,
-                                    session.loading_set,
+                                    suppress_completions,
                                     resp.changed(),
                                     &prev_input,
                                     &win.input,
@@ -427,7 +611,7 @@ pub fn show_cli_window(
                                 // Tab completion
                                 if should_trigger_tab_completion(
                                     had_focus || resp.has_focus(),
-                                    session.loading_set,
+                                    suppress_completions,
                                     tab_pressed,
                                     &win.input,
                                     cursor_at_end,
@@ -468,7 +652,7 @@ pub fn show_cli_window(
 
                                 // '?' live context help
                                 if let Some(query) = extract_help_query(
-                                    session.loading_set,
+                                    suppress_completions,
                                     resp.has_focus(),
                                     resp.changed(),
                                     &prev_input,
@@ -512,51 +696,94 @@ pub fn show_cli_window(
                                         raw.trim().to_string()
                                     };
 
-                                    for (idx, part) in cmd.split('\n').enumerate() {
-                                        if idx == 0 {
-                                            push_scrollback(win, format!("{prompt}{part}"), false);
-                                        } else {
-                                            push_scrollback(win, part, false);
-                                        }
-                                    }
-
                                     win.history_idx = None;
                                     win.history_draft = None;
 
-                                    if !cmd.trim().is_empty() {
-                                        if is_multiline {
-                                            let lines: Vec<&str> = cmd
-                                                .lines()
-                                                .map(str::trim)
-                                                .filter(|l| !l.is_empty())
-                                                .collect();
-                                            if lines.len() <= MAX_MULTI_LINE_HISTORY {
-                                                for l in lines {
-                                                    push_history(win, l.to_string());
-                                                }
-                                            }
+                                    if (win.pager_active || session.is_paging())
+                                        && !is_multiline
+                                        && (cmd.is_empty()
+                                            || cmd.eq_ignore_ascii_case("q")
+                                            || cmd.eq_ignore_ascii_case("f"))
+                                    {
+                                        // Preserve Space (" "), 'f' (page), Enter (""), or quit ("q") for pager
+                                        let pager_line = if cmd.eq_ignore_ascii_case("q") {
+                                            "q"
+                                        } else if cmd.eq_ignore_ascii_case("f") {
+                                            "f"
+                                        } else if raw.contains(' ') {
+                                            " "
                                         } else {
-                                            push_history(win, cmd.clone());
+                                            ""
+                                        };
+                                        let out = execute_cli_line(
+                                            topo, engine, dev_id, session, pager_line,
+                                        );
+                                        if pager_line == "q" {
+                                            if win
+                                                .scrollback
+                                                .last()
+                                                .is_some_and(|(line, _)| is_more_prompt_line(line))
+                                            {
+                                                win.scrollback.pop();
+                                            }
+                                            if !out.text.is_empty() {
+                                                push_scrollback(win, &out.text, out.is_error);
+                                            }
+                                            session.clear_pager();
+                                            win.pager_active = false;
+                                            win.scroll_to_bottom = true;
+                                        } else {
+                                            apply_pager_output(win, session, out);
+                                        }
+                                    } else {
+                                        for (idx, part) in cmd.split('\n').enumerate() {
+                                            if idx == 0 {
+                                                push_scrollback(
+                                                    win,
+                                                    format!("{prompt}{part}"),
+                                                    false,
+                                                );
+                                            } else {
+                                                push_scrollback(win, part, false);
+                                            }
                                         }
 
-                                        let before_topo = topo.clone();
-                                        let before_snap = junos_config_snapshot(topo, dev_id);
-                                        let out = execute_cli_line(
-                                            topo, engine, dev_id, session, &cmd,
-                                        );
-                                        if !out.text.is_empty() {
-                                            push_scrollback(win, out.text, out.is_error);
-                                        }
-                                        if junos_config_snapshot(topo, dev_id) != before_snap {
-                                            mutated = true;
-                                            if undo_before.is_none() {
-                                                undo_before = Some((
-                                                    before_topo,
-                                                    format!(
-                                                        "CLI {dev_name}: {}",
-                                                        summarize_cli_cmd(&cmd)
-                                                    ),
-                                                ));
+                                        if !cmd.trim().is_empty() {
+                                            if is_multiline {
+                                                let lines: Vec<&str> = cmd
+                                                    .lines()
+                                                    .map(str::trim)
+                                                    .filter(|l| !l.is_empty())
+                                                    .collect();
+                                                if lines.len() <= MAX_MULTI_LINE_HISTORY {
+                                                    for l in lines {
+                                                        push_history(win, l.to_string());
+                                                    }
+                                                }
+                                            } else {
+                                                push_history(win, cmd.clone());
+                                            }
+
+                                            let before_topo = topo.clone();
+                                            let before_snap = junos_config_snapshot(topo, dev_id);
+                                            let out = execute_cli_line(
+                                                topo, engine, dev_id, session, &cmd,
+                                            );
+                                            if !out.text.is_empty() {
+                                                push_scrollback(win, &out.text, out.is_error);
+                                            }
+                                            win.pager_active = session.is_paging();
+                                            if junos_config_snapshot(topo, dev_id) != before_snap {
+                                                mutated = true;
+                                                if undo_before.is_none() {
+                                                    undo_before = Some((
+                                                        before_topo,
+                                                        format!(
+                                                            "CLI {dev_name}: {}",
+                                                            summarize_cli_cmd(&cmd)
+                                                        ),
+                                                    ));
+                                                }
                                             }
                                         }
                                     }
@@ -642,5 +869,201 @@ mod tests {
             .scrollback
             .last()
             .is_some_and(|(line, is_err)| *is_err && line.contains("timer expired")));
+    }
+
+    #[test]
+    fn test_cli_window_pager_enter_space_q_ergonomics() {
+        assert!(is_more_prompt_line("---(more 40%)---"));
+        assert!(is_more_prompt_line("---(more)---"));
+        assert!(!is_more_prompt_line("line 2"));
+
+        let ctx = egui::Context::default();
+        let mut topo = Topology::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let mut engine = SimEngine::new();
+        let mut sess = CliSession::default();
+        // Set a small explicit screen-length so `show interfaces` produces `---(more X%)---`
+        let sl_out = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set cli screen-length 3");
+        assert!(!sl_out.is_error, "{}", sl_out.text);
+
+        let mut win = CliWindowState::new("R1".into());
+        // Initial frame focuses input
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+        });
+
+        // Submit `show interfaces` -> activates both `win.pager_active` and `sess.is_paging()`
+        win.input = "show interfaces".into();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(
+            win.pager_active && sess.is_paging(),
+            "paginated output ending in ---(more must activate pager_active & sess.is_paging(); scrollback: {:?}",
+            win.scrollback
+        );
+        let offset_after_page1 = sess.pager_offset;
+        assert_eq!(offset_after_page1, 3, "initial page must advance by screen-length (3)");
+        let hist_len_before = win.history.len();
+
+        // Pressing Space advances 1 full page (+3 lines) without leaking space into input or history
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Key {
+                        key: Key::Space,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::Text(" ".into()),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(win.input.is_empty(), "Space in pager must not leak into input");
+        assert_eq!(win.history.len(), hist_len_before);
+        assert!(
+            sess.is_paging() && sess.pager_offset == offset_after_page1 + 3,
+            "Space must advance 1 full page (+3 lines), offset={}",
+            sess.pager_offset
+        );
+
+        // Auditor R2 regression (#127 #7): pressing 'f' advances 1 full page (+3 lines) without leaking 'f' into input/history
+        let offset_before_f = sess.pager_offset;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Key {
+                        key: Key::F,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::Text("f".into()),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(win.input.is_empty(), "'f' in pager must not leak into input");
+        assert_eq!(win.history.len(), hist_len_before);
+        assert!(
+            sess.is_paging() && sess.pager_offset == offset_before_f + 3,
+            "'f' must advance 1 full page (+3 lines), offset={}",
+            sess.pager_offset
+        );
+
+        // Pressing Enter advances 1 single line (+1) without leaking into input or history
+        let offset_before_enter = sess.pager_offset;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(win.input.is_empty(), "Enter in pager must not leak into input");
+        assert_eq!(win.history.len(), hist_len_before);
+        assert_eq!(
+            sess.pager_offset,
+            offset_before_enter + 1,
+            "Enter must advance exactly 1 line in Junos pager"
+        );
+
+        // Pressing 'q' while pager is active exits pager cleanly without polluting input or history
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Key {
+                        key: Key::Q,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::Text("q".into()),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(
+            !win.pager_active && !sess.is_paging(),
+            "'q' must exit pager mode cleanly on both CliWindowState and CliSession"
+        );
+        assert!(win.input.is_empty(), "'q' must not leak into CLI input buffer");
+        assert_eq!(
+            win.history.len(),
+            hist_len_before,
+            "pager keypresses must not pollute CLI command history"
+        );
+
+        // Start paging again and verify Ctrl+C clears both `win.pager_active` and `sess.is_paging()`
+        win.input = "show interfaces".into();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(win.pager_active && sess.is_paging());
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::C,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(
+            !win.pager_active && !sess.is_paging(),
+            "Ctrl+C must clear active pager state on both GUI window and CliSession"
+        );
     }
 }

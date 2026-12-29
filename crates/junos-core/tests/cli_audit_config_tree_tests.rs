@@ -121,9 +121,9 @@ fn test_validate_node_ast_els_legacy_and_quoted_names() {
     ]);
     assert!(JunosConfigState::validate_node(&quoted_vlan, SwitchOsMode::Els, true).is_err());
 
-    // Legacy-only poe, no-mac-learning, vlan-range rejected in ELS, allowed in Legacy
+    // Legacy-only no-mac-learning, vlan-range rejected in ELS, allowed in Legacy
+    // (ELS switches also support `[edit poe]`, while Router/SRX reject it)
     for cmd in [
-        "poe interface ge-0/0/0 disable",
         "vlans V10 no-mac-learning",
         "vlans VR vlan-range 10-12",
     ] {
@@ -138,6 +138,13 @@ fn test_validate_node_ast_els_legacy_and_quoted_names() {
             "Legacy should allow '{cmd}'"
         );
     }
+    let mut poe_cfg = ConfigNode::new();
+    poe_cfg.set(&toks("poe interface ge-0/0/0 disable"));
+    assert!(JunosConfigState::validate_node_for_kind(&poe_cfg, SwitchOsMode::Els, DeviceKind::L2Switch).is_ok());
+    assert!(JunosConfigState::validate_node_for_kind(&poe_cfg, SwitchOsMode::Els, DeviceKind::L3Switch).is_ok());
+    assert!(JunosConfigState::validate_node_for_kind(&poe_cfg, SwitchOsMode::Legacy, DeviceKind::L3Switch).is_ok());
+    assert!(JunosConfigState::validate_node_for_kind(&poe_cfg, SwitchOsMode::Els, DeviceKind::Router).is_err());
+    assert!(JunosConfigState::validate_node_for_kind(&poe_cfg, SwitchOsMode::Els, DeviceKind::Srx).is_err());
 
     // L2Switch rejects SVIs via validate_node_for_kind and skips creating them in apply_junos_config
     let mut svi_cfg = ConfigNode::new();

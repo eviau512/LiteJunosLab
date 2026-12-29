@@ -464,13 +464,13 @@ fn test_ex2200_legacy_vs_els_help_completion_and_validation_separation() {
         assert_eq!(tb.completed, "set protocols rstp bridge-priority ");
     }
 
-    // 2. ELS ? help exposes ELS hierarchies and excludes Legacy ones
+    // 2. ELS ? help exposes ELS hierarchies (plus switch PoE) and excludes Legacy ones
     {
         let dev_els = &topo.devices[&sw_els];
         let top_els = help_cli(dev_els, &sess_els, "set ");
         assert!(top_els.iter().any(|(k, _)| k == "switch-options"));
+        assert!(top_els.iter().any(|(k, _)| k == "poe"));
         assert!(!top_els.iter().any(|(k, _)| k == "ethernet-switching-options"));
-        assert!(!top_els.iter().any(|(k, _)| k == "poe"));
 
         let ifs_els = help_cli(dev_els, &sess_els, "set interfaces ");
         assert!(ifs_els.iter().any(|(k, _)| k == "irb"));

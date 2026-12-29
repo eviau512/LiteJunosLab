@@ -189,6 +189,9 @@ pub fn render_classic_wlc_web(
                     ui.colored_label(Color32::from_rgb(248, 113, 113), &state.wlan_error);
                 }
             }
+            if mutated {
+                junos_core::sync_ap_adoptions(topo);
+            }
         }
         ClassicWlcTab::Aps => {
             ui.heading("Joined Access Points");
@@ -294,7 +297,9 @@ fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, accent: Color32) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_wlan_vlan_id;
+    use super::{parse_wlan_vlan_id, render_classic_wlc_web, ClassicWlcTab, ClassicWlcUiState};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+    use junos_core::{sync_ap_adoptions, Topology};
 
     #[test]
     fn test_parse_wlan_vlan_id_trims_and_bounds_checks() {
@@ -305,5 +310,147 @@ mod tests {
         assert!(parse_wlan_vlan_id("4095").is_err());
         assert!(parse_wlan_vlan_id("abc").is_err());
         assert!(parse_wlan_vlan_id("").is_err());
+    }
+
+    #[test]
+    fn test_classic_wlc_wlan_toggle_syncs_ap_adoption_and_disconnects_clients() {
+        let mut topo = Topology::new();
+        let sw = topo.add_device(junos_core::DeviceKind::L2Switch, [0.0, 0.0]);
+        let ac_id = topo.add_device(junos_core::DeviceKind::WlcClassic, [-120.0, 0.0]);
+        let ap_id = topo.add_device(junos_core::DeviceKind::WirelessAp, [120.0, 0.0]);
+        let pc_id = topo.add_device(junos_core::DeviceKind::Pc, [240.0, 0.0]);
+
+        topo.connect(ac_id, "ge-0/0/0", sw, "ge-0/0/0").unwrap();
+        topo.connect(ap_id, "ge-0/0/0", sw, "ge-0/0/1").unwrap();
+
+        if let Some(d) = topo.devices.get_mut(&ac_id) {
+            let cidr: junos_core::Ipv4Cidr = "192.168.100.10/24".parse().unwrap();
+            if let Some(ac) = &mut d.ac {
+                ac.mgmt_ip = Some(cidr);
+            }
+            if let Some(eth) = d.interfaces.get_mut("ge-0/0/0") {
+                eth.ipv4 = vec![cidr];
+            }
+        }
+        if let Some(d) = topo.devices.get_mut(&ap_id) {
+            let cidr: junos_core::Ipv4Cidr = "192.168.100.11/24".parse().unwrap();
+            if let Some(ap) = &mut d.ap {
+                ap.mgmt_ip = Some(cidr);
+                ap.controller_ip = Some(std::net::Ipv4Addr::new(192, 168, 100, 10));
+            }
+            if let Some(eth) = d.interfaces.get_mut("ge-0/0/0") {
+                eth.ipv4 = vec![cidr];
+            }
+        }
+        topo.recompute_link_states();
+        sync_ap_adoptions(&mut topo);
+        assert_eq!(
+            topo.devices[&ap_id].ap.as_ref().unwrap().adopted_by,
+            Some(ac_id),
+            "AP should be adopted by Classic WLC"
+        );
+
+        let ssid = topo.devices[&ac_id].ac.as_ref().unwrap().wlans[0]
+            .ssid
+            .clone();
+
+        // Associate a PC client to the AP's SSID
+        if let Some(d) = topo.devices.get_mut(&pc_id) {
+            if let Some(h) = &mut d.host {
+                h.wlan_connected_ap = Some(ap_id);
+                h.wlan_ssid = Some(ssid.clone());
+            }
+            junos_core::HostState::apply_to_device_interfaces(d);
+        }
+        sync_ap_adoptions(&mut topo);
+        assert_eq!(
+            topo.devices[&pc_id].host.as_ref().unwrap().wlan_connected_ap,
+            Some(ap_id),
+            "client should be connected while WLAN is enabled"
+        );
+        assert!(
+            topo.devices[&ap_id].interfaces["wlan0"].link_up,
+            "AP radio should be up while WLAN is enabled"
+        );
+
+        let ctx = egui::Context::default();
+        let mut ui_state = ClassicWlcUiState {
+            tab: ClassicWlcTab::Wlans,
+            ..Default::default()
+        };
+
+        // Frame 1: render WLANs tab and find the "Enabled" checkbox position
+        let run_frame = |ctx: &egui::Context,
+                         topo: &mut Topology,
+                         ui_state: &mut ClassicWlcUiState,
+                         events: Vec<Event>|
+         -> (bool, Option<Pos2>) {
+            let mut mutated = false;
+            let mut found = None;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    mutated = render_classic_wlc_web(ui, ac_id, topo, ui_state);
+                });
+            });
+            for clipped in &full.shapes {
+                if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                    if ts.galley.text() == "Enabled" {
+                        found = Some(ts.pos + Vec2::new(-10.0, 6.0));
+                    }
+                }
+            }
+            (mutated, found)
+        };
+
+        let (m0, pos0) = run_frame(&ctx, &mut topo, &mut ui_state, vec![]);
+        assert!(!m0);
+        let click_pos = pos0.expect("should locate Enabled checkbox in Classic WLC UI");
+
+        // Frame 2 + 3: click the Enabled checkbox to disable the WLAN
+        let _ = run_frame(
+            &ctx,
+            &mut topo,
+            &mut ui_state,
+            vec![
+                Event::PointerMoved(click_pos),
+                Event::PointerButton {
+                    pos: click_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let (m2, _) = run_frame(
+            &ctx,
+            &mut topo,
+            &mut ui_state,
+            vec![Event::PointerButton {
+                pos: click_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(m2, "toggling Enabled checkbox must report mutated=true");
+        assert!(
+            !topo.devices[&ac_id].ac.as_ref().unwrap().wlans[0].enabled,
+            "WLAN must now be disabled"
+        );
+        // Immediate sync_ap_adoptions effect: client disconnected and AP radio brought down!
+        assert_eq!(
+            topo.devices[&pc_id].host.as_ref().unwrap().wlan_connected_ap,
+            None,
+            "disabling WLAN via Classic WLC UI must immediately disconnect associated client"
+        );
+        assert!(
+            !topo.devices[&ap_id].interfaces["wlan0"].link_up,
+            "disabling the only WLAN must immediately bring AP wlan0 down"
+        );
     }
 }

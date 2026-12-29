@@ -367,6 +367,8 @@ fn test_p0_4_ipsec_strict_proposal_version_pfs_and_reachability_validation() {
         &[
             "set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30",
             "set interfaces st0 unit 0 family inet address 10.255.0.1/30",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ike",
             "set security ike proposal p1 authentication-method pre-shared-keys",
             "set security ike proposal p1 dh-group group2",
             "set security ike proposal p1 authentication-algorithm sha1",
@@ -395,6 +397,8 @@ fn test_p0_4_ipsec_strict_proposal_version_pfs_and_reachability_validation() {
         &[
             "set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.2/30",
             "set interfaces st0 unit 0 family inet address 10.255.0.2/30",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ike",
             "set security ike proposal p1 authentication-method pre-shared-keys",
             "set security ike proposal p1 dh-group group14",
             "set security ike proposal p1 authentication-algorithm sha-256",
@@ -1020,7 +1024,9 @@ fn test_p1_13_isis_level_disable_and_metric_saturation() {
         &mut engine,
         r1,
         &[
+            "set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0001.00",
             "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/30",
+            "set interfaces ge-0/0/0 unit 0 family iso",
             "set protocols isis interface ge-0/0/0.0 level 1 disable",
         ],
     );
@@ -1029,7 +1035,9 @@ fn test_p1_13_isis_level_disable_and_metric_saturation() {
         &mut engine,
         r2,
         &[
+            "set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0002.00",
             "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.2/30",
+            "set interfaces ge-0/0/0 unit 0 family iso",
             "set protocols isis interface ge-0/0/0.0 level 2 disable",
         ],
     );
@@ -1185,7 +1193,7 @@ fn test_p1_15_mpls_ldp_over_ae_vrf_ospf_export_and_require_lsp() {
             "set protocols ospf area 0.0.0.0 interface lo0 passive",
         ],
     );
-    // PE1 <-> P uses ae0 for OSPF + MPLS + LDP!
+    // PE1 <-> P uses ae0 for OSPF + MPLS + LDP + MP-BGP `family inet-vpn`!
     cfg_commit(
         &mut topo,
         &mut engine,
@@ -1195,11 +1203,17 @@ fn test_p1_15_mpls_ldp_over_ae_vrf_ospf_export_and_require_lsp() {
             "set interfaces ge-0/0/0 unit 0 family inet address 172.16.1.1/30",
             "set interfaces ge-0/0/1 gigether-options 802.3ad ae0",
             "set interfaces ae0 unit 0 family inet address 10.0.12.1/30",
+            "set interfaces ae0 unit 0 family mpls",
             "set interfaces lo0 unit 0 family inet address 10.255.0.1/32",
+            "set routing-options autonomous-system 65000",
             "set protocols ospf area 0.0.0.0 interface ae0",
             "set protocols ospf area 0.0.0.0 interface lo0 passive",
             "set protocols mpls interface ae0",
             "set protocols ldp interface ae0",
+            "set protocols bgp group MP type internal",
+            "set protocols bgp group MP local-address 10.255.0.1",
+            "set protocols bgp group MP family inet-vpn unicast",
+            "set protocols bgp group MP neighbor 10.255.0.3",
             "set routing-instances CUST instance-type vrf",
             "set routing-instances CUST interface ge-0/0/0",
             "set routing-instances CUST route-distinguisher 65000:1",
@@ -1215,7 +1229,9 @@ fn test_p1_15_mpls_ldp_over_ae_vrf_ospf_export_and_require_lsp() {
             "set chassis aggregated-devices ethernet device-count 1",
             "set interfaces ge-0/0/0 gigether-options 802.3ad ae0",
             "set interfaces ae0 unit 0 family inet address 10.0.12.2/30",
+            "set interfaces ae0 unit 0 family mpls",
             "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.1/30",
+            "set interfaces ge-0/0/1 unit 0 family mpls",
             "set interfaces lo0 unit 0 family inet address 10.255.0.2/32",
             "set protocols ospf area 0.0.0.0 interface ae0",
             "set protocols ospf area 0.0.0.0 interface ge-0/0/1",
@@ -1232,11 +1248,17 @@ fn test_p1_15_mpls_ldp_over_ae_vrf_ospf_export_and_require_lsp() {
         pe2,
         &[
             "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.2/30",
+            "set interfaces ge-0/0/1 unit 0 family mpls",
             "set interfaces lo0 unit 0 family inet address 10.255.0.3/32",
+            "set routing-options autonomous-system 65000",
             "set protocols ospf area 0.0.0.0 interface ge-0/0/1",
             "set protocols ospf area 0.0.0.0 interface lo0 passive",
             "set protocols mpls interface ge-0/0/1",
             "set protocols ldp interface ge-0/0/1",
+            "set protocols bgp group MP type internal",
+            "set protocols bgp group MP local-address 10.255.0.3",
+            "set protocols bgp group MP family inet-vpn unicast",
+            "set protocols bgp group MP neighbor 10.255.0.1",
             "set routing-instances CUST instance-type vrf",
             "set routing-instances CUST route-distinguisher 65000:1",
             "set routing-instances CUST vrf-target target:65000:1",

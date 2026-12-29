@@ -34,6 +34,7 @@ pub fn load_from_string(json: &str) -> Result<ProjectFile, String> {
     for dev in file.topology.devices.values_mut() {
         let saved_leases = dev.junos_dhcp_leases.clone();
         let saved_dot1x = dev.dot1x_ports.clone();
+        let saved_arp_by_if = dev.arp_cache_by_if.clone();
         if dev.junos.is_some() {
             apply_junos_config(dev);
             if !saved_leases.is_empty() {
@@ -50,10 +51,11 @@ pub fn load_from_string(json: &str) -> Result<ProjectFile, String> {
         if dev.host.is_some() {
             HostState::apply_to_device_interfaces(dev);
         }
-        dev.arp_cache_by_if.clear();
+        dev.arp_cache_by_if = saved_arp_by_if;
         for (&ip, entry) in &dev.arp_table {
             dev.arp_cache_by_if
-                .insert((entry.interface.clone(), ip), entry.mac);
+                .entry((entry.interface.clone(), ip))
+                .or_insert(entry.mac);
         }
     }
     file.topology.recompute_link_states();

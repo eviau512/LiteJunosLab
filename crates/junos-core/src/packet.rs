@@ -424,7 +424,7 @@ pub struct EspHeader {
     pub authentication: String,
 }
 
-fn default_tcp_flags_for(protocol: u8, payload: &L3Payload) -> Option<TcpFlags> {
+pub fn default_tcp_flags_for(protocol: u8, payload: &L3Payload) -> Option<TcpFlags> {
     if protocol != 6 {
         return None;
     }

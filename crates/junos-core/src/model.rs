@@ -592,6 +592,43 @@ mod serde_dot1x_ports {
     }
 }
 
+mod serde_arp_cache_by_if {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(
+        map: &BTreeMap<(String, Ipv4Addr), MacAddr>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let entries: Vec<ArpEntry> = map
+            .iter()
+            .map(|((interface, ip), mac)| ArpEntry {
+                ip: *ip,
+                mac: *mac,
+                interface: interface.clone(),
+            })
+            .collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(String, Ipv4Addr), MacAddr>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<ArpEntry>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for e in entries {
+            out.insert((e.interface, e.ip), e.mac);
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub id: DeviceId,
@@ -606,12 +643,16 @@ pub struct Device {
     pub static_routes_v6: Vec<StaticRouteV6>,
     #[serde(skip)]
     pub dynamic_routes: Vec<DynamicRoute>,
-    #[serde(default)]
+    #[serde(skip)]
     pub dynamic_routes_v6: Vec<DynamicRouteV6>,
     #[serde(skip)]
     pub mac_table: BTreeMap<(u16, MacAddr), MacTableEntry>,
     pub arp_table: BTreeMap<Ipv4Addr, ArpEntry>,
-    #[serde(skip)]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_arp_cache_by_if"
+    )]
     pub arp_cache_by_if: BTreeMap<(String, Ipv4Addr), MacAddr>,
     #[serde(skip)]
     pub ndp_table: BTreeMap<Ipv6Addr, MacAddr>,

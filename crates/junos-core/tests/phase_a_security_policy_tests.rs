@@ -7,7 +7,9 @@ use junos_core::protocols::firewall_policy::{
     evaluate_junos_firewall_v6_detailed, match_as_path_regex, FirewallEvalContext,
     PolicyEvalDecision, PolicyRouteContext,
 };
-use junos_core::protocols::security::{recompute_ipsec_sas, SecurityPolicyAction};
+use junos_core::protocols::security::{
+    recompute_ipsec_sas, trigger_ipsec_on_traffic, SecurityPolicyAction,
+};
 use junos_core::protocols::services::{
     apply_destination_nat, apply_destination_static_nat, apply_destination_static_nat_in_ri,
     apply_source_nat_with_zones, evaluate_destination_nat_detailed, evaluate_source_nat_detailed,
@@ -1033,4 +1035,625 @@ fn test_p0_22_commit_confirmed_preserves_rollback_history_and_v1_jlab_roundtrip(
     let saved = save_to_string("phase-a-sec", &topo).expect("save .jlab");
     let loaded = load_from_string(&saved).expect("load .jlab");
     assert_eq!(loaded.topology.devices[&r].name, "R-STABLE");
+}
+
+// ============================================================================
+// Review R2 Regression Tests: P0-1, P0-2, P0-3, P0-6, P0-7, P0-15
+// ============================================================================
+
+#[test]
+fn test_r2_p0_1_zero_zone_srx_denies_all_control_plane_protocols_while_router_allows() {
+    // 1. 0-zone SRX <-> Router running OSPF, BGP, IS-IS, RIP, VRRP, LDP MUST block all of them!
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let rtr = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let _ = topo.connect(srx, "ge-0/0/0", rtr, "ge-0/0/0");
+
+    let common_cmds = |lo_ip: &str, iso_net: &str, if_ip: &str, peer_ip: &str, prio: &str| {
+        vec![
+            format!("set interfaces lo0 unit 0 family inet address {lo_ip}/32"),
+            format!("set interfaces lo0 unit 0 family iso address {iso_net}"),
+            format!("set interfaces ge-0/0/0 unit 0 family inet address {if_ip}/30"),
+            "set interfaces ge-0/0/0 unit 0 family iso".to_string(),
+            "set interfaces ge-0/0/0 unit 0 family mpls".to_string(),
+            format!(
+                "set interfaces ge-0/0/0 unit 0 family inet address {if_ip}/30 vrrp-group 10 virtual-address 10.0.12.3"
+            ),
+            format!(
+                "set interfaces ge-0/0/0 unit 0 family inet address {if_ip}/30 vrrp-group 10 priority {prio}"
+            ),
+            "set routing-options autonomous-system 65001".to_string(),
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0".to_string(),
+            "set protocols ospf area 0.0.0.0 interface lo0 passive".to_string(),
+            "set protocols isis interface ge-0/0/0".to_string(),
+            "set protocols isis interface lo0 passive".to_string(),
+            "set protocols rip group G1 neighbor ge-0/0/0".to_string(),
+            "set protocols bgp group IBGP type internal".to_string(),
+            format!("set protocols bgp group IBGP neighbor {peer_ip}"),
+            "set protocols mpls interface ge-0/0/0".to_string(),
+            "set protocols ldp interface ge-0/0/0".to_string(),
+        ]
+    };
+
+    let srx_cmds = common_cmds(
+        "10.255.0.1",
+        "49.0001.0000.0000.0001.00",
+        "10.0.12.1",
+        "10.0.12.2",
+        "200",
+    );
+    let rtr_cmds = common_cmds(
+        "10.255.0.2",
+        "49.0001.0000.0000.0002.00",
+        "10.0.12.2",
+        "10.0.12.1",
+        "100",
+    );
+    let srx_refs: Vec<&str> = srx_cmds.iter().map(String::as_str).collect();
+    let rtr_refs: Vec<&str> = rtr_cmds.iter().map(String::as_str).collect();
+    cfg_commit(&mut topo, &mut engine, srx, &srx_refs);
+    cfg_commit(&mut topo, &mut engine, rtr, &rtr_refs);
+    recompute_control_plane(&mut topo);
+
+    let s = &topo.devices[&srx];
+    assert!(s.ospf_neighbors.is_empty(), "0-zone SRX must deny OSPF");
+    assert!(s.isis_adjacencies.is_empty(), "0-zone SRX must deny IS-IS");
+    assert!(s.rip_neighbors.is_empty(), "0-zone SRX must deny RIP");
+    assert!(
+        s.bgp_peers.iter().all(|p| !p.established),
+        "0-zone SRX must deny BGP"
+    );
+    assert!(
+        s.dynamic_routes
+            .iter()
+            .all(|r| r.protocol != RoutingProtocol::Ldp),
+        "0-zone SRX must deny LDP"
+    );
+    assert!(
+        s.vrrp_groups.iter().all(|v| !v.is_master),
+        "0-zone SRX must deny VRRP on unbound interface"
+    );
+
+    // 2. Bind ge-0/0/0 on SRX to zone `trust` and allow all protocols -> all 6 control planes come UP!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone trust host-inbound-traffic protocols all",
+        ],
+    );
+    recompute_control_plane(&mut topo);
+
+    let s = &topo.devices[&srx];
+    assert_eq!(s.ospf_neighbors.len(), 1, "SRX zone with protocols all allows OSPF");
+    assert_eq!(s.isis_adjacencies.len(), 1, "SRX zone with protocols all allows IS-IS");
+    assert_eq!(s.rip_neighbors.len(), 1, "SRX zone with protocols all allows RIP");
+    assert!(
+        s.bgp_peers.iter().any(|p| p.established),
+        "SRX zone with protocols all allows BGP"
+    );
+    assert!(
+        s.dynamic_routes
+            .iter()
+            .any(|r| r.protocol == RoutingProtocol::Ldp),
+        "SRX zone with protocols all allows LDP"
+    );
+    assert!(
+        s.vrrp_groups.iter().any(|v| v.is_master),
+        "SRX zone with protocols all allows VRRP"
+    );
+}
+
+#[test]
+fn test_r2_p0_2_ipsec_no_single_device_fake_up_external_if_required_on_traffic_ts_and_proposal_set() {
+    // 1. Single-device topology MUST stay DOWN (no fake-UP!)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30",
+                "set interfaces st0 unit 0 family inet address 10.255.0.1/30",
+                "set security zones security-zone untrust interfaces ge-0/0/0.0",
+                "set security zones security-zone untrust host-inbound-traffic system-services ike",
+                "set security ike policy pol1 mode main",
+                "set security ike policy pol1 proposal-set standard",
+                "set security ike policy pol1 pre-shared-key ascii-text labkey",
+                "set security ike gateway gw1 ike-policy pol1",
+                "set security ike gateway gw1 address 192.0.2.2",
+                "set security ike gateway gw1 external-interface ge-0/0/0.0",
+                "set security ipsec policy ipol1 proposal-set standard",
+                "set security ipsec vpn v1 bind-interface st0.0",
+                "set security ipsec vpn v1 ike gateway gw1",
+                "set security ipsec vpn v1 ike ipsec-policy ipol1",
+            ],
+        );
+        recompute_ipsec_sas(&mut topo);
+        assert!(
+            !topo.devices[&srx].security.ike_gateways["gw1"].established,
+            "Single-device topology with no peer must stay DOWN (never fake-UP)"
+        );
+        assert!(
+            !topo.devices[&srx].security.ipsec_vpns["v1"].established,
+            "Single-device IPsec VPN with no peer must stay DOWN"
+        );
+    }
+
+    // 2. Missing `external-interface` -> DOWN; `establish-tunnels on-traffic`, `traffic-selector`, `proposal-set`
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let srx1 = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+        let srx2 = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+        let _ = topo.connect(srx1, "ge-0/0/0", srx2, "ge-0/0/0");
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30",
+                "set interfaces st0 unit 0 family inet address 10.255.0.1/30",
+                "set security zones security-zone untrust interfaces ge-0/0/0.0",
+                "set security zones security-zone untrust host-inbound-traffic system-services ike",
+                "set security ike policy pol1 mode main",
+                "set security ike policy pol1 proposal-set basic",
+                "set security ike policy pol1 pre-shared-key ascii-text labkey",
+                "set security ike gateway gw1 ike-policy pol1",
+                "set security ike gateway gw1 address 192.0.2.2",
+                // Deliberately omit `external-interface` first!
+                "set security ipsec policy ipol1 proposal-set basic",
+                "set security ipsec vpn v1 bind-interface st0.0",
+                "set security ipsec vpn v1 establish-tunnels on-traffic",
+                "set security ipsec vpn v1 ike gateway gw1",
+                "set security ipsec vpn v1 ike ipsec-policy ipol1",
+                "set security ipsec vpn v1 traffic-selector ts1 local-ip 10.10.0.0/24",
+                "set security ipsec vpn v1 traffic-selector ts1 remote-ip 10.20.0.0/24",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.2/30",
+                "set interfaces st0 unit 0 family inet address 10.255.0.2/30",
+                "set security zones security-zone untrust interfaces ge-0/0/0.0",
+                "set security zones security-zone untrust host-inbound-traffic system-services ike",
+                "set security ike policy pol1 mode main",
+                "set security ike policy pol1 proposal-set compatible",
+                "set security ike policy pol1 pre-shared-key ascii-text labkey",
+                "set security ike gateway gw1 ike-policy pol1",
+                "set security ike gateway gw1 address 192.0.2.1",
+                "set security ike gateway gw1 external-interface ge-0/0/0.0",
+                "set security ipsec policy ipol1 proposal-set compatible",
+                "set security ipsec vpn v1 bind-interface st0.0",
+                "set security ipsec vpn v1 establish-tunnels on-traffic",
+                "set security ipsec vpn v1 ike gateway gw1",
+                "set security ipsec vpn v1 ike ipsec-policy ipol1",
+                "set security ipsec vpn v1 traffic-selector ts1 local-ip 10.20.0.0/24",
+                "set security ipsec vpn v1 traffic-selector ts1 remote-ip 10.10.0.0/24",
+            ],
+        );
+        recompute_ipsec_sas(&mut topo);
+        assert!(
+            !topo.devices[&srx1].security.ike_gateways["gw1"].established,
+            "IKE gateway missing external-interface must stay DOWN"
+        );
+        assert!(
+            !trigger_ipsec_on_traffic(
+                &mut topo,
+                srx1,
+                "st0.0",
+                Ipv4Addr::new(10, 10, 0, 10),
+                Ipv4Addr::new(10, 20, 0, 10)
+            ),
+            "on-traffic trigger cannot establish gateway missing external-interface"
+        );
+
+        // Configure external-interface: both sides are `on-traffic` -> stays idle DOWN until traffic arrives!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx1,
+            &["set security ike gateway gw1 external-interface ge-0/0/0.0"],
+        );
+        recompute_ipsec_sas(&mut topo);
+        assert!(
+            !topo.devices[&srx1].security.ipsec_vpns["v1"].established,
+            "establish-tunnels on-traffic must remain idle before matching traffic arrives"
+        );
+
+        // Helper `ipsec_traffic_selector_allows` enforces local/remote CIDRs strictly
+        let sec1 = &topo.devices[&srx1].security;
+        assert!(sec1.ipsec_traffic_selector_allows(
+            "v1",
+            Ipv4Addr::new(10, 10, 0, 10),
+            Ipv4Addr::new(10, 20, 0, 20)
+        ));
+        assert!(!sec1.ipsec_traffic_selector_allows(
+            "v1",
+            Ipv4Addr::new(10, 99, 0, 10),
+            Ipv4Addr::new(10, 20, 0, 20)
+        ));
+
+        // Non-matching traffic MUST NOT bring up the on-traffic SA!
+        assert!(!trigger_ipsec_on_traffic(
+            &mut topo,
+            srx1,
+            "st0.0",
+            Ipv4Addr::new(10, 99, 0, 10),
+            Ipv4Addr::new(10, 20, 0, 20)
+        ));
+        assert!(!topo.devices[&srx1].security.ipsec_vpns["v1"].established);
+
+        // Matching traffic brings up BOTH sides & negotiates real `proposal-set basic` (`3des-cbc` / `hmac-sha1-96`)!
+        assert!(trigger_ipsec_on_traffic(
+            &mut topo,
+            srx1,
+            "st0.0",
+            Ipv4Addr::new(10, 10, 0, 10),
+            Ipv4Addr::new(10, 20, 0, 20)
+        ));
+        assert!(topo.devices[&srx1].security.ipsec_vpns["v1"].established);
+        assert!(topo.devices[&srx2].security.ipsec_vpns["v1"].established);
+        assert_eq!(
+            topo.devices[&srx1]
+                .security
+                .effective_proposal_algorithms("v1"),
+            ("3des-cbc".to_string(), "hmac-sha1-96".to_string())
+        );
+        assert_eq!(
+            topo.devices[&srx2]
+                .security
+                .effective_proposal_algorithms("v1"),
+            ("3des-cbc".to_string(), "hmac-sha1-96".to_string())
+        );
+
+        // Auditor R2 regression (#127 #1): link bounce / failed trigger MUST reset `traffic_triggered` latch!
+        // Admin-disable external interface -> commit recomputes SAs, tears down SA & clears `traffic_triggered`.
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx1,
+            &["set interfaces ge-0/0/0 disable"],
+        );
+        assert!(!topo.devices[&srx1].security.ipsec_vpns["v1"].established);
+        assert!(!topo.devices[&srx2].security.ipsec_vpns["v1"].established);
+
+        // Trigger while link is down fails AND must NOT leave `traffic_triggered = true` latched!
+        assert!(!trigger_ipsec_on_traffic(
+            &mut topo,
+            srx1,
+            "st0.0",
+            Ipv4Addr::new(10, 10, 0, 10),
+            Ipv4Addr::new(10, 20, 0, 20)
+        ));
+        assert!(!topo.devices[&srx1].security.ipsec_vpns["v1"].traffic_triggered);
+
+        // Re-enabling external interface + recomputing MUST keep BOTH `on-traffic` SAs DOWN until fresh traffic arrives!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx1,
+            &["delete interfaces ge-0/0/0 disable"],
+        );
+        assert!(
+            !topo.devices[&srx1].security.ipsec_vpns["v1"].established
+                && !topo.devices[&srx2].security.ipsec_vpns["v1"].established,
+            "After link bounce or failed trigger, on-traffic SAs must stay DOWN until fresh traffic arrives"
+        );
+
+        // Fresh matching traffic establishes BOTH sides cleanly again
+        assert!(trigger_ipsec_on_traffic(
+            &mut topo,
+            srx1,
+            "st0.0",
+            Ipv4Addr::new(10, 10, 0, 10),
+            Ipv4Addr::new(10, 20, 0, 20)
+        ));
+        assert!(topo.devices[&srx1].security.ipsec_vpns["v1"].established);
+        assert!(topo.devices[&srx2].security.ipsec_vpns["v1"].established);
+    }
+}
+
+#[test]
+fn test_r2_p0_3_icmp_error_rejects_spoofed_and_cross_zone_without_wildcard_fallback() {
+    let mut topo = Topology::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let sec = &mut topo.devices.get_mut(&srx).unwrap().security;
+
+    // Two concurrent SNAT ICMP sessions from DIFFERENT zones sharing the same external IP 203.0.113.1,
+    // disambiguated by real ICMP Echo ID (0x1111 vs 0x2222) and `from_zone` ("trust" vs "dmz").
+    sec.record_flow_session_full(
+        "ge-0/0/0",
+        "ge-0/0/2",
+        "trust",
+        "untrust",
+        Ipv4Addr::new(10, 0, 1, 10),
+        Ipv4Addr::new(198, 51, 100, 10),
+        0x1111,
+        0,
+        Some(Ipv4Addr::new(203, 0, 113, 1)),
+        Some(0x1111),
+        None,
+        None,
+        1,
+        "allow-trust",
+        0,
+        false,
+    );
+    sec.record_flow_session_full(
+        "ge-0/0/1",
+        "ge-0/0/2",
+        "dmz",
+        "untrust",
+        Ipv4Addr::new(10, 0, 2, 20),
+        Ipv4Addr::new(198, 51, 100, 10),
+        0x2222,
+        0,
+        Some(Ipv4Addr::new(203, 0, 113, 1)),
+        Some(0x2222),
+        None,
+        None,
+        1,
+        "allow-dmz",
+        1,
+        false,
+    );
+
+    // 1. Exact embedded ICMP tuple for ID 0x1111 matches session 0 (trust), NOT session 1 (dmz)!
+    assert_eq!(
+        sec.find_session_for_icmp_error(
+            Some("untrust"),
+            Ipv4Addr::new(203, 0, 113, 1),
+            Some((
+                Ipv4Addr::new(203, 0, 113, 1),
+                Ipv4Addr::new(198, 51, 100, 10),
+                1,
+                0x1111,
+                0,
+            )),
+        ),
+        Some(0)
+    );
+    // 2. Spoofed ICMP error with wrong ICMP ID (0x9999) MUST return None (no wildcard fallback!)
+    assert_eq!(
+        sec.find_session_for_icmp_error(
+            Some("untrust"),
+            Ipv4Addr::new(203, 0, 113, 1),
+            Some((
+                Ipv4Addr::new(203, 0, 113, 1),
+                Ipv4Addr::new(198, 51, 100, 10),
+                1,
+                0x9999,
+                0,
+            )),
+        ),
+        None
+    );
+    // 3. Spoofed ICMP error with missing embedded header (`None`) MUST return None!
+    assert_eq!(
+        sec.find_session_for_icmp_error(Some("untrust"), Ipv4Addr::new(203, 0, 113, 1), None),
+        None
+    );
+    // 4. Spoofed ICMP error with mismatched embedded dst IP MUST return None!
+    assert_eq!(
+        sec.find_session_for_icmp_error(
+            Some("untrust"),
+            Ipv4Addr::new(203, 0, 113, 1),
+            Some((
+                Ipv4Addr::new(203, 0, 113, 1),
+                Ipv4Addr::new(192, 0, 2, 99),
+                1,
+                0x1111,
+                0,
+            )),
+        ),
+        None
+    );
+}
+
+#[test]
+fn test_r2_p0_6_dnat_pool_range_and_prefix_translation() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/24",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            // Pool 1: explicit `to <end>` range (10.10.1.10..=10.10.1.13)
+            "set security nat destination pool DP-RANGE address 10.10.1.10/32 to 10.10.1.13/32",
+            "set security nat destination rule-set RS-D from zone untrust",
+            "set security nat destination rule-set RS-D rule R-VIP match destination-address 203.0.113.50/32",
+            "set security nat destination rule-set RS-D rule R-VIP then destination-nat pool DP-RANGE",
+            // Pool 2: `/30` prefix pool mapped from `/30` destination match
+            "set security nat destination pool DP-NET address 10.20.2.0/30",
+            "set security nat destination rule-set RS-D rule R-NET match destination-address 203.0.113.64/30",
+            "set security nat destination rule-set RS-D rule R-NET then destination-nat pool DP-NET",
+        ],
+    );
+
+    let rules = &topo.devices[&srx].nat_rules;
+    // Different clients hitting the single VIP 203.0.113.50 distribute across 10.10.1.10..=10.10.1.13
+    let d1 = apply_destination_nat(
+        rules,
+        Some(Ipv4Addr::new(198, 51, 100, 10)),
+        Ipv4Addr::new(203, 0, 113, 50),
+        Some(80),
+        Some("ge-0/0/0"),
+        Some("untrust"),
+    )
+    .expect("DNAT range rule 1");
+    let d2 = apply_destination_nat(
+        rules,
+        Some(Ipv4Addr::new(198, 51, 100, 11)),
+        Ipv4Addr::new(203, 0, 113, 50),
+        Some(80),
+        Some("ge-0/0/0"),
+        Some("untrust"),
+    )
+    .expect("DNAT range rule 2");
+    assert_ne!(
+        d1.0, d2.0,
+        "DNAT pool `to <end>` range must not collapse every flow onto the first IP"
+    );
+    for ip in [d1.0, d2.0] {
+        assert!(
+            (u32::from(Ipv4Addr::new(10, 10, 1, 10))..=u32::from(Ipv4Addr::new(10, 10, 1, 13)))
+                .contains(&u32::from(ip)),
+            "Expected IP inside 10.10.1.10..=10.10.1.13, got {ip}"
+        );
+    }
+
+    // Prefix pool preserves host offset: 203.0.113.64 + 2 = 203.0.113.66 -> 10.20.2.2
+    let p_res = apply_destination_nat(
+        rules,
+        Some(Ipv4Addr::new(198, 51, 100, 10)),
+        Ipv4Addr::new(203, 0, 113, 66),
+        Some(443),
+        Some("ge-0/0/0"),
+        Some("untrust"),
+    )
+    .expect("DNAT prefix pool match");
+    assert_eq!(p_res.0, Ipv4Addr::new(10, 20, 2, 2));
+}
+
+#[test]
+fn test_r2_p0_7_ipv6_firewall_icmp_type_codes_and_p0_15_inline_route_filter_actions() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r,
+        &[
+            // P0-7: IPv6 `from icmp-type` MUST resolve to ICMPv6 type numbers (128, 129, 1, 2, 3, 133..136)!
+            "set firewall family inet6 filter V6-ICMP term allow-rs from next-header icmpv6",
+            "set firewall family inet6 filter V6-ICMP term allow-rs from icmp-type router-solicitation",
+            "set firewall family inet6 filter V6-ICMP term allow-rs then accept",
+            "set firewall family inet6 filter V6-ICMP term allow-ra from next-header icmpv6",
+            "set firewall family inet6 filter V6-ICMP term allow-ra from icmp-type router-advertisement",
+            "set firewall family inet6 filter V6-ICMP term allow-ra then accept",
+            "set firewall family inet6 filter V6-ICMP term allow-ns from next-header icmpv6",
+            "set firewall family inet6 filter V6-ICMP term allow-ns from icmp-type neighbor-solicitation",
+            "set firewall family inet6 filter V6-ICMP term allow-ns then accept",
+            "set firewall family inet6 filter V6-ICMP term allow-na from next-header icmpv6",
+            "set firewall family inet6 filter V6-ICMP term allow-na from icmp-type neighbor-advertisement",
+            "set firewall family inet6 filter V6-ICMP term allow-na then accept",
+            "set firewall family inet6 filter V6-ICMP term allow-unreach from next-header icmpv6",
+            "set firewall family inet6 filter V6-ICMP term allow-unreach from icmp-type destination-unreachable",
+            "set firewall family inet6 filter V6-ICMP term allow-unreach then accept",
+            "set firewall family inet6 filter V6-ICMP term allow-ptb from next-header icmpv6",
+            "set firewall family inet6 filter V6-ICMP term allow-ptb from icmp-type packet-too-big",
+            "set firewall family inet6 filter V6-ICMP term allow-ptb then accept",
+            "set firewall family inet6 filter V6-ICMP term allow-te from next-header icmpv6",
+            "set firewall family inet6 filter V6-ICMP term allow-te from icmp-type time-exceeded",
+            "set firewall family inet6 filter V6-ICMP term allow-te then accept",
+            "set firewall family inet6 filter V6-ICMP term drop-echo-req from next-header icmpv6",
+            "set firewall family inet6 filter V6-ICMP term drop-echo-req from icmp-type echo-request",
+            "set firewall family inet6 filter V6-ICMP term drop-echo-req then discard",
+            "set firewall family inet6 filter V6-ICMP term drop-echo-rep from next-header icmpv6",
+            "set firewall family inet6 filter V6-ICMP term drop-echo-rep from icmp-type echo-reply",
+            "set firewall family inet6 filter V6-ICMP term drop-echo-rep then discard",
+            "set firewall family inet6 filter V6-ICMP term default-accept then accept",
+            // P0-15: Inline `route-filter <prefix> <match> accept|reject` actions (longest match wins!)
+            "set policy-options policy-statement INLINE-RF term t1 from route-filter 10.0.0.0/8 orlonger accept",
+            "set policy-options policy-statement INLINE-RF term t1 from route-filter 10.10.0.0/16 exact reject",
+            "set policy-options policy-statement INLINE-RF term t1 from route-filter 10.20.0.0/16 upto /24 reject",
+            "set policy-options policy-statement INLINE-RF term t1 then reject",
+        ],
+    );
+
+    let dev = &topo.devices[&r];
+    let f6 = &dev.firewall_filters_v6["V6-ICMP"];
+    assert_eq!(f6.terms[0].icmp_types, vec![133]); // router-solicitation
+    assert_eq!(f6.terms[1].icmp_types, vec![134]); // router-advertisement
+    assert_eq!(f6.terms[2].icmp_types, vec![135]); // neighbor-solicitation
+    assert_eq!(f6.terms[3].icmp_types, vec![136]); // neighbor-advertisement
+    assert_eq!(f6.terms[4].icmp_types, vec![1]);   // destination-unreachable
+    assert_eq!(f6.terms[5].icmp_types, vec![2]);   // packet-too-big
+    assert_eq!(f6.terms[6].icmp_types, vec![3]);   // time-exceeded
+    assert_eq!(f6.terms[7].icmp_types, vec![128]); // echo-request
+    assert_eq!(f6.terms[8].icmp_types, vec![129]); // echo-reply
+
+    let mut counters = BTreeMap::new();
+    let eval_v6_icmp = |counters: &mut BTreeMap<String, u64>, icmp_type: u8| {
+        evaluate_junos_firewall_v6_detailed(
+            f6,
+            counters,
+            Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 10),
+            Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 20),
+            FirewallMatchProto::Icmp,
+            None,
+            None,
+            &FirewallEvalContext {
+                policy_options: Some(&dev.policy_options),
+                icmp_type: Some(icmp_type),
+                ..Default::default()
+            },
+        )
+    };
+    // ICMPv6 echo-request (128) & echo-reply (129) MUST hit `drop-echo-*` -> Discard!
+    let r128 = eval_v6_icmp(&mut counters, 128);
+    assert_eq!(r128.action, FirewallActionKind::Discard);
+    assert_eq!(r128.matched_term.as_deref(), Some("drop-echo-req"));
+    let r129 = eval_v6_icmp(&mut counters, 129);
+    assert_eq!(r129.action, FirewallActionKind::Discard);
+    assert_eq!(r129.matched_term.as_deref(), Some("drop-echo-rep"));
+    // ICMPv4 echo-request (8) MUST NOT falsely match ICMPv6 `echo-request`!
+    let r8 = eval_v6_icmp(&mut counters, 8);
+    assert_eq!(r8.action, FirewallActionKind::Accept);
+    assert_eq!(r8.matched_term.as_deref(), Some("default-accept"));
+    // ICMPv6 NS (135) & Packet Too Big (2) MUST hit `allow-ns` and `allow-ptb`!
+    assert_eq!(
+        eval_v6_icmp(&mut counters, 135).matched_term.as_deref(),
+        Some("allow-ns")
+    );
+    assert_eq!(
+        eval_v6_icmp(&mut counters, 2).matched_term.as_deref(),
+        Some("allow-ptb")
+    );
+
+    // Inline route-filter actions:
+    let opts = &dev.policy_options;
+    // 10.1.0.0/24 matches `10.0.0.0/8 orlonger accept` (overrides term's `then reject`!)
+    assert_eq!(
+        evaluate_export_policy(opts, "INLINE-RF", "10.1.0.0/24".parse().unwrap(), None).decision,
+        PolicyEvalDecision::Accept
+    );
+    // 10.10.0.0/16 matches more-specific `10.10.0.0/16 exact reject` -> Reject!
+    assert_eq!(
+        evaluate_export_policy(opts, "INLINE-RF", "10.10.0.0/16".parse().unwrap(), None).decision,
+        PolicyEvalDecision::Reject
+    );
+    // 10.10.1.0/24 does NOT match `10.10.0.0/16 exact`, falls back to `10.0.0.0/8 orlonger accept` -> Accept!
+    assert_eq!(
+        evaluate_export_policy(opts, "INLINE-RF", "10.10.1.0/24".parse().unwrap(), None).decision,
+        PolicyEvalDecision::Accept
+    );
+    // 10.20.5.0/24 matches `10.20.0.0/16 upto /24 reject` -> Reject!
+    assert_eq!(
+        evaluate_export_policy(opts, "INLINE-RF", "10.20.5.0/24".parse().unwrap(), None).decision,
+        PolicyEvalDecision::Reject
+    );
+    // 10.20.5.0/25 exceeds `upto /24`, falls back to `10.0.0.0/8 orlonger accept` -> Accept!
+    assert_eq!(
+        evaluate_export_policy(opts, "INLINE-RF", "10.20.5.0/25".parse().unwrap(), None).decision,
+        PolicyEvalDecision::Accept
+    );
 }

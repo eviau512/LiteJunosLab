@@ -1383,6 +1383,38 @@ fn test_phase_b_ospf_canonical_area_checks_intra_over_inter_e2_vs_e1_lo0_stub_ns
             .find(|r| r.prefix == "203.0.113.0/24".parse().unwrap())
             .expect("R1 must learn E1 route");
         assert_eq!(e1_rt.metric, 22, "OSPF E1 must add internal cost + external seed");
+
+        // Reverse export policy order to `[ EXP-E1 EXP-E2 ]`!
+        // `EXP-E1` does NOT match `198.51.100.0/24` (falls through via NextPolicy to `EXP-E2`);
+        // `EXP-E1`'s `external type 1` MUST NOT leak onto `198.51.100.0/24`!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "delete protocols ospf export",
+                "set protocols ospf export [ EXP-E1 EXP-E2 ]",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+        let e2_rt_rev = topo.devices[&r1]
+            .dynamic_routes
+            .iter()
+            .find(|r| r.prefix == "198.51.100.0/24".parse().unwrap())
+            .expect("R1 must still learn E2 route when export order is [ EXP-E1 EXP-E2 ]");
+        assert_eq!(
+            e2_rt_rev.metric, 20,
+            "EXP-E1 must NEVER leak external type 1 across NextPolicy onto E2 route 198.51.100.0/24"
+        );
+        let e1_rt_rev = topo.devices[&r1]
+            .dynamic_routes
+            .iter()
+            .find(|r| r.prefix == "203.0.113.0/24".parse().unwrap())
+            .expect("R1 must still learn E1 route when export order is [ EXP-E1 EXP-E2 ]");
+        assert_eq!(
+            e1_rt_rev.metric, 22,
+            "OSPF E1 must still add internal cost + external seed in [ EXP-E1 EXP-E2 ] order"
+        );
     }
 
     // Part C: Stub, Totally Stubby (`no-summaries`), NSSA, and ABR `area-range`
@@ -1887,6 +1919,7 @@ fn test_phase_b_bgp_rfc4271_rr_loops_local_as_multipath_communities_and_as_path_
                 "set policy-options as-path VIA-65100 \".* 65100$\"",
                 "set policy-options policy-statement IMP-TAG term 1 from community TAG-BLUE",
                 "set policy-options policy-statement IMP-TAG term 1 from as-path VIA-65100",
+                "set policy-options policy-statement IMP-TAG term 1 then local-preference 150",
                 "set policy-options policy-statement IMP-TAG term 1 then accept",
                 "set protocols bgp group PEERS type external",
                 "set protocols bgp group PEERS multipath",
@@ -1914,8 +1947,9 @@ fn test_phase_b_bgp_rfc4271_rr_loops_local_as_multipath_communities_and_as_path_
         );
         recompute_control_plane(&mut topo);
 
-        // 1. 198.51.100.0/24: R_A1 (AS 65001, MED 500, RID 10.1.1.1) beats R_B (AS 65002, MED 10, RID 20.2.2.2)
-        //    because MED is NOT compared across different ASes, and LP=999 was stripped to 100 across eBGP!
+        // 1. 198.51.100.0/24: R_A1's outbound eBGP LP=999 was stripped to 100 across eBGP,
+        //    and HUB's `IMP-TAG` matched BOTH community TAG-BLUE (65001:100) AND as-path `.* 65100$`
+        //    to boost LP to 150 (real observable policy effect!), beating R_B (LP=100, MED=10)!
         let rt100 = topo.devices[&hub]
             .dynamic_routes
             .iter()
@@ -1923,16 +1957,52 @@ fn test_phase_b_bgp_rfc4271_rr_loops_local_as_multipath_communities_and_as_path_
                 r.protocol == RoutingProtocol::Bgp && r.prefix == "198.51.100.0/24".parse().unwrap()
             })
             .expect("HUB must learn 198.51.100.0/24");
-        assert_eq!(rt100.local_pref, 100, "eBGP MUST strip LOCAL_PREF");
+        assert_eq!(
+            rt100.local_pref, 150,
+            "IMP-TAG must match TAG-BLUE + VIA-65100 and set real local-preference 150 (not 999 or 100)"
+        );
+        // Meanwhile 198.51.101.0/24 (from R_A1 without TAG-BLUE / VIA-65100) keeps default LP=100
+        let rt101 = topo.devices[&hub]
+            .dynamic_routes
+            .iter()
+            .find(|r| {
+                r.protocol == RoutingProtocol::Bgp && r.prefix == "198.51.101.0/24".parse().unwrap()
+            })
+            .expect("HUB must learn 198.51.101.0/24");
+        assert_eq!(rt101.local_pref, 100, "eBGP strips LP and non-matching route stays LP=100");
         assert_eq!(
             rt100.next_hop_ip,
             Ipv4Addr::new(10, 0, 1, 1),
-            "MED must not compare across different neighbor ASes; lower RID (10.1.1.1) wins"
+            "R_A1 must win 198.51.100.0/24 via IMP-TAG LP=150"
         );
         assert_eq!(
             rt100.as_path,
             vec![65001, 65100],
             "as-path-prepend must be applied before eBGP own-AS prepend"
+        );
+
+        // Remove `import IMP-TAG` to also verify MED cross-AS isolation + eBGP LP stripping cleanly:
+        // R_A1 (AS 65001, LP=999 stripped -> 100, MED 500, RID 10.1.1.1) still beats
+        // R_B (AS 65002, LP=100, MED 10, RID 20.2.2.2) because MED is NEVER compared across ASes!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            hub,
+            &["delete protocols bgp group PEERS import"],
+        );
+        recompute_control_plane(&mut topo);
+        let rt100_no_imp = topo.devices[&hub]
+            .dynamic_routes
+            .iter()
+            .find(|r| {
+                r.protocol == RoutingProtocol::Bgp && r.prefix == "198.51.100.0/24".parse().unwrap()
+            })
+            .expect("HUB must learn 198.51.100.0/24 without import policy");
+        assert_eq!(rt100_no_imp.local_pref, 100, "eBGP MUST strip LOCAL_PREF");
+        assert_eq!(
+            rt100_no_imp.next_hop_ip,
+            Ipv4Addr::new(10, 0, 1, 1),
+            "MED must not compare across different neighbor ASes; lower RID (10.1.1.1) wins"
         );
 
         // 2. Backup neighbor R_B (`10.0.3.1`) lost 198.51.100.0/24, yet its `received_prefixes` MUST be 1 (NOT 0)!
@@ -1963,7 +2033,7 @@ fn test_phase_b_bgp_rfc4271_rr_loops_local_as_multipath_communities_and_as_path_
 
         // 4. `198.51.100.0/24` has different first AS (65001 vs 65002) -> NO ECMP without `multiple-as`!
         assert!(
-            rt100.ecmp_next_hops.is_empty(),
+            rt100_no_imp.ecmp_next_hops.is_empty(),
             "BGP multipath without multiple-as must NOT ECMP across different neighbor ASes"
         );
 
@@ -2513,6 +2583,772 @@ fn test_phase_b_rip_default_reject_ldp_vrrp_and_wireless() {
             topo.devices[&pc_corp].host.as_ref().unwrap().wlan_connected_ap,
             None,
             "Wireless client must disconnect when AP loses PoE power"
+        );
+    }
+}
+
+/// Review R2 (P0-8):
+/// 1. BGP Adj-RIB-In route withdrawal during multi-round convergence (no stale routes persisting);
+/// 2. Local VRF eBGP beats remote MP-iBGP L3VPN (never unconditionally overridden by L3VPN pref 170);
+/// 3. BGP-over-LDP ECMP emits distinct per-PE MPLS push labels (never copying PE1's label onto PE2);
+/// 4. BGP `then origin` applies strictly from the matched term (never leaking from unrelated terms).
+#[test]
+fn test_r2_p0_8_bgp_adj_rib_in_withdrawal_vrf_ebgp_vs_l3vpn_ecmp_ldp_labels_and_origin_isolation() {
+    // Part 1: BGP Adj-RIB-In withdrawal across convergence rounds
+    // R_SRC (AS 65001) -> R_MID (AS 65002, prefers R_ALT with higher LP) -> R_DST (AS 65003)
+    // Round 1: R_MID learns 198.51.100.0/24 from R_SRC and advertises it to R_DST.
+    // Round 2: R_MID also learns 198.51.100.0/24 from R_ALT tagged `no-export` with higher LP=200!
+    // R_MID switches best path to R_ALT and MUST withdraw 198.51.100.0/24 from R_DST's Adj-RIB-In!
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r_src = topo.add_device(DeviceKind::Router, [0.0, -50.0]);
+        let r_alt_origin = topo.add_device(DeviceKind::Router, [-100.0, 50.0]);
+        let r_alt = topo.add_device(DeviceKind::Router, [0.0, 50.0]);
+        let r_mid = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let r_dst = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+        let _ = topo.connect(r_src, "ge-0/0/0", r_mid, "ge-0/0/0");
+        let _ = topo.connect(r_alt_origin, "ge-0/0/0", r_alt, "ge-0/0/0");
+        let _ = topo.connect(r_alt, "ge-0/0/1", r_mid, "ge-0/0/1");
+        let _ = topo.connect(r_mid, "ge-0/0/2", r_dst, "ge-0/0/0");
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_src,
+            &[
+                "set routing-options autonomous-system 65001",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/30",
+                "set routing-options static route 198.51.100.0/24 discard",
+                "set policy-options policy-statement EXP term 1 from protocol static",
+                "set policy-options policy-statement EXP term 1 then accept",
+                "set protocols bgp group E type external",
+                "set protocols bgp group E peer-as 65002",
+                "set protocols bgp group E export EXP",
+                "set protocols bgp group E neighbor 10.0.1.2",
+            ],
+        );
+        // R_ALT learns 198.51.100.0/24 from R_ALT_ORIGIN one round later than R_SRC->R_MID,
+        // then advertises it to R_MID with `no-export` community!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_alt_origin,
+            &[
+                "set routing-options autonomous-system 65010",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.9.1/30",
+                "set routing-options static route 198.51.100.0/24 discard",
+                "set policy-options policy-statement EXP term 1 from protocol static",
+                "set policy-options policy-statement EXP term 1 then accept",
+                "set protocols bgp group E type external",
+                "set protocols bgp group E peer-as 65011",
+                "set protocols bgp group E export EXP",
+                "set protocols bgp group E neighbor 10.0.9.2",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_alt,
+            &[
+                "set routing-options autonomous-system 65011",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.9.2/30",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/30",
+                "set policy-options community NOEXP members no-export",
+                "set policy-options policy-statement EXP-NOEXP term 1 from protocol bgp",
+                "set policy-options policy-statement EXP-NOEXP term 1 then community add NOEXP",
+                "set policy-options policy-statement EXP-NOEXP term 1 then accept",
+                "set protocols bgp group UP type external",
+                "set protocols bgp group UP peer-as 65010",
+                "set protocols bgp group UP neighbor 10.0.9.1",
+                "set protocols bgp group TO-MID type external",
+                "set protocols bgp group TO-MID peer-as 65002",
+                "set protocols bgp group TO-MID export EXP-NOEXP",
+                "set protocols bgp group TO-MID neighbor 10.0.2.2",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_mid,
+            &[
+                "set routing-options autonomous-system 65002",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.2/30",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.2/30",
+                "set interfaces ge-0/0/2 unit 0 family inet address 10.0.3.1/30",
+                "set policy-options policy-statement PREF-ALT term 1 then local-preference 250",
+                "set policy-options policy-statement PREF-ALT term 1 then accept",
+                "set protocols bgp group FROM-SRC type external",
+                "set protocols bgp group FROM-SRC peer-as 65001",
+                "set protocols bgp group FROM-SRC neighbor 10.0.1.1",
+                "set protocols bgp group FROM-ALT type external",
+                "set protocols bgp group FROM-ALT peer-as 65011",
+                "set protocols bgp group FROM-ALT import PREF-ALT",
+                "set protocols bgp group FROM-ALT neighbor 10.0.2.1",
+                "set protocols bgp group TO-DST type external",
+                "set protocols bgp group TO-DST peer-as 65003",
+                "set protocols bgp group TO-DST neighbor 10.0.3.2",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_dst,
+            &[
+                "set routing-options autonomous-system 65003",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.3.2/30",
+                "set protocols bgp group UP type external",
+                "set protocols bgp group UP peer-as 65002",
+                "set protocols bgp group UP neighbor 10.0.3.1",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+
+        // R_MID's active route MUST be via R_ALT (LP 250, tagged no-export),
+        // so R_DST MUST have 0 routes to 198.51.100.0/24 (stale round-1 Adj-RIB-In withdrawn)!
+        let mid_rt = topo.devices[&r_mid]
+            .dynamic_routes
+            .iter()
+            .find(|r| r.prefix == "198.51.100.0/24".parse().unwrap())
+            .expect("R_MID must select R_ALT route");
+        assert_eq!(mid_rt.next_hop_ip, Ipv4Addr::new(10, 0, 2, 1));
+        assert!(
+            topo.devices[&r_dst]
+                .dynamic_routes
+                .iter()
+                .all(|r| r.prefix != "198.51.100.0/24".parse().unwrap()),
+            "R_DST must withdraw stale Adj-RIB-In route once R_MID switches to no-export best path"
+        );
+        assert_eq!(
+            topo.devices[&r_dst].bgp_peers[0].received_prefixes, 0,
+            "Withdrawn route must also disappear from R_DST received_prefixes"
+        );
+    }
+
+    // Part 2: Local VRF eBGP beats remote MP-iBGP L3VPN for the same prefix!
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let ce1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let pe1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+        let ce2 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+        let _ = topo.connect(ce1, "ge-0/0/0", pe1, "ge-0/0/0");
+        let _ = topo.connect(pe1, "ge-0/0/1", pe2, "ge-0/0/1");
+        let _ = topo.connect(pe2, "ge-0/0/0", ce2, "ge-0/0/0");
+
+        // Both CE1 and CE2 advertise the SAME anycast prefix 10.99.0.0/24!
+        for (ce, ip, pe_ip, asn) in [
+            (ce1, "172.16.1.2/30", "172.16.1.1", "65101"),
+            (ce2, "172.16.2.2/30", "172.16.2.1", "65102"),
+        ] {
+            cfg_commit(
+                &mut topo,
+                &mut engine,
+                ce,
+                &[
+                    &format!("set interfaces ge-0/0/0 unit 0 family inet address {ip}"),
+                    "set routing-options static route 10.99.0.0/24 discard",
+                    &format!("set routing-options autonomous-system {asn}"),
+                    "set policy-options policy-statement EXP term 1 from protocol static",
+                    "set policy-options policy-statement EXP term 1 then accept",
+                    "set protocols bgp group PE type external",
+                    "set protocols bgp group PE peer-as 65000",
+                    "set protocols bgp group PE export EXP",
+                    &format!("set protocols bgp group PE neighbor {pe_ip}"),
+                ],
+            );
+        }
+        for (pe, lo, peer_lo, core_ip, ce_if_ip, ce_ip, ce_as, rd) in [
+            (
+                pe1,
+                "10.255.0.1",
+                "10.255.0.2",
+                "10.0.12.1/30",
+                "172.16.1.1/30",
+                "172.16.1.2",
+                "65101",
+                "65000:1",
+            ),
+            (
+                pe2,
+                "10.255.0.2",
+                "10.255.0.1",
+                "10.0.12.2/30",
+                "172.16.2.1/30",
+                "172.16.2.2",
+                "65102",
+                "65000:2",
+            ),
+        ] {
+            cfg_commit(
+                &mut topo,
+                &mut engine,
+                pe,
+                &[
+                    &format!("set interfaces lo0 unit 0 family inet address {lo}/32"),
+                    &format!("set interfaces ge-0/0/0 unit 0 family inet address {ce_if_ip}"),
+                    &format!("set interfaces ge-0/0/1 unit 0 family inet address {core_ip}"),
+                    "set interfaces ge-0/0/1 unit 0 family mpls",
+                    "set protocols ospf area 0 interface ge-0/0/1",
+                    "set protocols ospf area 0 interface lo0 passive",
+                    "set protocols mpls interface ge-0/0/1",
+                    "set protocols ldp interface ge-0/0/1",
+                    "set routing-options autonomous-system 65000",
+                    "set protocols bgp group MP type internal",
+                    &format!("set protocols bgp group MP local-address {lo}"),
+                    "set protocols bgp group MP family inet-vpn unicast",
+                    &format!("set protocols bgp group MP neighbor {peer_lo}"),
+                    "set routing-instances CUST instance-type vrf",
+                    "set routing-instances CUST interface ge-0/0/0",
+                    &format!("set routing-instances CUST route-distinguisher {rd}"),
+                    "set routing-instances CUST vrf-target target:65000:1",
+                    "set routing-instances CUST protocols bgp group CE type external",
+                    &format!("set routing-instances CUST protocols bgp group CE peer-as {ce_as}"),
+                    &format!("set routing-instances CUST protocols bgp group CE neighbor {ce_ip}"),
+                ],
+            );
+        }
+        recompute_control_plane(&mut topo);
+
+        // On PE1, local VRF eBGP to CE1 (172.16.1.2) MUST remain active over remote L3VPN from PE2!
+        let pe1_99: Vec<_> = topo.devices[&pe1]
+            .dynamic_routes
+            .iter()
+            .filter(|r| {
+                r.vrf.as_deref() == Some("CUST")
+                    && r.prefix == "10.99.0.0/24".parse().unwrap()
+            })
+            .collect();
+        assert!(
+            pe1_99
+                .iter()
+                .any(|r| r.protocol == RoutingProtocol::Bgp
+                    && r.next_hop_ip == Ipv4Addr::new(172, 16, 1, 2)),
+            "PE1 must keep local VRF eBGP route to CE1: {pe1_99:?}"
+        );
+        assert!(
+            pe1_99.iter().all(|r| r.protocol != RoutingProtocol::L3Vpn),
+            "Remote L3VPN route must not override equal-or-better local VRF eBGP route: {pe1_99:?}"
+        );
+    }
+
+    // Part 3: BGP-over-LDP ECMP emits distinct MPLS push label stacks for PE1 vs PE2 (never copying PE1's label onto PE2!)
+    // Ingress PE0 -- P1 -- PE2 (lo0 10.255.0.2, advertises 198.51.200.0/24)
+    //             \-- P2 -- PE3 (lo0 10.255.0.3, advertises 198.51.200.0/24)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let pc_src = topo.add_device(DeviceKind::Pc, [-100.0, 0.0]);
+        let pe0 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let p1 = topo.add_device(DeviceKind::Router, [100.0, -50.0]);
+        let p2 = topo.add_device(DeviceKind::Router, [100.0, 50.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [200.0, -50.0]);
+        let pe3 = topo.add_device(DeviceKind::Router, [200.0, 50.0]);
+        let _ = topo.connect(pc_src, "eth0", pe0, "ge-0/0/2");
+        let _ = topo.connect(pe0, "ge-0/0/0", p1, "ge-0/0/0");
+        let _ = topo.connect(pe0, "ge-0/0/1", p2, "ge-0/0/0");
+        let _ = topo.connect(p1, "ge-0/0/1", pe2, "ge-0/0/0");
+        let _ = topo.connect(p2, "ge-0/0/1", pe3, "ge-0/0/0");
+
+        set_pc_v4(&mut topo, pc_src, "PC-ECMP", "10.100.0.10/24", Some("10.100.0.1"));
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe0,
+            &[
+                "set interfaces lo0 unit 0 family inet address 10.255.0.1/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set interfaces ge-0/0/2 unit 0 family inet address 10.100.0.1/24",
+                "set protocols ospf area 0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+                "set routing-options autonomous-system 65000",
+                "set policy-options policy-statement LB-ALL then load-balance per-packet",
+                "set routing-options forwarding-table export LB-ALL",
+                "set protocols bgp group IBGP type internal",
+                "set protocols bgp group IBGP local-address 10.255.0.1",
+                "set protocols bgp group IBGP multipath",
+                "set protocols bgp group IBGP neighbor 10.255.0.2",
+                "set protocols bgp group IBGP neighbor 10.255.0.3",
+            ],
+        );
+        for (p, lo, i0, i1) in [
+            (p1, "10.255.0.11", "10.0.1.2/30", "10.0.3.1/30"),
+            (p2, "10.255.0.12", "10.0.2.2/30", "10.0.4.1/30"),
+        ] {
+            cfg_commit(
+                &mut topo,
+                &mut engine,
+                p,
+                &[
+                    &format!("set interfaces lo0 unit 0 family inet address {lo}/32"),
+                    &format!("set interfaces ge-0/0/0 unit 0 family inet address {i0}"),
+                    "set interfaces ge-0/0/0 unit 0 family mpls",
+                    &format!("set interfaces ge-0/0/1 unit 0 family inet address {i1}"),
+                    "set interfaces ge-0/0/1 unit 0 family mpls",
+                    "set protocols ospf area 0 interface all",
+                    "set protocols mpls interface all",
+                    "set protocols ldp interface all",
+                ],
+            );
+        }
+        for (pe, lo, if_ip) in [
+            (pe2, "10.255.0.2", "10.0.3.2/30"),
+            (pe3, "10.255.0.3", "10.0.4.2/30"),
+        ] {
+            cfg_commit(
+                &mut topo,
+                &mut engine,
+                pe,
+                &[
+                    &format!("set interfaces lo0 unit 0 family inet address {lo}/32"),
+                    &format!("set interfaces ge-0/0/0 unit 0 family inet address {if_ip}"),
+                    "set interfaces ge-0/0/0 unit 0 family mpls",
+                    "set protocols ospf area 0 interface all",
+                    "set protocols mpls interface all",
+                    "set protocols ldp interface all",
+                    "set routing-options autonomous-system 65000",
+                    "set routing-options static route 198.51.200.0/24 discard",
+                    "set policy-options policy-statement EXP term 1 from protocol static",
+                    "set policy-options policy-statement EXP term 1 then next-hop self",
+                    "set policy-options policy-statement EXP term 1 then accept",
+                    "set protocols bgp group IBGP type internal",
+                    &format!("set protocols bgp group IBGP local-address {lo}"),
+                    "set protocols bgp group IBGP export EXP",
+                    "set protocols bgp group IBGP neighbor 10.255.0.1",
+                ],
+            );
+        }
+        recompute_control_plane(&mut topo);
+
+        let pe0_dev = &topo.devices[&pe0];
+        let ldp_pe2 = pe0_dev
+            .dynamic_routes
+            .iter()
+            .find(|r| {
+                r.protocol == RoutingProtocol::Ldp
+                    && r.prefix == "10.255.0.2/32".parse().unwrap()
+            })
+            .expect("PE0 LDP LSP to PE2");
+        let ldp_pe3 = pe0_dev
+            .dynamic_routes
+            .iter()
+            .find(|r| {
+                r.protocol == RoutingProtocol::Ldp
+                    && r.prefix == "10.255.0.3/32".parse().unwrap()
+            })
+            .expect("PE0 LDP LSP to PE3");
+        assert!(!ldp_pe2.mpls_push_labels.is_empty());
+        assert!(!ldp_pe3.mpls_push_labels.is_empty());
+
+        let bgp_ecmp: Vec<_> = pe0_dev
+            .dynamic_routes
+            .iter()
+            .filter(|r| {
+                r.protocol == RoutingProtocol::Bgp
+                    && r.prefix == "198.51.200.0/24".parse().unwrap()
+            })
+            .collect();
+        // Each hop must carry its OWN LDP transport label stack (either distinct routes when
+        // labels differ, or exact match to its own LSP)!
+        let hop_pe2 = bgp_ecmp
+            .iter()
+            .find(|r| {
+                r.egress_if == ldp_pe2.egress_if
+                    || r.ecmp_next_hops.iter().any(|(_, e)| e == &ldp_pe2.egress_if)
+            })
+            .expect("BGP ECMP must include hop toward PE2");
+        let hop_pe3 = bgp_ecmp
+            .iter()
+            .find(|r| {
+                r.egress_if == ldp_pe3.egress_if
+                    || r.ecmp_next_hops.iter().any(|(_, e)| e == &ldp_pe3.egress_if)
+            })
+            .expect("BGP ECMP must include hop toward PE3");
+        assert_eq!(hop_pe2.mpls_push_labels, ldp_pe2.mpls_push_labels);
+        assert_eq!(hop_pe3.mpls_push_labels, ldp_pe3.mpls_push_labels);
+        let expected_lbl_pe2 = ldp_pe2.mpls_push_labels.clone();
+        let expected_lbl_pe3 = ldp_pe3.mpls_push_labels.clone();
+        assert_ne!(
+            expected_lbl_pe2, expected_lbl_pe3,
+            "PE2 and PE3 must have distinct LDP transport labels"
+        );
+        assert_eq!(
+            bgp_ecmp.len(),
+            2,
+            "Distinct per-PE LDP push labels must emit separate DynamicRoute entries"
+        );
+
+        // End-to-end SimEngine data-plane proof (Option B bgp_isis.rs <-> engine.rs):
+        // Flows hashed to P1 push PE2's transport label, flows hashed to P2 push PE3's transport label,
+        // and PHP Pop delivers labeled flows to BOTH egress PEs (PE2 and PE3)!
+        let mut p1_labels = std::collections::BTreeSet::new();
+        let mut p2_labels = std::collections::BTreeSet::new();
+        let mut reached_pe2 = false;
+        let mut reached_pe3 = false;
+        for port in 2000u16..2030 {
+            engine.clear_traces();
+            let _ = engine.probe_service(
+                &mut topo,
+                pc_src,
+                "198.51.200.10".parse().unwrap(),
+                junos_core::packet::ServiceProto::Tcp,
+                port,
+                "ecmp",
+            );
+            for rec in &engine.trace_log {
+                if let Some(top) = rec.inbound_frame.mpls_labels.first() {
+                    if rec.device_id == p1 {
+                        p1_labels.insert(top.label);
+                    } else if rec.device_id == p2 {
+                        p2_labels.insert(top.label);
+                    }
+                }
+                if rec.device_id == pe2 && rec.ingress_if == "ge-0/0/0" {
+                    reached_pe2 = true;
+                }
+                if rec.device_id == pe3 && rec.ingress_if == "ge-0/0/0" {
+                    reached_pe3 = true;
+                }
+            }
+        }
+        assert_eq!(
+            p1_labels,
+            expected_lbl_pe2.into_iter().collect(),
+            "Flows hashed to P1 must strictly push PE2's LDP transport label"
+        );
+        assert_eq!(
+            p2_labels,
+            expected_lbl_pe3.into_iter().collect(),
+            "Flows hashed to P2 must strictly push PE3's LDP transport label"
+        );
+        assert!(
+            reached_pe2 && reached_pe3,
+            "BGP-over-LDP ECMP must deliver popped packets across both PE2 ({reached_pe2}) and PE3 ({reached_pe3})"
+        );
+    }
+
+    // Part 4: BGP `then origin` isolation — unrelated term / NextPolicy MUST NOT pollute other prefixes!
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, -50.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [0.0, 50.0]);
+        let r3 = topo.add_device(DeviceKind::Router, [120.0, 0.0]);
+        let _ = topo.connect(r1, "ge-0/0/0", r3, "ge-0/0/0");
+        let _ = topo.connect(r2, "ge-0/0/0", r3, "ge-0/0/1");
+
+        // R1 exports 198.51.1.0/24 with term t1 (no match for 198.51.1.0/24 -> sets origin incomplete!)
+        // and term t2 (matches 198.51.1.0/24 -> keeps IGP origin 0!).
+        // R1 has HIGHER router-id (20.2.2.2) than R2 (10.1.1.1), while R2 exports 198.51.1.0/24
+        // with `origin egp` (1). If t1 leaked `incomplete` (2) onto R1's 198.51.1.0/24, R2 would win;
+        // with term-isolated origin, R1 keeps IGP (0) < R2 EGP (1) and MUST win!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set routing-options router-id 20.2.2.2",
+                "set routing-options autonomous-system 65001",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/30",
+                "set routing-options static route 198.51.1.0/24 discard",
+                "set routing-options static route 198.51.2.0/24 discard",
+                "set policy-options policy-statement EXP term only-two from route-filter 198.51.2.0/24 exact",
+                "set policy-options policy-statement EXP term only-two then accept",
+                "set policy-options policy-statement EXP term one-igp from route-filter 198.51.1.0/24 exact",
+                "set policy-options policy-statement EXP term one-igp then accept",
+                "set protocols bgp group E type external",
+                "set protocols bgp group E peer-as 65000",
+                "set protocols bgp group E export EXP",
+                "set protocols bgp group E neighbor 10.0.1.2",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set routing-options router-id 10.1.1.1",
+                "set routing-options autonomous-system 65002",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.2.1/30",
+                "set routing-options static route 198.51.1.0/24 discard",
+                "set routing-options static route 198.51.2.0/24 discard",
+                "set policy-options policy-statement EXP term all from protocol static",
+                "set policy-options policy-statement EXP term all then accept",
+                "set protocols bgp group E type external",
+                "set protocols bgp group E peer-as 65000",
+                "set protocols bgp group E export EXP",
+                "set protocols bgp group E neighbor 10.0.2.2",
+            ],
+        );
+        // Set `then origin` directly in active Junos config tree & re-parse policy_options
+        // (cli_help.rs schema for `then origin` is owned by r2-cli; protocols layer parses & evaluates it!)
+        let set_origin_stmt = |topo: &mut Topology, dev_id: DeviceId, path: &str| {
+            let toks: Vec<String> = path.split_whitespace().map(String::from).collect();
+            let d = topo.devices.get_mut(&dev_id).unwrap();
+            let active = &mut d.junos.as_mut().unwrap().active;
+            active.set(&toks);
+            d.policy_options = junos_core::protocols::firewall_policy::parse_policy_options(active);
+        };
+        set_origin_stmt(
+            &mut topo,
+            r1,
+            "policy-options policy-statement EXP term only-two then origin incomplete",
+        );
+        set_origin_stmt(
+            &mut topo,
+            r2,
+            "policy-options policy-statement EXP term all then origin egp",
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r3,
+            &[
+                "set routing-options router-id 10.0.0.1",
+                "set routing-options autonomous-system 65000",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.2/30",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.2/30",
+                "set protocols bgp group P1 type external",
+                "set protocols bgp group P1 peer-as 65001",
+                "set protocols bgp group P1 neighbor 10.0.1.1",
+                "set protocols bgp group P2 type external",
+                "set protocols bgp group P2 peer-as 65002",
+                "set protocols bgp group P2 neighbor 10.0.2.1",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+
+        let rt1 = topo.devices[&r3]
+            .dynamic_routes
+            .iter()
+            .find(|r| r.prefix == "198.51.1.0/24".parse().unwrap())
+            .expect("R3 must learn 198.51.1.0/24");
+        assert_eq!(
+            rt1.next_hop_ip,
+            Ipv4Addr::new(10, 0, 1, 1),
+            "Term `only-two` origin incomplete MUST NOT leak onto 198.51.1.0/24; R1 (IGP) must beat R2 (EGP)"
+        );
+        let rt2 = topo.devices[&r3]
+            .dynamic_routes
+            .iter()
+            .find(|r| r.prefix == "198.51.2.0/24".parse().unwrap())
+            .expect("R3 must learn 198.51.2.0/24");
+        assert_eq!(
+            rt2.next_hop_ip,
+            Ipv4Addr::new(10, 0, 2, 1),
+            "198.51.2.0/24 matched `only-two` (origin incomplete), so R2 (EGP) must beat R1"
+        );
+    }
+}
+
+/// Review R2 (P0-11 & §4-D): Honest negative tests proving ZERO `COMPAT_ALLOW_LEGACY_*` backdoors
+/// remain — tested on clean standalone topologies where NO device configures the missing prerequisite:
+/// 1. L3VPN with ZERO BGP configured -> 0 L3VPN routes;
+/// 2. L3VPN with plain iBGP (no `family` configured at all, or peer NOT established) -> 0 L3VPN routes;
+/// 3. LDP with ZERO `family mpls` configured anywhere -> 0 LDP routes & 0 LFIB;
+/// 4. IS-IS with ZERO `family iso` configured anywhere -> 0 IS-IS adjacencies & 0 IS-IS routes.
+#[test]
+fn test_r2_p0_11_no_legacy_compat_backdoors_for_l3vpn_ldp_and_isis() {
+    // 1 & 2. L3VPN fails with (a) no BGP at all, (b) plain iBGP without `family inet-vpn`,
+    //        and (c) unestablished MP-BGP peer (missing `local-address`), then succeeds once authentic!
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let pe1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let pc1 = topo.add_device(DeviceKind::Pc, [-100.0, 0.0]);
+        let pc2 = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
+        let _ = topo.connect(pc1, "eth0", pe1, "ge-0/0/0");
+        let _ = topo.connect(pe1, "ge-0/0/1", pe2, "ge-0/0/1");
+        let _ = topo.connect(pe2, "ge-0/0/0", pc2, "eth0");
+
+        // (a) NO BGP anywhere on either PE
+        for (pe, lo, core_ip, ce_ip, rd) in [
+            (pe1, "10.255.0.1", "10.0.12.1/30", "172.16.1.1/24", "65000:1"),
+            (pe2, "10.255.0.2", "10.0.12.2/30", "172.16.2.1/24", "65000:2"),
+        ] {
+            cfg_commit(
+                &mut topo,
+                &mut engine,
+                pe,
+                &[
+                    &format!("set interfaces lo0 unit 0 family inet address {lo}/32"),
+                    &format!("set interfaces ge-0/0/0 unit 0 family inet address {ce_ip}"),
+                    &format!("set interfaces ge-0/0/1 unit 0 family inet address {core_ip}"),
+                    "set interfaces ge-0/0/1 unit 0 family mpls",
+                    "set protocols ospf area 0 interface ge-0/0/1",
+                    "set protocols ospf area 0 interface lo0 passive",
+                    "set protocols mpls interface ge-0/0/1",
+                    "set protocols ldp interface ge-0/0/1",
+                    "set routing-instances CUST instance-type vrf",
+                    "set routing-instances CUST interface ge-0/0/0",
+                    &format!("set routing-instances CUST route-distinguisher {rd}"),
+                    "set routing-instances CUST vrf-target target:65000:1",
+                ],
+            );
+        }
+        recompute_control_plane(&mut topo);
+        assert!(
+            topo.devices[&pe1]
+                .dynamic_routes
+                .iter()
+                .all(|r| r.protocol != RoutingProtocol::L3Vpn),
+            "L3VPN MUST fail when neither PE has BGP configured (no legacy backdoor)"
+        );
+
+        // (b) Add plain iBGP WITHOUT `family` at all (default inet-unicast only, no `inet-vpn`)
+        for (pe, lo, peer_lo) in [
+            (pe1, "10.255.0.1", "10.255.0.2"),
+            (pe2, "10.255.0.2", "10.255.0.1"),
+        ] {
+            cfg_commit(
+                &mut topo,
+                &mut engine,
+                pe,
+                &[
+                    "set routing-options autonomous-system 65000",
+                    "set protocols bgp group IBGP type internal",
+                    &format!("set protocols bgp group IBGP local-address {lo}"),
+                    &format!("set protocols bgp group IBGP neighbor {peer_lo}"),
+                ],
+            );
+        }
+        recompute_control_plane(&mut topo);
+        assert!(
+            topo.devices[&pe1].bgp_peers.iter().any(|p| p.established),
+            "Plain iBGP session is established"
+        );
+        assert!(
+            topo.devices[&pe1]
+                .dynamic_routes
+                .iter()
+                .all(|r| r.protocol != RoutingProtocol::L3Vpn),
+            "Plain iBGP without `family inet-vpn` MUST NOT exchange L3VPN routes"
+        );
+
+        // (c) Add `family inet-vpn unicast`, but break BGP establishment (remove `local-address` on PE2)
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe1,
+            &["set protocols bgp group IBGP family inet-vpn unicast"],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe2,
+            &[
+                "set protocols bgp group IBGP family inet-vpn unicast",
+                "delete protocols bgp group IBGP local-address",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+        assert!(
+            topo.devices[&pe1].bgp_peers.iter().all(|p| !p.established),
+            "MP-BGP session must be unestablished without peer local-address"
+        );
+        assert!(
+            topo.devices[&pe1]
+                .dynamic_routes
+                .iter()
+                .all(|r| r.protocol != RoutingProtocol::L3Vpn),
+            "Unestablished MP-BGP peer MUST NOT exchange L3VPN routes"
+        );
+
+        // (d) Restore `local-address` on PE2 -> MP-BGP establishes and L3VPN routes appear!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe2,
+            &["set protocols bgp group IBGP local-address 10.255.0.2"],
+        );
+        recompute_control_plane(&mut topo);
+        assert!(
+            topo.devices[&pe1].dynamic_routes.iter().any(|r| {
+                r.protocol == RoutingProtocol::L3Vpn
+                    && r.vrf.as_deref() == Some("CUST")
+                    && r.prefix == "172.16.2.0/24".parse().unwrap()
+            }),
+            "Authentic established MP-BGP family inet-vpn must install L3VPN routes"
+        );
+    }
+
+    // 3. LDP fails when NO router in the topology configures `family mpls`
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let _ = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0");
+        for (r, lo, ip) in [
+            (r1, "10.255.0.1/32", "10.0.12.1/30"),
+            (r2, "10.255.0.2/32", "10.0.12.2/30"),
+        ] {
+            cfg_commit(
+                &mut topo,
+                &mut engine,
+                r,
+                &[
+                    &format!("set interfaces lo0 unit 0 family inet address {lo}"),
+                    &format!("set interfaces ge-0/0/0 unit 0 family inet address {ip}"),
+                    "set protocols ospf area 0 interface ge-0/0/0",
+                    "set protocols ospf area 0 interface lo0 passive",
+                    "set protocols mpls interface ge-0/0/0",
+                    "set protocols ldp interface ge-0/0/0",
+                ],
+            );
+        }
+        recompute_control_plane(&mut topo);
+        assert!(
+            topo.devices[&r1]
+                .dynamic_routes
+                .iter()
+                .all(|r| r.protocol != RoutingProtocol::Ldp),
+            "LDP MUST NOT form LSPs when NO interface configures `family mpls`"
+        );
+        assert!(topo.devices[&r1].mpls_lfib.is_empty());
+    }
+
+    // 4. IS-IS fails when NO router in the topology configures `family iso`
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let _ = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0");
+        for (r, lo, ip) in [
+            (r1, "10.255.0.1/32", "10.0.12.1/30"),
+            (r2, "10.255.0.2/32", "10.0.12.2/30"),
+        ] {
+            cfg_commit(
+                &mut topo,
+                &mut engine,
+                r,
+                &[
+                    &format!("set interfaces lo0 unit 0 family inet address {lo}"),
+                    &format!("set interfaces ge-0/0/0 unit 0 family inet address {ip}"),
+                    "set protocols isis interface ge-0/0/0",
+                    "set protocols isis interface lo0 passive",
+                ],
+            );
+        }
+        recompute_control_plane(&mut topo);
+        assert!(
+            topo.devices[&r1].isis_adjacencies.is_empty(),
+            "IS-IS MUST NOT form adjacencies when NO router configures `family iso`"
+        );
+        assert!(
+            topo.devices[&r1]
+                .dynamic_routes
+                .iter()
+                .all(|r| r.protocol != RoutingProtocol::Isis),
+            "IS-IS MUST NOT install routes without `family iso`"
         );
     }
 }

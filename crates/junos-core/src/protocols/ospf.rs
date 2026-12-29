@@ -390,52 +390,6 @@ fn parse_ospf_cfg(dev: &Device, vrf: Option<&str>) -> Option<OspfDeviceCfg> {
     })
 }
 
-/// Inspects expanded Junos policy configuration to determine whether the matched
-/// export policy specifies `then external type 1` (E1) vs default `type 2` (E2).
-fn policy_external_is_type1(dev: &Device, policy_name: &str) -> bool {
-    let Some(active) = expanded_active(dev) else {
-        return false;
-    };
-    let Some(stmt) = active
-        .get_path(&[
-            "policy-options".into(),
-            "policy-statement".into(),
-            policy_name.into(),
-        ])
-        .filter(|n| n.active)
-    else {
-        return false;
-    };
-
-    let check_then = |node: &ConfigNode| -> Option<bool> {
-        let then = node.children.get("then").filter(|n| n.active)?;
-        if let Some(ext) = then.children.get("external").filter(|n| n.active) {
-            if let Some(t) = ext.children.get("type").filter(|n| n.active) {
-                if let Some(k) = first_active_key(t) {
-                    return Some(k == "1");
-                }
-            }
-        }
-        if let Some(mt) = then.children.get("metric-type").filter(|n| n.active) {
-            if let Some(k) = first_active_key(mt) {
-                return Some(k == "1");
-            }
-        }
-        None
-    };
-
-    if let Some(troot) = stmt.children.get("term").filter(|n| n.active) {
-        for (_, tnode) in troot.ordered_children() {
-            if tnode.active {
-                if let Some(is_e1) = check_then(tnode) {
-                    return is_e1;
-                }
-            }
-        }
-    }
-    check_then(stmt).unwrap_or(false)
-}
-
 type OspfNode = (DeviceId, Option<String>);
 type OspfEdge = (String, OspfNode, Ipv4Addr, String, u32);
 
@@ -616,7 +570,10 @@ pub fn recompute_ospf(topo: &mut Topology) {
                 if uiface.routing_instance.as_deref() != u_vrf.as_deref() {
                     continue;
                 }
-                if !udev.security.allows_host_inbound_protocol(local_if, "ospf") {
+                if !udev
+                    .security
+                    .allows_host_inbound_protocol_for_kind(udev.kind, local_if, "ospf")
+                {
                     continue;
                 }
                 let u_mtu = effective_interface_mtu(udev, local_if);
@@ -635,7 +592,10 @@ pub fn recompute_ospf(topo: &mut Topology) {
                     if ucfg.router_id == vcfg.router_id {
                         continue;
                     }
-                    if !vdev.security.allows_host_inbound_protocol(&v_if, "ospf") {
+                    if !vdev
+                        .security
+                        .allows_host_inbound_protocol_for_kind(vdev.kind, &v_if, "ospf")
+                    {
                         continue;
                     }
                     let Some(vacfg) = vcfg.areas.get(area) else {
@@ -1145,7 +1105,7 @@ pub fn recompute_ospf(topo: &mut Topology) {
                     }
                     let mut accepted = false;
                     let mut pol_metric: Option<u32> = None;
-                    let mut is_type1 = false;
+                    let mut external_type: Option<u8> = None;
                     for pol in &dest_cfg.export_policies {
                         let ev = evaluate_export_policy_with_if(
                             &dest_pol_opts,
@@ -1159,8 +1119,8 @@ pub fn recompute_ospf(topo: &mut Topology) {
                                 if ev.metric.is_some() {
                                     pol_metric = ev.metric;
                                 }
-                                if policy_external_is_type1(dest_dev, pol) {
-                                    is_type1 = true;
+                                if ev.external_type.is_some() {
+                                    external_type = ev.external_type;
                                 }
                                 accepted = true;
                                 break;
@@ -1173,14 +1133,15 @@ pub fn recompute_ospf(topo: &mut Topology) {
                                 if ev.metric.is_some() {
                                     pol_metric = ev.metric;
                                 }
-                                if policy_external_is_type1(dest_dev, pol) {
-                                    is_type1 = true;
+                                if ev.external_type.is_some() {
+                                    external_type = ev.external_type;
                                 }
                             }
                         }
                     }
                     if accepted {
                         let ext_seed = pol_metric.unwrap_or(0);
+                        let is_type1 = external_type == Some(1);
                         if is_type1 {
                             // E1: total cost = internal path to ASBR + external seed metric
                             let e1_metric = total_cost.saturating_add(ext_seed);

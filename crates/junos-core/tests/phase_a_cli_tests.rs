@@ -844,7 +844,7 @@ fn test_phase_b_show_firewall_lldp_lacp_ldp_mpls_ospf_fidelity() {
     let (_, lldp_after) = op(&mut topo, &mut engine, r1, "show lldp neighbors");
     assert!(lldp_after.trim().is_empty(), "cleared LLDP neighbors must not resurrect:\n{lldp_after}");
 
-    // 3. `show lacp` reports unconfigured LACP accurately vs configured `lacp active`
+    // 3. `show lacp` reports unconfigured LACP, unpaired active LACP, and peer-negotiated LACP accurately
     let (_, lacp_no) = op(&mut topo, &mut engine, r1, "show lacp interfaces");
     assert!(
         lacp_no.contains("Detached (LACP not configured)") && !lacp_no.contains("Collecting distributing"),
@@ -855,6 +855,22 @@ fn test_phase_b_show_firewall_lldp_lacp_ldp_mpls_ospf_fidelity() {
         &mut engine,
         r1,
         &["set interfaces ae0 aggregated-ether-options lacp active"],
+    );
+    let (_, lacp_unpaired) = op(&mut topo, &mut engine, r1, "show lacp interfaces");
+    assert!(
+        lacp_unpaired.contains("Detached (no LACP peer)")
+            && !lacp_unpaired.contains("Collecting distributing"),
+        "must not fake Collecting distributing when peer has no LACP:\n{lacp_unpaired}"
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set chassis aggregated-devices ethernet device-count 1",
+            "set interfaces ge-0/0/1 ether-options 802.3ad ae0",
+            "set interfaces ae0 aggregated-ether-options lacp passive",
+        ],
     );
     let (_, lacp_yes) = op(&mut topo, &mut engine, r1, "show lacp interfaces");
     assert!(lacp_yes.contains("Collecting distributing"), "{lacp_yes}");
@@ -886,9 +902,18 @@ fn test_phase_c_jncia_cli_commands_and_pipes() {
     assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "configure").is_error);
     assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "edit interfaces ge-0/0/0 unit 0").is_error);
 
-    // `top <cmd>` executes from top level
+    // `top <cmd>` executes from top level while preserving the caller's edit hierarchy!
     let top_set = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top set system host-name JNCIA-R1");
     assert!(!top_set.is_error, "{}", top_set.text);
+    assert_eq!(
+        sess.edit_banner().as_deref(),
+        Some("[edit interfaces ge-0/0/0 unit 0]"),
+        "top set ... must restore previous edit_path per real Junos OS"
+    );
+    let top_show = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top show system");
+    assert!(!top_show.is_error && top_show.text.contains("JNCIA-R1"), "{}", top_show.text);
+    assert_eq!(sess.edit_banner().as_deref(), Some("[edit interfaces ge-0/0/0 unit 0]"));
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top").is_error);
     assert_eq!(sess.edit_banner().as_deref(), Some("[edit]"));
 
     // `wildcard range set` & `wildcard range delete`
@@ -988,4 +1013,784 @@ fn test_phase_c_jncia_cli_commands_and_pipes() {
     assert!(!halt.is_error && halt.text.contains("halted"), "{}", halt.text);
     let zero = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "request system zeroize");
     assert!(!zero.is_error && zero.text.contains("zeroized"), "{}", zero.text);
+}
+
+// =========================================================================
+// 11. Review R2 Regressions: Cache clears, Shorthand filter, Container apply-groups,
+//     Inheritance comments, ELS PoE, Schema coverage, Load update relative,
+//     scan_flags ambiguity, STP detect, Top restore, Interactive Pager, LDP/IS-IS/LACP
+// =========================================================================
+
+#[test]
+fn test_r2_p0_4_p0_12_clear_and_lifecycle_flush_all_caches() {
+    use junos_core::model::{ArpEntry, MacAddr};
+    use std::net::Ipv6Addr;
+
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let ip1 = Ipv4Addr::new(10, 0, 0, 2);
+    let ip2 = Ipv4Addr::new(10, 0, 1, 2);
+    let ip6: Ipv6Addr = "2001:db8::2".parse().unwrap();
+    let mac = MacAddr([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
+    let nat_key = (ip1, ip2, 6u8, 12345u16, 443u16);
+
+    let seed_all = |topo: &mut Topology| {
+        let dev = topo.devices.get_mut(&srx).unwrap();
+        dev.arp_table.insert(
+            ip1,
+            ArpEntry {
+                ip: ip1,
+                mac,
+                interface: "ge-0/0/0".into(),
+            },
+        );
+        dev.arp_table.insert(
+            ip2,
+            ArpEntry {
+                ip: ip2,
+                mac,
+                interface: "ge-0/0/1".into(),
+            },
+        );
+        dev.arp_cache_by_if.insert(("ge-0/0/0".into(), ip1), mac);
+        dev.arp_cache_by_if.insert(("ge-0/0/1".into(), ip2), mac);
+        dev.ndp_table.insert(ip6, mac);
+        dev.ndp_cache_by_if.insert(("ge-0/0/0".into(), ip6), mac);
+        dev.nat_sessions.insert(nat_key, Ipv4Addr::new(203, 0, 113, 1));
+        dev.nat_port_map.insert(nat_key, 40001);
+        dev.security.flow_sessions.push(SecurityFlowSession {
+            id: 1,
+            in_if: "ge-0/0/0.0".into(),
+            out_if: "ge-0/0/1.0".into(),
+            from_zone: "trust".into(),
+            to_zone: "untrust".into(),
+            src_ip: ip1,
+            dst_ip: ip2,
+            src_port: 12345,
+            dst_port: 443,
+            nat_src_ip: Some(Ipv4Addr::new(203, 0, 113, 1)),
+            nat_src_port: Some(40001),
+            nat_dst_ip: None,
+            nat_dst_port: None,
+            protocol: 6,
+            policy_name: "p1".into(),
+            policy_index: 1,
+            packets: 2,
+            bytes: 128,
+            timeout: 1800,
+            is_ipv6: false,
+            src_ipv6: None,
+            dst_ipv6: None,
+            log_session_close: false,
+        });
+    };
+
+    // 1. `clear arp interface ge-0/0/0` clears ONLY ge-0/0/0 in both arp_table & arp_cache_by_if
+    seed_all(&mut topo);
+    assert!(!op(&mut topo, &mut engine, srx, "clear arp interface ge-0/0/0").0);
+    assert!(!topo.devices[&srx].arp_cache_by_if.contains_key(&("ge-0/0/0".into(), ip1)));
+    assert!(topo.devices[&srx].arp_cache_by_if.contains_key(&("ge-0/0/1".into(), ip2)));
+
+    // 2. `clear arp` & `clear ipv6 neighbors` flush both legacy & per-interface caches
+    assert!(!op(&mut topo, &mut engine, srx, "clear arp").0);
+    assert!(topo.devices[&srx].arp_table.is_empty());
+    assert!(topo.devices[&srx].arp_cache_by_if.is_empty());
+    assert!(!op(&mut topo, &mut engine, srx, "clear ipv6 neighbors").0);
+    assert!(topo.devices[&srx].ndp_table.is_empty());
+    assert!(topo.devices[&srx].ndp_cache_by_if.is_empty());
+
+    // 3. `clear security flow session` clears flow_sessions + nat_sessions + nat_port_map
+    seed_all(&mut topo);
+    assert!(!op(&mut topo, &mut engine, srx, "clear security flow session").0);
+    assert!(topo.devices[&srx].security.flow_sessions.is_empty());
+    assert!(topo.devices[&srx].nat_sessions.is_empty());
+    assert!(topo.devices[&srx].nat_port_map.is_empty());
+
+    // 4. `clear security nat source` & `clear security nat all` clear nat_sessions + nat_port_map
+    seed_all(&mut topo);
+    assert!(!op(&mut topo, &mut engine, srx, "clear security nat source").0);
+    assert!(topo.devices[&srx].nat_sessions.is_empty());
+    assert!(topo.devices[&srx].nat_port_map.is_empty());
+
+    seed_all(&mut topo);
+    assert!(!op(&mut topo, &mut engine, srx, "clear security nat all").0);
+    assert!(topo.devices[&srx].nat_sessions.is_empty());
+    assert!(topo.devices[&srx].nat_port_map.is_empty());
+
+    // 5. `restart all`, `request system halt`, `request system reboot`, `request system zeroize` flush ALL caches
+    for cmd in [
+        "restart all",
+        "request system halt",
+        "request system reboot",
+        "request system zeroize",
+    ] {
+        seed_all(&mut topo);
+        let (is_err, txt) = op(&mut topo, &mut engine, srx, cmd);
+        assert!(!is_err, "'{cmd}' failed: {txt}");
+        let dev = &topo.devices[&srx];
+        assert!(dev.arp_table.is_empty(), "{cmd}: arp_table not cleared");
+        assert!(dev.arp_cache_by_if.is_empty(), "{cmd}: arp_cache_by_if not cleared");
+        assert!(dev.ndp_table.is_empty(), "{cmd}: ndp_table not cleared");
+        assert!(dev.ndp_cache_by_if.is_empty(), "{cmd}: ndp_cache_by_if not cleared");
+        assert!(dev.nat_sessions.is_empty(), "{cmd}: nat_sessions not cleared");
+        assert!(dev.nat_port_map.is_empty(), "{cmd}: nat_port_map not cleared");
+    }
+}
+
+#[test]
+fn test_r2_p0_7_p0_17_shorthand_filter_apply_groups_inheritance_comments_and_els_poe() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let sw_els = topo.add_device_with_mode(DeviceKind::L3Switch, SwitchOsMode::Els, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [200.0, 0.0]);
+
+    // 1. Shorthand `set firewall filter <F>` binds cleanly to `family inet filter input` and passes commit
+    // 2. Container-level `set interfaces apply-groups G` passes commit (skips `apply-groups` meta keys)
+    // 3. `show | display inheritance` emits `## inherited from group '<name>'` comments
+    // 4. `show lldp detail` and `show system services` honor group-inherited config via `effective_active_config`
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set firewall filter SHORT-V4 term allow-all then accept",
+            "set groups IF-MTU interfaces <ge-*> mtu 1600",
+            "set groups SYS-BASE system services netconf",
+            "set groups SYS-BASE protocols lldp advertisement-interval 45",
+            "set groups SYS-BASE protocols ospf area 0.0.0.0 interface lo0.0 passive",
+            "set interfaces apply-groups IF-MTU",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30",
+            "set interfaces ge-0/0/0 unit 0 family inet filter input SHORT-V4",
+            "set apply-groups SYS-BASE",
+        ],
+    );
+    assert_eq!(topo.devices[&r1].interfaces["ge-0/0/0"].mtu, Some(1600));
+    assert_eq!(
+        topo.devices[&r1].interfaces["ge-0/0/0"].filter_input.as_deref(),
+        Some("SHORT-V4")
+    );
+
+    let (inh_err, inh_txt) = op(&mut topo, &mut engine, r1, "show configuration | display inheritance");
+    assert!(!inh_err, "{inh_txt}");
+    assert!(
+        inh_txt.contains("## inherited from group 'IF-MTU'")
+            && inh_txt.contains("## inherited from group 'SYS-BASE'"),
+        "display inheritance must emit group provenance comments:\n{inh_txt}"
+    );
+    // Inherited-only subtree path works under `show configuration <path> | display inheritance`
+    let (inh_ospf_err, inh_ospf_txt) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "show configuration protocols ospf | display inheritance",
+    );
+    assert!(
+        !inh_ospf_err && inh_ospf_txt.contains("## inherited from group 'SYS-BASE'"),
+        "inherited subtree display inheritance failed:\n{inh_ospf_txt}"
+    );
+
+    let (_, lldp_det) = op(&mut topo, &mut engine, r1, "show lldp detail");
+    assert!(
+        lldp_det.contains("45 seconds"),
+        "show lldp detail must read effective_active_config:\n{lldp_det}"
+    );
+    let (_, sys_svc) = op(&mut topo, &mut engine, r1, "show system services");
+    assert!(
+        sys_svc.contains("netconf"),
+        "show system services must read effective_active_config:\n{sys_svc}"
+    );
+
+    // 5. ELS switch allows `[edit poe]` & `show poe`, and per-interface PoE overrides `all disable`!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw_els,
+        &[
+            "set poe interface all disable",
+            "set poe interface ge-0/0/0",
+        ],
+    );
+    assert!(
+        !topo.devices[&sw_els].interfaces["ge-0/0/0"].poe_disabled,
+        "explicit `set poe interface ge-0/0/0` must override `all disable`"
+    );
+    assert!(
+        topo.devices[&sw_els].interfaces["ge-0/0/1"].poe_disabled,
+        "other ports must remain disabled under `all disable`"
+    );
+    let (poe_err, poe_out) = op(&mut topo, &mut engine, sw_els, "show poe interface");
+    assert!(
+        !poe_err && poe_out.contains("ge-0/0/0") && poe_out.contains("Enabled") && poe_out.contains("Disabled"),
+        "ELS show poe interface must succeed:\n{poe_out}"
+    );
+
+    // Router & SRX still reject `[edit poe]`
+    for dev in [r1, srx] {
+        let mut s = CliSession::default();
+        execute_cli_line(&mut topo, &mut engine, dev, &mut s, "configure");
+        execute_cli_line(&mut topo, &mut engine, dev, &mut s, "set poe interface all disable");
+        let c = execute_cli_line(&mut topo, &mut engine, dev, &mut s, "commit");
+        assert!(c.is_error, "Router/SRX must reject poe at commit");
+    }
+}
+
+#[test]
+fn test_r2_p0_16_schema_fixes_mixed_abbrev_wildcard_copy_rename_and_block_load() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let sw = topo.add_device_with_mode(DeviceKind::L2Switch, SwitchOsMode::Els, [100.0, 0.0]);
+
+    // 1. ALL previously rejected legit Junos `set` commands must now succeed & commit cleanly
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set routing-options autonomous-system 65000",
+            "set protocols mpls label-switched-path LSP1 to 10.255.0.2",
+            "set protocols mpls path P1 10.0.0.2 strict",
+            "set protocols ldp interface ge-0/0/0.0 disable",
+            "set protocols mpls interface ge-0/0/0.0 disable",
+            "set security ipsec vpn VPN1 ike proxy-identity local 10.1.0.0/24",
+            "set security ipsec vpn VPN1 ike proxy-identity remote 10.2.0.0/24",
+            "set security ipsec vpn VPN1 ike proxy-identity service any",
+            "set protocols bgp group EXT local-as 65001 private",
+            "set protocols bgp group EXT local-as 65001 no-prepend-global-as",
+            "set protocols bgp group EXT local-as 65001 loops 2",
+            "set protocols bgp group EXT disable",
+            "set protocols bgp group EXT family inet6 unicast",
+            "set protocols bgp group EXT neighbor 10.0.0.2 multihop ttl 3",
+            "set protocols bgp group EXT neighbor 10.0.0.2 local-as 65002 private",
+            "set protocols bgp group EXT neighbor 10.0.0.2 family inet6 unicast",
+            "set protocols bgp group EXT neighbor 10.0.0.2 disable",
+            "set protocols isis level 1 wide-metrics-only",
+            "set protocols isis interface ge-0/0/0.0 point-to-point",
+            "set security flow tcp-mss all-tcp mss 1350",
+            "set policy-options policy-statement P-ORIG term t1 then origin igp",
+            "set firewall family inet6 filter F6-MULTI term t1 from icmp-type [ echo-request echo-reply ]",
+            "set firewall family inet6 filter F6-MULTI term t1 then accept",
+        ],
+    );
+    let f6_node = effective_active_config(&topo.devices[&srx]);
+    let icmp_types = f6_node
+        .get_path(&[
+            "firewall".into(),
+            "family".into(),
+            "inet6".into(),
+            "filter".into(),
+            "F6-MULTI".into(),
+            "term".into(),
+            "t1".into(),
+            "from".into(),
+            "icmp-type".into(),
+        ])
+        .expect("icmp-type node must exist");
+    assert!(
+        icmp_types.children.contains_key("echo-request")
+            && icmp_types.children.contains_key("echo-reply"),
+        "firewall `from icmp-type [ ... ]` must preserve multiple values"
+    );
+
+    // 2. Mixed literal + dynamic placeholder expands unambiguous keyword abbreviations
+    let mut sess = CliSession::default();
+    execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "configure");
+    assert!(
+        !execute_cli_line(
+            &mut topo,
+            &mut engine,
+            srx,
+            &mut sess,
+            "set protocols ldp transport-address rou"
+        )
+        .is_error
+    );
+    let sh_ldp = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "show protocols ldp");
+    assert!(
+        sh_ldp.text.contains("transport-address router-id;"),
+        "expected 'rou' -> 'router-id' expansion beside <ip-address>:\n{}",
+        sh_ldp.text
+    );
+    assert!(
+        !execute_cli_line(
+            &mut topo,
+            &mut engine,
+            srx,
+            &mut sess,
+            "set firewall family inet filter MIX term t1 from icmp-type echo-req"
+        )
+        .is_error
+    );
+    let sh_fw = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "show firewall");
+    assert!(
+        sh_fw.text.contains("icmp-type echo-request;"),
+        "expected 'echo-req' -> 'echo-request' expansion beside <type>:\n{}",
+        sh_fw.text
+    );
+
+    // 3. `wildcard delete`, `copy`/`rename` target paths, and hierarchical block `load` validate schema
+    assert!(
+        execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "wildcard delete bogus-root *").is_error,
+        "wildcard delete must reject invalid root hierarchy"
+    );
+    assert!(
+        !execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "set interfaces ge-0/0/0 description SRC").is_error
+    );
+    assert!(
+        execute_cli_line(
+            &mut topo,
+            &mut engine,
+            srx,
+            &mut sess,
+            "copy interfaces ge-0/0/0 description to bogus-leaf"
+        )
+        .is_error,
+        "copy must reject invalid destination schema keyword"
+    );
+    assert!(
+        execute_cli_line(
+            &mut topo,
+            &mut engine,
+            srx,
+            &mut sess,
+            "rename interfaces ge-0/0/0 description to bogus-leaf"
+        )
+        .is_error,
+        "rename must reject invalid destination schema keyword"
+    );
+
+    assert!(
+        !execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "load merge terminal").is_error
+    );
+    let bad_load = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        srx,
+        &mut sess,
+        "system {\n    hst-name TYPO-BOX;\n}\n^D",
+    );
+    assert!(bad_load.is_error, "hierarchical block load must reject unknown keyword 'hst-name'");
+
+    assert!(
+        !execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "load merge terminal").is_error
+    );
+    let ok_load = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        srx,
+        &mut sess,
+        "system {\n    host-n CANON-BOX;\n}\n^D",
+    );
+    assert!(!ok_load.is_error, "valid abbreviated block load failed: {}", ok_load.text);
+    let sh_sys = execute_cli_line(&mut topo, &mut engine, srx, &mut sess, "show system");
+    assert!(sh_sys.text.contains("host-name CANON-BOX;"), "{}", sh_sys.text);
+
+    // 4. `wildcard range` with Junos `[ ... ]` value list must NOT fail with `unclosed '['`
+    let mut sw_sess = CliSession::default();
+    execute_cli_line(&mut topo, &mut engine, sw, &mut sw_sess, "configure");
+    execute_cli_line(&mut topo, &mut engine, sw, &mut sw_sess, "set vlans V10 vlan-id 10");
+    execute_cli_line(&mut topo, &mut engine, sw, &mut sw_sess, "set vlans V20 vlan-id 20");
+    let wr = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        sw,
+        &mut sw_sess,
+        "wildcard range set interfaces ge-0/0/[0-1] unit 0 family ethernet-switching vlan members [ V10 V20 ]",
+    );
+    assert!(!wr.is_error, "wildcard range with [ V10 V20 ] failed: {}", wr.text);
+    let sh_sw = execute_cli_line(&mut topo, &mut engine, sw, &mut sw_sess, "show interfaces");
+    assert!(
+        sh_sw.text.contains("ge-0/0/0")
+            && sh_sw.text.contains("ge-0/0/1")
+            && sh_sw.text.contains("V10")
+            && sh_sw.text.contains("V20"),
+        "{}",
+        sh_sw.text
+    );
+}
+
+#[test]
+fn test_r2_load_update_relative_preserves_siblings() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let mut sess = CliSession::default();
+
+    execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "configure");
+    for c in [
+        "set system host-name KEEP-HOST",
+        "set interfaces ge-0/0/0 description KEEP-IF0",
+        "set interfaces ge-0/0/1 description OLD-IF1",
+        "set interfaces ge-0/0/1 mtu 1600",
+    ] {
+        assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, c).is_error);
+    }
+
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "edit interfaces ge-0/0/1").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "load update relative terminal").is_error);
+    let upd = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        r1,
+        &mut sess,
+        "description NEW-IF1;\n^D",
+    );
+    assert!(!upd.is_error, "load update relative failed: {}", upd.text);
+
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top").is_error);
+    let sh = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show");
+    assert!(sh.text.contains("host-name KEEP-HOST"), "load update relative wiped system:\n{}", sh.text);
+    assert!(sh.text.contains("KEEP-IF0"), "load update relative wiped sibling ge-0/0/0:\n{}", sh.text);
+    assert!(
+        sh.text.contains("NEW-IF1") && !sh.text.contains("OLD-IF1") && !sh.text.contains("1600"),
+        "load update relative must replace only the subtree under edit_path:\n{}",
+        sh.text
+    );
+
+    // Auditor R2 regression (#127 #5): interactive `load update relative terminal` with `set`-format lines
+    // must ALSO replace ONLY `edit_path` (wiping old leaves inside `edit_path` while preserving outside config)
+    // and reject altering protected statements!
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set interfaces ge-0/0/1 mtu 1700").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "edit interfaces ge-0/0/1").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "load update relative terminal").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set description SET-UPDATED").is_error);
+    let set_upd = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "^D");
+    assert!(!set_upd.is_error, "interactive set-format load update relative failed: {}", set_upd.text);
+
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top").is_error);
+    let sh2 = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show");
+    assert!(sh2.text.contains("KEEP-HOST") && sh2.text.contains("KEEP-IF0"), "siblings wiped:\n{}", sh2.text);
+    assert!(
+        sh2.text.contains("SET-UPDATED") && !sh2.text.contains("NEW-IF1") && !sh2.text.contains("1700"),
+        "set-format load update relative must replace old leaves under edit_path:\n{}",
+        sh2.text
+    );
+
+    // Multi-line paste path (`execute_cli_line` with embedded `\n^D`) must ALSO buffer `loading_update` set lines!
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set interfaces ge-0/0/1 mtu 1750").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "edit interfaces ge-0/0/1").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "load update relative terminal").is_error);
+    let paste_upd = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        r1,
+        &mut sess,
+        "set description PASTE-IF1\n^D",
+    );
+    assert!(!paste_upd.is_error, "multi-line paste set-format load update relative failed: {}", paste_upd.text);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top").is_error);
+    let sh_paste = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show");
+    assert!(
+        sh_paste.text.contains("KEEP-HOST") && sh_paste.text.contains("KEEP-IF0"),
+        "multi-line paste load update relative wiped siblings:\n{}",
+        sh_paste.text
+    );
+    assert!(
+        sh_paste.text.contains("PASTE-IF1") && !sh_paste.text.contains("SET-UPDATED") && !sh_paste.text.contains("1750"),
+        "multi-line paste set-format load update relative must keep PASTE-IF1 and drop old leaves:\n{}",
+        sh_paste.text
+    );
+
+    // Protected leaf under edit_path must block interactive set-format `load update relative terminal`
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "protect interfaces ge-0/0/1 description").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "edit interfaces ge-0/0/1").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "load update relative terminal").is_error);
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set mtu 1800").is_error);
+    let prot_err = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "^D");
+    assert!(
+        prot_err.is_error && prot_err.text.contains("protected"),
+        "protected subtree must reject set-format load update relative: {}",
+        prot_err.text
+    );
+    let sh3 = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top show");
+    assert!(
+        sh3.text.contains("PASTE-IF1") && !sh3.text.contains("1800"),
+        "rejected protected load update must leave candidate untouched:\n{}",
+        sh3.text
+    );
+}
+
+#[test]
+fn test_r2_p0_19_ambiguous_scan_flags_and_nat_static_summary() {
+    let mut topo = Topology::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let op_sess = CliSession::default();
+
+    // `show route t ?` must list `table` and `terse` (not silently pick `table`!)
+    let route_t = help_keys(&topo, srx, &op_sess, "show route t ");
+    assert_eq!(
+        route_t,
+        vec!["table".to_string(), "terse".to_string()],
+        "show route t ? must report ambiguous table/terse: {route_t:?}"
+    );
+
+    // `ping 10.0.0.1 s ?` must list `size` and `source`
+    let ping_s = help_keys(&topo, srx, &op_sess, "ping 10.0.0.1 s ");
+    assert_eq!(
+        ping_s,
+        vec!["size".to_string(), "source".to_string()],
+        "ping <host> s ? must report ambiguous size/source: {ping_s:?}"
+    );
+
+    // `show security nat static ?` must list both `rule` and `summary`
+    let nat_st = help_keys(&topo, srx, &op_sess, "show security nat static ");
+    assert!(
+        nat_st.contains(&"rule".to_string()) && nat_st.contains(&"summary".to_string()),
+        "show security nat static ? must include summary: {nat_st:?}"
+    );
+}
+
+#[test]
+fn test_r2_p0_20_stp_rstp_disable_does_not_hide_mstp_or_vstp() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let sw1 = topo.add_device_with_mode(DeviceKind::L2Switch, SwitchOsMode::Els, [0.0, 0.0]);
+    let sw2 = topo.add_device_with_mode(DeviceKind::L2Switch, SwitchOsMode::Els, [100.0, 0.0]);
+    topo.connect(sw1, "ge-0/0/0", sw2, "ge-0/0/0").unwrap();
+
+    // 1. `rstp disable` + active `mstp` -> show spanning-tree MUST report MSTP (NOT disabled)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw1,
+        &[
+            "set protocols rstp disable",
+            "set protocols mstp configuration-name CORP",
+            "set protocols mstp bridge-priority 8k",
+        ],
+    );
+    let (_, br_mstp) = op(&mut topo, &mut engine, sw1, "show spanning-tree bridge");
+    assert!(
+        br_mstp.contains("Enabled protocol                    : MSTP") && br_mstp.contains("8192"),
+        "expected active MSTP:\n{br_mstp}"
+    );
+    let (_, if_mstp) = op(&mut topo, &mut engine, sw1, "show spanning-tree interface");
+    assert!(
+        !if_mstp.contains("disabled") && if_mstp.contains("ge-0/0/0.0"),
+        "MSTP interface table must not report disabled:\n{if_mstp}"
+    );
+
+    // 2. `rstp disable` + active `vstp` -> show spanning-tree MUST report VSTP & per-VLAN table
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw1,
+        &[
+            "delete protocols mstp",
+            "set vlans V10 vlan-id 10",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ V10 ]",
+            "set protocols vstp vlan 10 bridge-priority 4k",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw2,
+        &[
+            "set protocols rstp disable",
+            "set vlans V10 vlan-id 10",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ V10 ]",
+            "set protocols vstp vlan 10 bridge-priority 32k",
+        ],
+    );
+    let (_, br_vstp) = op(&mut topo, &mut engine, sw1, "show spanning-tree bridge");
+    assert!(
+        br_vstp.contains("Enabled protocol                    : VSTP") && br_vstp.contains("4096"),
+        "expected active VSTP:\n{br_vstp}"
+    );
+    let (_, if_vstp) = op(&mut topo, &mut engine, sw1, "show spanning-tree interface");
+    assert!(
+        !if_vstp.contains("disabled") && if_vstp.contains("VLAN 10") && if_vstp.contains("ge-0/0/0.0"),
+        "VSTP interface table must show VLAN 10:\n{if_vstp}"
+    );
+}
+
+#[test]
+fn test_r2_phase_c_top_restore_interactive_pager_and_ldp_isis_lacp_show() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+    topo.connect(r1, "ge-0/0/1", r2, "ge-0/0/1").unwrap();
+
+    // 1. Real Junos `top <cmd>` restores edit_path; bare `top`, `top edit`, `top exit` change it
+    let mut sess = CliSession::default();
+    execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "configure");
+    execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "edit interfaces ge-0/0/0 unit 0");
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top set system host-name TOP-R1").is_error);
+    assert_eq!(sess.edit_banner().as_deref(), Some("[edit interfaces ge-0/0/0 unit 0]"));
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top delete system host-name").is_error);
+    assert_eq!(sess.edit_banner().as_deref(), Some("[edit interfaces ge-0/0/0 unit 0]"));
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top edit system").is_error);
+    assert_eq!(sess.edit_banner().as_deref(), Some("[edit system]"));
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top exit").is_error);
+    assert!(sess.edit_banner().is_none(), "top exit must exit configuration mode");
+
+    // Auditor R2 regression (#127 #6): `top commit and-quit` MUST exit to Operational mode (not trap back in config mode!)
+    execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "configure");
+    execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "edit interfaces ge-0/0/0 unit 0");
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top set system host-name TOP-COMMIT-R1").is_error);
+    let cq = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "top commit and-quit");
+    assert!(!cq.is_error, "top commit and-quit failed: {}", cq.text);
+    assert!(
+        sess.edit_banner().is_none(),
+        "top commit and-quit must leave session in Operational mode, got {:?}",
+        sess.edit_banner()
+    );
+    assert_eq!(topo.devices[&r1].name, "TOP-COMMIT-R1");
+
+    // 2. Full interactive multi-page pager traversal (`" "`, `""`, `"f"`, `"q"`, normal command)
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set cli screen-length 3").is_error);
+    let full_text = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show interfaces terse | no-more").text;
+    let expected_lines: Vec<&str> = full_text.lines().collect();
+    assert!(expected_lines.len() > 6, "expected >6 lines for multi-page test, got {}", expected_lines.len());
+
+    let mut collected: Vec<String> = Vec::new();
+    let mut cur = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show interfaces terse");
+    assert!(sess.is_paging(), "pager must be active after page 1");
+    let advance_inputs = [" ", "", "f"];
+    let mut step = 0usize;
+    loop {
+        let mut page_lines: Vec<String> = cur.text.lines().map(String::from).collect();
+        let has_more = page_lines.last().is_some_and(|l| l.starts_with("---(more "));
+        if has_more {
+            page_lines.pop();
+        }
+        collected.extend(page_lines);
+        if !has_more {
+            break;
+        }
+        assert!(sess.is_paging());
+        let inp = advance_inputs[step % advance_inputs.len()];
+        step += 1;
+        cur = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, inp);
+        assert!(!cur.is_error);
+        assert!(step < 20, "pager failed to terminate");
+    }
+    assert!(!sess.is_paging(), "pager must clear after final page");
+    assert_eq!(
+        collected,
+        expected_lines.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        "interactive pager must deliver every line cleanly across pages"
+    );
+
+    // Quit pager via `"q"`
+    let p1 = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show interfaces terse");
+    assert!(p1.text.contains("---(more ") && sess.is_paging());
+    let quit_out = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "q");
+    assert!(!quit_out.is_error && quit_out.text.is_empty() && !sess.is_paging());
+
+    // Normal command clears pager and executes immediately
+    let p2 = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show interfaces terse");
+    assert!(p2.text.contains("---(more ") && sess.is_paging());
+    let normal_out = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show cli | no-more");
+    assert!(
+        !normal_out.is_error && normal_out.text.contains("screen-length set to 3") && !sess.is_paging(),
+        "normal command must interrupt pager and run:\n{}",
+        normal_out.text
+    );
+    execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set cli screen-length 0");
+
+    // 3. `show ldp` works over IS-IS (zero OSPF!) & `show isis` shows real L1/L2 state & `show lacp` checks peer
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set system host-name PE1",
+            "set chassis aggregated-devices ethernet device-count 1",
+            "set interfaces ge-0/0/1 ether-options 802.3ad ae0",
+            "set interfaces ae0 aggregated-ether-options lacp passive",
+            "set interfaces lo0 unit 0 family inet address 10.255.0.1/32",
+            "set interfaces lo0 unit 0 family iso address 49.0001.0102.5500.0001.00",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30",
+            "set interfaces ge-0/0/0 unit 0 family iso",
+            "set interfaces ge-0/0/0 unit 0 family mpls",
+            "set protocols isis level 2 disable",
+            "set protocols isis interface ge-0/0/0.0",
+            "set protocols isis interface lo0.0 passive",
+            "set protocols mpls interface ge-0/0/0.0",
+            "set protocols ldp interface ge-0/0/0.0",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set system host-name PE2",
+            "set chassis aggregated-devices ethernet device-count 1",
+            "set interfaces ge-0/0/1 ether-options 802.3ad ae0",
+            "set interfaces ae0 aggregated-ether-options lacp passive",
+            "set interfaces lo0 unit 0 family inet address 10.255.0.2/32",
+            "set interfaces lo0 unit 0 family iso address 49.0001.0102.5500.0002.00",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.2/30",
+            "set interfaces ge-0/0/0 unit 0 family iso",
+            "set interfaces ge-0/0/0 unit 0 family mpls",
+            "set protocols isis level 2 disable",
+            "set protocols isis interface ge-0/0/0.0",
+            "set protocols isis interface lo0.0 passive",
+            "set protocols mpls interface ge-0/0/0.0",
+            "set protocols ldp interface ge-0/0/0.0",
+        ],
+    );
+
+    // Zero OSPF neighbors, yet LDP over IS-IS MUST show real neighbor + Operational session!
+    assert!(topo.devices[&r1].ospf_neighbors.is_empty());
+    let (_, ldp_nbr) = op(&mut topo, &mut engine, r1, "show ldp neighbor");
+    assert!(
+        ldp_nbr.contains("10.0.0.2") && ldp_nbr.contains("10.255.0.2:0"),
+        "show ldp neighbor must work under IS-IS:\n{ldp_nbr}"
+    );
+    let (_, ldp_sess) = op(&mut topo, &mut engine, r1, "show ldp session");
+    assert!(
+        ldp_sess.contains("10.255.0.2") && ldp_sess.contains("Operational"),
+        "show ldp session must work under IS-IS:\n{ldp_sess}"
+    );
+    let (_, ldp_ov) = op(&mut topo, &mut engine, r1, "show ldp overview");
+    assert!(ldp_ov.contains("Sessions: 1"), "{ldp_ov}");
+
+    // `show isis` reflects L1-only state accurately (not hardcoded `L = 2`!)
+    let (_, isis_adj) = op(&mut topo, &mut engine, r1, "show isis adjacency");
+    assert!(
+        isis_adj.contains("PE2") && isis_adj.contains(" 1 Up"),
+        "show isis adjacency must display L1 (1), not hardcoded 2:\n{isis_adj}"
+    );
+    let (_, isis_db) = op(&mut topo, &mut engine, r1, "show isis database");
+    assert!(
+        isis_db.contains("IS-IS level 1 link-state database")
+            && !isis_db.contains("IS-IS level 2 link-state database"),
+        "L1-only router must show level 1 database:\n{isis_db}"
+    );
+    let (_, isis_ov) = op(&mut topo, &mut engine, r1, "show isis overview");
+    assert!(
+        isis_ov.contains("Enabled levels: Level 1") && isis_ov.contains("L1: 1, L2: 0"),
+        "show isis overview must show real L1/L2 state:\n{isis_ov}"
+    );
+
+    // `show lacp`: passive-passive reports mismatch; switching r2 to active brings up Collecting distributing
+    let (_, lacp_pp) = op(&mut topo, &mut engine, r1, "show lacp interfaces");
+    assert!(
+        lacp_pp.contains("Detached (passive-passive mismatch)"),
+        "passive-passive must report mismatch:\n{lacp_pp}"
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "delete interfaces ae0 aggregated-ether-options lacp passive",
+            "set interfaces ae0 aggregated-ether-options lacp active",
+        ],
+    );
+    let (_, lacp_up) = op(&mut topo, &mut engine, r1, "show lacp interfaces");
+    assert!(
+        lacp_up.contains("Collecting distributing"),
+        "active-passive LACP must report Collecting distributing:\n{lacp_up}"
+    );
 }

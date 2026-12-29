@@ -16,8 +16,10 @@ use crate::windows::pc::terminal_apps::{
 
 pub struct PcWindowOutcome {
     pub mutated: bool,
-    pub label: String,
+    pub undo_before: Option<(Topology, String)>,
     pub coalesce_key: Option<UndoCoalesceKey>,
+    #[cfg(test)]
+    pub snapshotted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,6 +465,46 @@ fn pc_host_snapshot(topo: &Topology, dev_id: DeviceId) -> Option<Vec<u8>> {
         .and_then(|d| serde_json::to_vec(&d.host).ok())
 }
 
+/// True iff this egui frame contains any user interaction event that could edit a directly-bound
+/// text field or activate a button/checkbox/radio widget. Idle frames, mouse hovers, scrolls,
+/// and periodic timer repaints return `false` so `show_pc_window` performs ZERO `Topology::clone()`.
+fn ctx_has_mutating_input_event(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::PointerButton { .. }
+                    | egui::Event::Touch { .. }
+                    | egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Cut
+                    | egui::Event::Ime(_)
+            )
+        })
+    })
+}
+
+/// True iff this egui frame contains a pointer/touch click or Enter/Space activation event
+/// (used for form-buffered PC apps whose text boxes only write into `PcWindowState` buffers
+/// and only mutate `Topology` on button/checkbox/radio/Enter interaction).
+fn ctx_has_pointer_or_submit_event(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::PointerButton { .. }
+                    | egui::Event::Touch { .. }
+                    | egui::Event::Key {
+                        key: egui::Key::Enter | egui::Key::Space,
+                        pressed: true,
+                        ..
+                    }
+            )
+        })
+    })
+}
+
 pub fn show_pc_window(
     ctx: &egui::Context,
     dev_id: DeviceId,
@@ -473,8 +515,10 @@ pub fn show_pc_window(
     if !win.open {
         return PcWindowOutcome {
             mutated: false,
-            label: String::new(),
+            undo_before: None,
             coalesce_key: None,
+            #[cfg(test)]
+            snapshotted: false,
         };
     }
     let Some(dev_name) = topo.devices.get(&dev_id).map(|d| d.name.clone()) else {
@@ -482,13 +526,35 @@ pub fn show_pc_window(
         win.open = false;
         return PcWindowOutcome {
             mutated: false,
-            label: String::new(),
+            undo_before: None,
             coalesce_key: None,
+            #[cfg(test)]
+            snapshotted: false,
         };
     };
 
-    let before_host = pc_host_snapshot(topo, dev_id);
+    // Only snapshot `Topology` lazily on frames that can actually mutate topology for the active app!
+    // - Desktop: never mutates Topology.
+    // - CommandPrompt / SerialTerminal: handled lazily inside `terminal_apps` on Enter / Ctrl+D only.
+    // - LocalServices / Email(Configure): TextEdits bind directly to `host`, so snapshot on any mutating input event.
+    // - Other apps (IpConfig, Wireless, Firewall, WebBrowser, etc.): snapshot only on click/touch/Enter/Space.
+    let needs_upfront_snapshot = match win.active_app {
+        PcApp::Desktop | PcApp::CommandPrompt | PcApp::SerialTerminal => false,
+        PcApp::LocalServices => ctx_has_mutating_input_event(ctx),
+        PcApp::Email if win.email_tab == EmailTab::Configure => ctx_has_mutating_input_event(ctx),
+        _ => ctx_has_pointer_or_submit_event(ctx),
+    };
+
+    let (before_topo, before_host) = if needs_upfront_snapshot {
+        (Some(topo.clone()), pc_host_snapshot(topo, dev_id))
+    } else {
+        (None, None)
+    };
+    #[cfg(test)]
+    let mut snapshotted = before_topo.is_some();
+
     let mut remote_mutated = false;
+    let mut terminal_outcome: Option<terminal_apps::TerminalDrawOutcome> = None;
 
     let mut open = win.open;
     egui::Window::new(format!("PC Desktop — {dev_name}"))
@@ -541,12 +607,14 @@ pub fn show_pc_window(
                     network_apps::draw_traffic_generator(ui, dev_id, win, topo, engine)
                 }
                 PcApp::CommandPrompt => {
-                    remote_mutated =
-                        terminal_apps::draw_command_prompt(ctx, ui, dev_id, win, topo, engine);
+                    terminal_outcome = Some(terminal_apps::draw_command_prompt(
+                        ctx, ui, dev_id, win, topo, engine,
+                    ));
                 }
                 PcApp::SerialTerminal => {
-                    remote_mutated =
-                        terminal_apps::draw_serial_terminal(ctx, ui, dev_id, win, topo, engine);
+                    terminal_outcome = Some(terminal_apps::draw_serial_terminal(
+                        ctx, ui, dev_id, win, topo, engine,
+                    ));
                 }
                 PcApp::TelnetSsh => {
                     terminal_apps::draw_telnet_ssh_client(ui, dev_id, win, topo, engine)
@@ -554,6 +622,9 @@ pub fn show_pc_window(
                 PcApp::WebBrowser => {
                     remote_mutated =
                         productivity_apps::draw_web_browser(ui, dev_id, win, topo, engine);
+                    if remote_mutated {
+                        junos_core::sync_ap_adoptions(topo);
+                    }
                 }
                 PcApp::TextEditor => productivity_apps::draw_text_editor(ui, dev_id, win, topo),
                 PcApp::Email => productivity_apps::draw_email_client(ui, dev_id, win, topo, engine),
@@ -569,8 +640,23 @@ pub fn show_pc_window(
         win.release_all_remote_locks(topo);
     }
     win.open = open;
-    let after_host = pc_host_snapshot(topo, dev_id);
-    let mutated = remote_mutated || after_host != before_host;
+
+    if let Some(term) = terminal_outcome {
+        #[cfg(test)]
+        {
+            snapshotted = snapshotted || term.snapshotted;
+        }
+        return PcWindowOutcome {
+            mutated: term.mutated,
+            undo_before: term.undo_before,
+            coalesce_key: None,
+            #[cfg(test)]
+            snapshotted,
+        };
+    }
+
+    let host_mutated = before_host.is_some() && pc_host_snapshot(topo, dev_id) != before_host;
+    let mutated = remote_mutated || host_mutated;
     let coalesce_key = match win.active_app {
         PcApp::LocalServices => Some(UndoCoalesceKey::PcEdit(dev_id, 1)),
         PcApp::Email if win.email_tab == EmailTab::Configure => {
@@ -579,10 +665,17 @@ pub fn show_pc_window(
         _ => None,
     };
     let label = format!("{dev_name} ({})", win.active_app.title());
+    let undo_before = if mutated {
+        before_topo.map(|bt| (bt, label))
+    } else {
+        None
+    };
     PcWindowOutcome {
         mutated,
-        label,
+        undo_before,
         coalesce_key,
+        #[cfg(test)]
+        snapshotted,
     }
 }
 
@@ -724,4 +817,196 @@ fn draw_desktop_launcher(ui: &mut egui::Ui, win: &mut PcWindowState) {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
+    use junos_core::{execute_cli_line, DeviceKind};
+
+    fn run_pc_frame(
+        ctx: &egui::Context,
+        dev_id: DeviceId,
+        win: &mut PcWindowState,
+        topo: &mut Topology,
+        engine: &mut SimEngine,
+        events: Vec<Event>,
+    ) -> PcWindowOutcome {
+        let mut out = PcWindowOutcome {
+            mutated: false,
+            undo_before: None,
+            coalesce_key: None,
+            snapshotted: false,
+        };
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            out = show_pc_window(ctx, dev_id, win, topo, engine);
+        });
+        out
+    }
+
+    #[test]
+    fn test_p0_23_pc_window_idle_and_hover_frames_do_not_clone_topology() {
+        let ctx = egui::Context::default();
+        let mut topo = Topology::starter_pc_services_lab();
+        let mut engine = SimEngine::new();
+        let pc_id = topo
+            .devices
+            .values()
+            .find(|d| d.kind == DeviceKind::Pc)
+            .unwrap()
+            .id;
+        let mut win = PcWindowState::new_for_device(&topo.devices[&pc_id]);
+
+        for app in [
+            PcApp::Desktop,
+            PcApp::IpConfig,
+            PcApp::Wireless,
+            PcApp::CommandPrompt,
+            PcApp::WebBrowser,
+            PcApp::SerialTerminal,
+            PcApp::TextEditor,
+            PcApp::Email,
+            PcApp::Firewall,
+            PcApp::TrafficGenerator,
+            PcApp::TelnetSsh,
+            PcApp::MibBrowser,
+            PcApp::LocalServices,
+        ] {
+            win.active_app = app;
+            // Pure idle frame (no events): MUST NOT clone Topology or push Undo
+            let idle = run_pc_frame(&ctx, pc_id, &mut win, &mut topo, &mut engine, vec![]);
+            assert!(
+                !idle.snapshotted,
+                "idle frame in {app:?} must NOT clone Topology"
+            );
+            assert!(!idle.mutated);
+            assert!(idle.undo_before.is_none());
+
+            // Mouse hover/move frame: MUST NOT clone Topology or push Undo
+            let hover = run_pc_frame(
+                &ctx,
+                pc_id,
+                &mut win,
+                &mut topo,
+                &mut engine,
+                vec![Event::PointerMoved(Pos2::new(120.0, 120.0))],
+            );
+            assert!(
+                !hover.snapshotted,
+                "hover frame in {app:?} must NOT clone Topology"
+            );
+            assert!(!hover.mutated);
+            assert!(hover.undo_before.is_none());
+        }
+    }
+
+    #[test]
+    fn test_p0_23_ssh_config_mode_readonly_show_pushes_zero_undo_entries() {
+        let ctx = egui::Context::default();
+        let mut topo = Topology::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let pc1 = topo.add_device(DeviceKind::Pc, [150.0, 0.0]);
+        let mut engine = SimEngine::new();
+
+        let mut win = PcWindowState::new_for_device(&topo.devices[&pc1]);
+        win.active_app = PcApp::CommandPrompt;
+        win.remote_target = Some((r1, ServiceProto::Ssh, "lab".into()));
+        // Enter configuration mode on the remote session
+        let out = execute_cli_line(&mut topo, &mut engine, r1, &mut win.remote_session, "configure");
+        assert!(!out.is_error);
+
+        // Initial layout frame focuses the SSH prompt input
+        let init = run_pc_frame(&ctx, pc1, &mut win, &mut topo, &mut engine, vec![]);
+        assert!(!init.snapshotted);
+        assert!(init.undo_before.is_none());
+
+        // Typing characters does NOT clone Topology
+        let typing = run_pc_frame(
+            &ctx,
+            pc1,
+            &mut win,
+            &mut topo,
+            &mut engine,
+            vec![Event::Text("show".into())],
+        );
+        assert!(!typing.snapshotted, "typing in SSH prompt must NOT clone Topology");
+        assert!(typing.undo_before.is_none());
+
+        // Submitting read-only `show` in config mode pushes 0 Undo entries and skips Topology clone
+        win.term_input = "show".into();
+        let show_res = run_pc_frame(
+            &ctx,
+            pc1,
+            &mut win,
+            &mut topo,
+            &mut engine,
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            !show_res.snapshotted,
+            "read-only `show` in config mode should skip Topology clone"
+        );
+        assert!(
+            !show_res.mutated && show_res.undo_before.is_none(),
+            "read-only `show` in config mode must push 0 Undo entries"
+        );
+
+        // Also verify `status`, `commit check`, and `run show version` push 0 Undo entries
+        for ro_cmd in ["status", "commit check", "run show version"] {
+            win.term_input = ro_cmd.into();
+            let ro_res = run_pc_frame(
+                &ctx,
+                pc1,
+                &mut win,
+                &mut topo,
+                &mut engine,
+                vec![Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert!(
+                !ro_res.mutated && ro_res.undo_before.is_none(),
+                "read-only config cmd '{ro_cmd}' must push 0 Undo entries"
+            );
+        }
+
+        // Now submit a real mutating command `set system host-name R1-EDITED` -> MUST push Undo!
+        win.term_input = "set system host-name R1-EDITED".into();
+        let set_res = run_pc_frame(
+            &ctx,
+            pc1,
+            &mut win,
+            &mut topo,
+            &mut engine,
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(set_res.snapshotted);
+        assert!(set_res.mutated);
+        assert!(
+            set_res.undo_before.is_some(),
+            "real config mutation `set` must return a pre-mutation Undo snapshot"
+        );
+    }
 }

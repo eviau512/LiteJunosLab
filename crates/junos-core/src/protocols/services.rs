@@ -219,6 +219,51 @@ fn translate_source_pool_ip(rule: &NatRule, src_ip: Ipv4Addr) -> Ipv4Addr {
     rule.translated_ip
 }
 
+fn translate_destination_pool_ip(
+    rule: &NatRule,
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+) -> Ipv4Addr {
+    let matched_dst_cidr = rule
+        .dst_match
+        .filter(|dm| dm.contains(dst_ip))
+        .or_else(|| {
+            rule.extra_dst_matches
+                .iter()
+                .copied()
+                .find(|dm| dm.contains(dst_ip))
+        });
+
+    let selector_offset = |span: u64| -> u32 {
+        if let Some(dm) = matched_dst_cidr {
+            if dm.prefix_len < 32 {
+                let host_off = u32::from(dst_ip).saturating_sub(dm.network_u32());
+                return ((host_off as u64) % span) as u32;
+            }
+        }
+        ((u32::from(src_ip.unwrap_or(dst_ip)) as u64) % span) as u32
+    };
+
+    if let Some(end) = rule.pool_end_ip {
+        let lo = u32::from(rule.translated_ip).min(u32::from(end));
+        let hi = u32::from(rule.translated_ip).max(u32::from(end));
+        let span = (hi - lo) as u64 + 1;
+        return Ipv4Addr::from(lo + selector_offset(span));
+    }
+    if let Some(plen) = rule.translated_prefix_len {
+        if plen < 32 {
+            let cidr = Ipv4Cidr {
+                addr: rule.translated_ip,
+                prefix_len: plen,
+            };
+            let host_bits = 32 - plen;
+            let span = 1u64 << host_bits;
+            return Ipv4Addr::from(cidr.network_u32() + selector_offset(span));
+        }
+    }
+    rule.translated_ip
+}
+
 pub fn apply_source_nat(
     rules: &[NatRule],
     src_ip: Ipv4Addr,
@@ -416,8 +461,9 @@ pub fn evaluate_destination_nat_detailed(
         if r.kind == NatKind::DestinationOff {
             return Some(NatLookupResult::Off { rule_idx: idx });
         }
+        let ip = translate_destination_pool_ip(r, src_ip, dst_ip);
         return Some(NatLookupResult::Translated {
-            ip: r.translated_ip,
+            ip,
             port: r.translated_port,
             rule_idx: idx,
             port_no_translation: false,

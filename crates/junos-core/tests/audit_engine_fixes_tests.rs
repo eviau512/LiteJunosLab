@@ -225,15 +225,17 @@ fn test_p0_2_roas_vlan_tagging_l3switch_srx_and_router() {
                 "set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members V10",
             ],
         );
-        cfg(
-            &mut topo,
-            gw,
-            &[
-                "set interfaces ge-0/0/0 vlan-tagging",
-                "set interfaces ge-0/0/0 unit 0 vlan-id 10",
-                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.10.1/24",
-            ],
-        );
+        let mut gw_cmds = vec![
+            "set interfaces ge-0/0/0 vlan-tagging",
+            "set interfaces ge-0/0/0 unit 0 vlan-id 10",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.10.1/24",
+        ];
+        if kind == DeviceKind::Srx {
+            gw_cmds.push(
+                "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services ping",
+            );
+        }
+        cfg(&mut topo, gw, &gw_cmds);
         topo.recompute_link_states();
 
         let mut engine = SimEngine::new();
@@ -820,6 +822,7 @@ fn test_p1_8_ipv6_over_srx_l2_lag_routed_ae_and_native_vlan() {
                 "set interfaces ae0 native-vlan-id 10",
                 "set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk",
                 "set interfaces ae0 unit 0 family ethernet-switching vlan members V10",
+                "set security zones security-zone trust interfaces irb.10 host-inbound-traffic system-services ping",
             ],
         );
         topo.recompute_link_states();

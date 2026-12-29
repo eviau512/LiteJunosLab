@@ -2241,8 +2241,8 @@ fn test_round4_static_nat_outbound_precedence_and_nat_help_parity() {
     );
     assert_eq!(
         op_keys("show security nat static "),
-        vec!["rule".to_string()],
-        "static ? must only offer rule"
+        vec!["rule".to_string(), "summary".to_string()],
+        "static ? must offer rule and summary"
     );
     assert_eq!(
         op_keys("show security nat static rule "),

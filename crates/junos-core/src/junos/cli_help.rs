@@ -50,6 +50,8 @@ fn match_subcommand<'a>(input: &str, options: &'a [(String, String)]) -> SubMatc
 struct FlagScan {
     seen: Vec<&'static str>,
     expecting_value_for: Option<&'static str>,
+    ambiguous_last: Option<Vec<&'static str>>,
+    had_earlier_ambiguous: bool,
 }
 
 fn scan_flags(
@@ -61,29 +63,74 @@ fn scan_flags(
         Vec::with_capacity(value_flags.len() + bool_flags.len());
     all_flags.extend_from_slice(value_flags);
     all_flags.extend_from_slice(bool_flags);
+    all_flags.sort_unstable();
+    all_flags.dedup();
 
     let mut seen = Vec::new();
     let mut expecting_value_for = None;
+    let mut ambiguous_last = None;
+    let mut had_earlier_ambiguous = false;
     let mut i = 0usize;
     while i < used.len() {
         let low = used[i].to_ascii_lowercase();
-        if let Ok(resolved) = resolve_command_name(&low, &all_flags) {
-            seen.push(resolved);
-            if value_flags.contains(&resolved) {
+        if let Some(&exact) = all_flags.iter().find(|f| f.eq_ignore_ascii_case(&low)) {
+            seen.push(exact);
+            if value_flags.contains(&exact) {
                 if i + 1 == used.len() {
-                    expecting_value_for = Some(resolved);
+                    expecting_value_for = Some(exact);
                     break;
                 }
                 i += 2;
                 continue;
             }
+            i += 1;
+            continue;
+        }
+        let matches: Vec<&'static str> = all_flags
+            .iter()
+            .copied()
+            .filter(|f| matches_prefix(&low, f))
+            .collect();
+        match matches.len() {
+            1 => {
+                let resolved = matches[0];
+                seen.push(resolved);
+                if value_flags.contains(&resolved) {
+                    if i + 1 == used.len() {
+                        expecting_value_for = Some(resolved);
+                        break;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            n if n > 1 => {
+                if i + 1 == used.len() {
+                    ambiguous_last = Some(matches);
+                } else {
+                    had_earlier_ambiguous = true;
+                }
+                break;
+            }
+            _ => {}
         }
         i += 1;
     }
     FlagScan {
         seen,
         expecting_value_for,
+        ambiguous_last,
+        had_earlier_ambiguous,
     }
+}
+
+fn filter_ambiguous_flag_opts(
+    opts: Vec<(String, String)>,
+    amb: &[&'static str],
+) -> Vec<(String, String)> {
+    opts.into_iter()
+        .filter(|(k, _)| amb.iter().any(|a| k == a))
+        .collect()
 }
 
 pub fn pipe_candidates(tokens: &[String], ends_with_space: bool) -> Vec<(String, String)> {
@@ -1052,11 +1099,27 @@ pub fn operational_candidates(
                 return vec![opt("<host>", "Hostname or IP address of remote host")];
             }
             let used = &tokens[2..depth.min(tokens.len())];
-            let scan = scan_flags(
-                used,
-                &["count", "size", "source", "ttl", "routing-instance"],
-                &["rapid"],
-            );
+            let mut val_flags = vec!["count", "size", "source", "ttl"];
+            if dev.kind.is_l3_capable() {
+                val_flags.push("routing-instance");
+            }
+            let scan = scan_flags(used, &val_flags, &["rapid"]);
+            if scan.had_earlier_ambiguous {
+                return Vec::new();
+            }
+            if let Some(amb) = &scan.ambiguous_last {
+                let mut all_opts = vec![
+                    opt("count", "Number of ping requests to send (1..20 packets)"),
+                    opt("rapid", "Send requests rapidly (default count of 5)"),
+                    opt("size", "Size of request packets (0..65468 bytes)"),
+                    opt("source", "Source address of echo request"),
+                    opt("ttl", "IP time-to-live value (hops)"),
+                ];
+                if dev.kind.is_l3_capable() {
+                    all_opts.push(opt("routing-instance", "Routing instance for ping"));
+                }
+                return filter_ambiguous_flag_opts(all_opts, amb);
+            }
             if let Some(flag) = scan.expecting_value_for {
                 return match flag {
                     "count" => vec![opt("<1..20>", "Number of ping requests to send")],
@@ -1104,7 +1167,28 @@ pub fn operational_candidates(
                 return vec![opt("<host>", "Hostname or address of remote host")];
             }
             let used = &tokens[2..depth.min(tokens.len())];
-            let scan = scan_flags(used, &["source", "ttl", "routing-instance"], &["no-resolve"]);
+            let mut val_flags = vec!["source", "ttl"];
+            if dev.kind.is_l3_capable() {
+                val_flags.push("routing-instance");
+            }
+            let scan = scan_flags(used, &val_flags, &["no-resolve"]);
+            if scan.had_earlier_ambiguous {
+                return Vec::new();
+            }
+            if let Some(amb) = &scan.ambiguous_last {
+                let mut all_opts = vec![
+                    opt("no-resolve", "Don't attempt to print addresses symbolically"),
+                    opt("source", "Source address to use in outgoing traceroute packets"),
+                    opt("ttl", "IP maximum time-to-live value"),
+                ];
+                if dev.kind.is_l3_capable() {
+                    all_opts.push(opt(
+                        "routing-instance",
+                        "Name of routing instance for traceroute attempt",
+                    ));
+                }
+                return filter_ambiguous_flag_opts(all_opts, amb);
+            }
             if let Some(flag) = scan.expecting_value_for {
                 return match flag {
                     "ttl" => vec![opt("<1..30>", "Maximum hop count")],
@@ -1235,7 +1319,7 @@ fn show_candidates(
             v.push(opt("log", "Show contents of log file"));
             v.push(opt("spanning-tree", "Show Spanning Tree Protocol information"));
             v.push(opt("vlans", "Show VLANs information"));
-            if is_legacy {
+            if dev.kind.is_switch() {
                 v.push(opt("poe", "Show power-over-ethernet information"));
             }
         }
@@ -1354,6 +1438,29 @@ fn show_candidates(
             &value_flags,
             &["brief", "detail", "extensive", "forwarding-table", "summary", "terse"],
         );
+        if scan.had_earlier_ambiguous {
+            return Vec::new();
+        }
+        if let Some(amb) = &scan.ambiguous_last {
+            let mut all_opts = vec![
+                opt("brief", "Display brief output"),
+                opt("detail", "Display detailed output"),
+                opt("extensive", "Display extensive output"),
+                opt("forwarding-table", "Show kernel forwarding table"),
+                opt("protocol", "Name of protocol that is source for entries"),
+                opt("summary", "Show routing table statistics"),
+                opt("terse", "Display terse output"),
+            ];
+            if is_l3 {
+                all_opts.push(opt(
+                    "instance",
+                    "Show routing table for specific routing-instance",
+                ));
+                all_opts.push(opt("table", "Show specified routing table"));
+                all_opts.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            return filter_ambiguous_flag_opts(all_opts, amb);
+        }
         if let Some(flag) = scan.expecting_value_for {
             if flag == "protocol" {
                 let mut v = vec![
@@ -1959,7 +2066,7 @@ fn show_candidates(
         }
     }
 
-    if resolved_sub == "poe" && is_legacy {
+    if resolved_sub == "poe" && dev.kind.is_switch() {
         let poe_opts = vec![
             opt("[Enter]", "Show PoE summary information"),
             opt("controller", "Show PoE system information"),
@@ -3073,7 +3180,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                     _ => StmtKind::Container,
                 };
             }
-            if p_last == "load-balance" || p_last == "next" {
+            if p_last == "load-balance" || p_last == "next" || p_last == "origin" {
                 return StmtKind::FlagLeaf;
             }
             if p_last == "external" && low == "type" {
@@ -3162,9 +3269,17 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             }
             if p_last == "bgp" {
                 return match low.as_str() {
-                    "cluster" | "export" | "import" | "local-address" | "local-as" | "peer-as" => {
-                        StmtKind::ValueLeaf
-                    }
+                    "cluster" | "export" | "import" | "local-address" | "local-as" | "loops"
+                    | "peer-as" => StmtKind::ValueLeaf,
+                    _ => StmtKind::Container,
+                };
+            }
+            if p_last == "local-as"
+                || (parent.len() >= 2 && parent[parent.len() - 2].eq_ignore_ascii_case("local-as"))
+            {
+                return match low.as_str() {
+                    "alias" | "no-prepend-global-as" | "private" => StmtKind::FlagLeaf,
+                    "loops" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
             }
@@ -3186,8 +3301,13 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                     _ => StmtKind::Container,
                 };
             }
-            if p_last == "multipath" || p_last == "type" || p_last == "evpn" || p_last == "inet"
+            if p_last == "multipath"
+                || p_last == "type"
+                || p_last == "evpn"
+                || p_last == "inet"
                 || p_last == "inet-vpn"
+                || p_last == "inet6"
+                || p_last == "inet6-vpn"
             {
                 return StmtKind::FlagLeaf;
             }
@@ -3195,7 +3315,11 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                 && parent[1].eq_ignore_ascii_case("bgp")
                 && parent[4].eq_ignore_ascii_case("neighbor")
             {
-                return StmtKind::ValueLeaf;
+                return match low.as_str() {
+                    "as-override" => StmtKind::FlagLeaf,
+                    "family" | "multihop" | "multipath" => StmtKind::Container,
+                    _ => StmtKind::ValueLeaf,
+                };
             }
             if p_last == "isis" {
                 return match low.as_str() {
@@ -3206,11 +3330,30 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             }
             if parent.len() == 4
                 && parent[1].eq_ignore_ascii_case("isis")
+                && parent[2].eq_ignore_ascii_case("level")
+            {
+                return match low.as_str() {
+                    "wide-metrics-only" => StmtKind::FlagLeaf,
+                    _ => StmtKind::Container,
+                };
+            }
+            if parent.len() == 4
+                && parent[1].eq_ignore_ascii_case("isis")
                 && parent[2].eq_ignore_ascii_case("interface")
             {
                 return match low.as_str() {
-                    "passive" => StmtKind::FlagLeaf,
-                    "level" | "metric" => StmtKind::ValueLeaf,
+                    "passive" | "point-to-point" => StmtKind::FlagLeaf,
+                    "metric" => StmtKind::ValueLeaf,
+                    _ => StmtKind::Container,
+                };
+            }
+            if parent.len() == 6
+                && parent[1].eq_ignore_ascii_case("isis")
+                && parent[2].eq_ignore_ascii_case("interface")
+                && parent[4].eq_ignore_ascii_case("level")
+            {
+                return match low.as_str() {
+                    "metric" | "priority" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
             }
@@ -3229,8 +3372,33 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             if (p_last == "ldp" || p_last == "mpls") && low == "interface" {
                 return StmtKind::ValueLeaf;
             }
+            if p_last == "ldp" && low == "transport-address" {
+                return StmtKind::ValueLeaf;
+            }
+            if p_last == "transport-address" {
+                return StmtKind::FlagLeaf;
+            }
             if p_last == "mpls" && (low == "no-propagate-ttl" || low == "icmp-tunneling") {
                 return StmtKind::FlagLeaf;
+            }
+            if parent.len() == 4
+                && parent[1].eq_ignore_ascii_case("mpls")
+                && parent[2].eq_ignore_ascii_case("label-switched-path")
+            {
+                return match low.as_str() {
+                    "no-cspf" => StmtKind::FlagLeaf,
+                    "bandwidth" | "primary" | "secondary" | "to" => StmtKind::ValueLeaf,
+                    _ => StmtKind::Container,
+                };
+            }
+            if parent.len() == 5
+                && parent[1].eq_ignore_ascii_case("mpls")
+                && parent[2].eq_ignore_ascii_case("path")
+            {
+                return match low.as_str() {
+                    "loose" | "strict" => StmtKind::FlagLeaf,
+                    _ => StmtKind::Container,
+                };
             }
             if parent.len() == 4
                 && parent[1].eq_ignore_ascii_case("router-advertisement")
@@ -3363,20 +3531,28 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                 && parent[1].eq_ignore_ascii_case("ipsec")
                 && parent[4].eq_ignore_ascii_case("ike")
             {
-                return if low == "no-anti-replay" {
-                    StmtKind::FlagLeaf
-                } else {
-                    StmtKind::ValueLeaf
+                return match low.as_str() {
+                    "no-anti-replay" => StmtKind::FlagLeaf,
+                    "proxy-identity" => StmtKind::Container,
+                    _ => StmtKind::ValueLeaf,
                 };
+            }
+            if p_last == "proxy-identity" {
+                return StmtKind::ValueLeaf;
+            }
+            if p_last == "service" && parent.iter().any(|s| s.eq_ignore_ascii_case("proxy-identity"))
+            {
+                return StmtKind::FlagLeaf;
             }
             if p_last == "flow" {
                 return match low.as_str() {
                     "allow-dns-reply" | "allow-embedded-icmp" => StmtKind::FlagLeaf,
-                    "route-change-timeout" | "syn-flood-protection-mode" | "tcp-mss" => {
-                        StmtKind::ValueLeaf
-                    }
+                    "route-change-timeout" | "syn-flood-protection-mode" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
+            }
+            if p_last == "all-tcp" || p_last == "ipsec-vpn" {
+                return StmtKind::ValueLeaf;
             }
             if p_last == "aging" || p_last == "tcp-session" {
                 return if low == "no-sequence-check" || low == "strict-syn-check" {
@@ -3567,12 +3743,14 @@ fn config_hierarchy_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Str
         }
         if is_switch {
             opts.push(opt("vlans", "VLAN configuration"));
+            if dev.kind.is_switch() {
+                opts.push(opt("poe", "Power-over-Ethernet options"));
+            }
             if is_legacy {
                 opts.push(opt(
                     "ethernet-switching-options",
                     "Ethernet-switching configuration options",
                 ));
-                opts.push(opt("poe", "Power-over-Ethernet options"));
             } else if is_els {
                 opts.push(opt("switch-options", "Switch options (ELS)"));
             }
@@ -3590,7 +3768,7 @@ fn config_hierarchy_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Str
         "switch-options" if is_els => switch_options_candidates(dev, rel),
         "protocols" => protocols_candidates(dev, rel, is_switch, is_l3),
         "chassis" => chassis_candidates(rel),
-        "poe" if is_legacy => poe_candidates(dev, rel),
+        "poe" if dev.kind.is_switch() => poe_candidates(dev, rel),
         "routing-options" => routing_options_candidates(dev, rel, is_l3),
         "firewall" if is_l3 => firewall_candidates(rel),
         "policy-options" if is_l3 => policy_options_candidates(dev, rel),
@@ -5085,6 +5263,28 @@ fn protocols_candidates(
             }
         }
         "bgp" if is_l3 => {
+            let bgp_family_top = || {
+                vec![
+                    opt("evpn", "EVPN NLRI"),
+                    opt("inet", "IPv4 NLRI"),
+                    opt("inet-vpn", "L3VPN IPv4 NLRI"),
+                    opt("inet6", "IPv6 NLRI"),
+                    opt("inet6-vpn", "L3VPN IPv6 NLRI"),
+                ]
+            };
+            let bgp_family_sub = |fam: &str| match fam {
+                "evpn" => vec![opt("signaling", "Enable EVPN signaling")],
+                "inet" | "inet-vpn" | "inet6" | "inet6-vpn" => vec![opt("unicast", "Unicast NLRI")],
+                _ => Vec::new(),
+            };
+            let bgp_local_as_opts = || {
+                vec![
+                    opt("alias", "Treat local-as as an alias"),
+                    opt("loops", "Allow local AS loops in AS path"),
+                    opt("no-prepend-global-as", "Do not prepend global AS to external peers"),
+                    opt("private", "Hide local AS from external peers"),
+                ]
+            };
             if rel.len() == 2 {
                 return vec![
                     opt("cluster", "Route reflector cluster ID"),
@@ -5095,6 +5295,9 @@ fn protocols_candidates(
                     opt("import", "Import policy name"),
                     opt("local-address", "Local BGP session source IP"),
                     opt("local-as", "Autonomous system number"),
+                    opt("loops", "Allow local AS loops in AS path"),
+                    opt("multihop", "Configure eBGP multihop"),
+                    opt("multipath", "Allow BGP ECMP multipath"),
                     opt("peer-as", "Autonomous system number in plain number"),
                 ];
             }
@@ -5104,26 +5307,47 @@ fn protocols_candidates(
                     "group" => vec![opt("<group-name>", "BGP peer group name")],
                     "export" | "import" => policy_name_options(dev),
                     "local-address" => vec![opt("<ip-address>", "Local BGP source IP address")],
-                    "local-as" | "peer-as" => vec![opt("<asn>", "Autonomous system number")],
-                    "family" => vec![
-                        opt("evpn", "EVPN NLRI"),
-                        opt("inet", "IPv4 NLRI"),
-                        opt("inet-vpn", "L3VPN IPv4 NLRI"),
+                    "local-as" => {
+                        let mut v = vec![opt("<asn>", "Autonomous system number")];
+                        v.extend(bgp_local_as_opts());
+                        v
+                    }
+                    "loops" => vec![opt("<1..10>", "Maximum allowed AS loops")],
+                    "multihop" => vec![
+                        opt("no-nexthop-change", "Preserve BGP next-hop over eBGP multihop"),
+                        opt("ttl", "Multihop IP TTL value"),
                     ],
+                    "multipath" => vec![opt("multiple-as", "Allow ECMP across distinct AS paths")],
+                    "peer-as" => vec![opt("<asn>", "Autonomous system number")],
+                    "family" => bgp_family_top(),
                     _ => Vec::new(),
                 };
             }
             if rel.len() == 4 && rel[2] == "family" {
-                return match rel[3].as_str() {
-                    "evpn" => vec![opt("signaling", "Enable EVPN signaling")],
-                    "inet" | "inet-vpn" => vec![opt("unicast", "IPv4 unicast")],
-                    _ => Vec::new(),
-                };
+                return bgp_family_sub(rel[3].as_str());
+            }
+            if rel.len() == 4 && rel[2] == "local-as" {
+                if rel[3] == "loops" {
+                    return vec![opt("<1..10>", "Maximum allowed AS loops")];
+                }
+                if matches!(rel[3].as_str(), "alias" | "no-prepend-global-as" | "private") {
+                    return Vec::new();
+                }
+                let mut v = vec![opt("[Enter]", "Commit local-as value")];
+                v.extend(bgp_local_as_opts());
+                return v;
+            }
+            if rel.len() == 5 && rel[2] == "local-as" && rel[4] == "loops" {
+                return vec![opt("<1..10>", "Maximum allowed AS loops")];
+            }
+            if rel.len() == 4 && rel[2] == "multihop" && rel[3] == "ttl" {
+                return vec![opt("<1..255>", "Multihop IP TTL value")];
             }
             if rel.len() == 4 && rel[2] == "group" {
                 return vec![
                     opt("as-override", "Override peer AS with local AS"),
                     opt("cluster", "Route reflector cluster ID"),
+                    opt("disable", "Disable BGP group"),
                     opt("export", "Export policy name"),
                     opt("family", "Protocol family for BGP group"),
                     opt("import", "Import policy name"),
@@ -5142,13 +5366,14 @@ fn protocols_candidates(
                     "cluster" => vec![opt("<ip-address>", "Route reflector cluster ID")],
                     "export" | "import" => policy_name_options(dev),
                     "local-address" => vec![opt("<ip-address>", "Local BGP source IP address")],
-                    "local-as" | "peer-as" => vec![opt("<asn>", "Autonomous system number")],
+                    "local-as" => {
+                        let mut v = vec![opt("<asn>", "Autonomous system number")];
+                        v.extend(bgp_local_as_opts());
+                        v
+                    }
+                    "peer-as" => vec![opt("<asn>", "Autonomous system number")],
                     "loops" => vec![opt("<1..10>", "Maximum allowed AS loops")],
-                    "family" => vec![
-                        opt("evpn", "EVPN NLRI"),
-                        opt("inet", "IPv4 NLRI"),
-                        opt("inet-vpn", "L3VPN IPv4 NLRI"),
-                    ],
+                    "family" => bgp_family_top(),
                     "multipath" => vec![opt("multiple-as", "Allow ECMP across distinct AS paths")],
                     "multihop" => vec![
                         opt("no-nexthop-change", "Preserve BGP next-hop over eBGP multihop"),
@@ -5160,32 +5385,90 @@ fn protocols_candidates(
                 };
             }
             if rel.len() == 6 && rel[2] == "group" && rel[4] == "family" {
-                return match rel[5].as_str() {
-                    "evpn" => vec![opt("signaling", "Enable EVPN signaling")],
-                    "inet" | "inet-vpn" => vec![opt("unicast", "IPv4 unicast")],
-                    _ => Vec::new(),
-                };
+                return bgp_family_sub(rel[5].as_str());
+            }
+            if rel.len() == 6 && rel[2] == "group" && rel[4] == "local-as" {
+                if rel[5] == "loops" {
+                    return vec![opt("<1..10>", "Maximum allowed AS loops")];
+                }
+                if matches!(rel[5].as_str(), "alias" | "no-prepend-global-as" | "private") {
+                    return Vec::new();
+                }
+                let mut v = vec![opt("[Enter]", "Commit local-as value")];
+                v.extend(bgp_local_as_opts());
+                return v;
+            }
+            if rel.len() == 7 && rel[2] == "group" && rel[4] == "local-as" && rel[6] == "loops" {
+                return vec![opt("<1..10>", "Maximum allowed AS loops")];
             }
             if rel.len() == 6 && rel[2] == "group" && rel[4] == "multihop" && rel[5] == "ttl" {
                 return vec![opt("<1..255>", "Multihop IP TTL value")];
             }
             if rel.len() == 6 && rel[2] == "group" && rel[4] == "neighbor" {
                 return vec![
+                    opt("as-override", "Override peer AS with local AS"),
+                    opt("cluster", "Route reflector cluster ID"),
                     opt("description", "Neighbor description"),
+                    opt("disable", "Disable BGP neighbor"),
                     opt("export", "Export policy"),
+                    opt("family", "Protocol family for BGP neighbor"),
                     opt("import", "Import policy"),
                     opt("local-address", "Local source address"),
+                    opt("local-as", "Local AS override"),
+                    opt("loops", "Allow local AS loops in AS path"),
+                    opt("multihop", "Configure eBGP multihop"),
+                    opt("multipath", "Allow BGP ECMP multipath"),
                     opt("peer-as", "Peer autonomous system"),
                 ];
             }
             if rel.len() == 7 && rel[2] == "group" && rel[4] == "neighbor" {
                 return match rel[6].as_str() {
+                    "cluster" => vec![opt("<ip-address>", "Route reflector cluster ID")],
                     "description" => vec![opt("<description>", "Neighbor description")],
                     "export" | "import" => policy_name_options(dev),
+                    "family" => bgp_family_top(),
                     "local-address" => vec![opt("<ip-address>", "Local source IP address")],
+                    "local-as" => {
+                        let mut v = vec![opt("<asn>", "Autonomous system number")];
+                        v.extend(bgp_local_as_opts());
+                        v
+                    }
+                    "loops" => vec![opt("<1..10>", "Maximum allowed AS loops")],
+                    "multihop" => vec![
+                        opt("no-nexthop-change", "Preserve BGP next-hop over eBGP multihop"),
+                        opt("ttl", "Multihop IP TTL value"),
+                    ],
+                    "multipath" => vec![opt("multiple-as", "Allow ECMP across distinct AS paths")],
                     "peer-as" => vec![opt("<asn>", "Peer autonomous system")],
                     _ => Vec::new(),
                 };
+            }
+            if rel.len() == 8 && rel[2] == "group" && rel[4] == "neighbor" {
+                if rel[6] == "family" {
+                    return bgp_family_sub(rel[7].as_str());
+                }
+                if rel[6] == "multihop" && rel[7] == "ttl" {
+                    return vec![opt("<1..255>", "Multihop IP TTL value")];
+                }
+                if rel[6] == "local-as" {
+                    if rel[7] == "loops" {
+                        return vec![opt("<1..10>", "Maximum allowed AS loops")];
+                    }
+                    if matches!(rel[7].as_str(), "alias" | "no-prepend-global-as" | "private") {
+                        return Vec::new();
+                    }
+                    let mut v = vec![opt("[Enter]", "Commit local-as value")];
+                    v.extend(bgp_local_as_opts());
+                    return v;
+                }
+            }
+            if rel.len() == 9
+                && rel[2] == "group"
+                && rel[4] == "neighbor"
+                && rel[6] == "local-as"
+                && rel[8] == "loops"
+            {
+                return vec![opt("<1..10>", "Maximum allowed AS loops")];
             }
         }
         "isis" if is_l3 => {
@@ -5211,7 +5494,10 @@ fn protocols_candidates(
                 };
             }
             if rel.len() == 4 && rel[2] == "level" {
-                return vec![opt("disable", "Disable this IS-IS level")];
+                return vec![
+                    opt("disable", "Disable this IS-IS level"),
+                    opt("wide-metrics-only", "Use wide metrics only"),
+                ];
             }
             if rel.len() == 4 && rel[2] == "interface" {
                 return vec![
@@ -5219,6 +5505,7 @@ fn protocols_candidates(
                     opt("level", "IS-IS level (1 | 2)"),
                     opt("metric", "IS-IS link metric"),
                     opt("passive", "Suppress IS-IS IIH on interface"),
+                    opt("point-to-point", "Configure point-to-point interface"),
                 ];
             }
             if rel.len() == 5 && rel[2] == "interface" {
@@ -5232,14 +5519,15 @@ fn protocols_candidates(
                 return vec![
                     opt("disable", "Disable this IS-IS level on interface"),
                     opt("metric", "IS-IS level-specific link metric"),
+                    opt("priority", "IS-IS DIS election priority"),
                 ];
             }
-            if rel.len() == 7
-                && rel[2] == "interface"
-                && rel[4] == "level"
-                && rel[6] == "metric"
-            {
-                return vec![opt("<1..16777215>", "IS-IS level-specific link metric")];
+            if rel.len() == 7 && rel[2] == "interface" && rel[4] == "level" {
+                return match rel[6].as_str() {
+                    "metric" => vec![opt("<1..16777215>", "IS-IS level-specific link metric")],
+                    "priority" => vec![opt("<0..127>", "IS-IS DIS priority")],
+                    _ => Vec::new(),
+                };
             }
         }
         "rip" if is_l3 => {
@@ -5284,17 +5572,74 @@ fn protocols_candidates(
                 ];
                 if rel[1] == "mpls" {
                     v.push(opt("icmp-tunneling", "Enable MPLS ICMP tunneling"));
+                    v.push(opt("label-switched-path", "Configure MPLS LSP"));
                     v.push(opt("no-propagate-ttl", "Do not propagate IP TTL into MPLS label"));
-                    v.sort_by(|a, b| a.0.cmp(&b.0));
+                    v.push(opt("path", "Configure MPLS explicit path"));
+                } else {
+                    v.push(opt("transport-address", "LDP transport address"));
                 }
+                v.sort_by(|a, b| a.0.cmp(&b.0));
                 return v;
             }
-            if rel.len() == 3 && rel[2] == "interface" {
-                let mut v = vec![opt("all", "All interfaces")];
-                for (ifn, desc) in all_logical_and_phys_ifs(dev) {
-                    v.push(opt(&ifn, &desc));
+            if rel.len() == 3 {
+                if rel[2] == "interface" {
+                    let mut v = vec![opt("all", "All interfaces")];
+                    for (ifn, desc) in all_logical_and_phys_ifs(dev) {
+                        v.push(opt(&ifn, &desc));
+                    }
+                    return v;
                 }
-                return v;
+                if rel[1] == "mpls" && rel[2] == "label-switched-path" {
+                    return vec![opt("<lsp-name>", "MPLS label-switched path name")];
+                }
+                if rel[1] == "mpls" && rel[2] == "path" {
+                    return vec![opt("<path-name>", "MPLS explicit path name")];
+                }
+                if rel[1] == "ldp" && rel[2] == "transport-address" {
+                    return vec![
+                        opt("<ip-address>", "LDP transport IPv4 address"),
+                        opt("interface", "Use interface address"),
+                        opt("router-id", "Use routing-options router-id"),
+                    ];
+                }
+            }
+            if rel.len() == 4 {
+                if rel[2] == "interface" {
+                    return vec![
+                        opt("[Enter]", "Enable protocol on interface"),
+                        opt("disable", "Disable protocol on interface"),
+                    ];
+                }
+                if rel[1] == "mpls" && rel[2] == "label-switched-path" {
+                    return vec![
+                        opt("bandwidth", "LSP bandwidth reservation"),
+                        opt("disable", "Disable LSP"),
+                        opt("no-cspf", "Disable CSPF computation"),
+                        opt("primary", "Primary explicit path"),
+                        opt("secondary", "Secondary explicit path"),
+                        opt("to", "LSP egress IPv4 destination"),
+                    ];
+                }
+                if rel[1] == "mpls" && rel[2] == "path" {
+                    return vec![opt("<hop-ip>", "Explicit path hop IPv4 address")];
+                }
+            }
+            if rel.len() == 5 && rel[1] == "mpls" {
+                if rel[2] == "label-switched-path" {
+                    return match rel[4].as_str() {
+                        "to" => vec![opt("<ip-address>", "LSP egress destination IPv4 address")],
+                        "primary" | "secondary" => vec![opt("<path-name>", "Explicit path name")],
+                        "bandwidth" => vec![opt("<rate>", "Bandwidth reservation (e.g. 100m)")],
+                        _ => Vec::new(),
+                    };
+                }
+                if rel[2] == "path" {
+                    return vec![
+                        opt("[Enter]", "Add hop to explicit path"),
+                        opt("loose", "Loose hop"),
+                        opt("strict", "Strict hop"),
+                    ];
+                }
             }
         }
         "router-advertisement" if is_l3 => {
@@ -5587,6 +5932,7 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
                         opt("metric", "Set IGP/MED metric"),
                         opt("next", "Continue to next term or policy"),
                         opt("next-hop", "Override next-hop (self)"),
+                        opt("origin", "Set BGP origin attribute (igp | egp | incomplete)"),
                         opt("preference", "Set route preference"),
                         opt("reject", "Reject matching route"),
                         opt("tag", "Set route tag"),
@@ -5666,6 +6012,11 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
                         opt("self", "Set next-hop to self"),
                         opt("<ip-address>", "Next-hop IP address"),
                     ],
+                    "origin" => vec![
+                        opt("egp", "EGP origin attribute"),
+                        opt("igp", "IGP origin attribute"),
+                        opt("incomplete", "Incomplete origin attribute"),
+                    ],
                     "preference" => vec![opt("<0..255>", "Route preference")],
                     "tag" => vec![opt("<tag>", "Numeric route tag")],
                     _ => Vec::new(),
@@ -5703,11 +6054,20 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
                     ];
                 }
             }
-            if rel.len() == ci + 4 && clause == "from" && rel[ci + 1] == "route-filter" {
+            if rel.len() == ci + 4
+                && clause == "from"
+                && (rel[ci + 1] == "route-filter" || rel[ci + 1] == "prefix-list-filter")
+            {
                 return match rel[ci + 3].as_str() {
-                    "upto" => vec![opt("</len>", "Maximum prefix length, e.g. /24")],
-                    "prefix-length-range" => vec![opt("</lo-/hi>", "Prefix length range, e.g. /22-/24")],
-                    "through" => vec![opt("<prefix/len>", "Upper bound prefix/len")],
+                    "upto" if rel[ci + 1] == "route-filter" => {
+                        vec![opt("</len>", "Maximum prefix length, e.g. /24")]
+                    }
+                    "prefix-length-range" if rel[ci + 1] == "route-filter" => {
+                        vec![opt("</lo-/hi>", "Prefix length range, e.g. /22-/24")]
+                    }
+                    "through" if rel[ci + 1] == "route-filter" => {
+                        vec![opt("<prefix/len>", "Upper bound prefix/len")]
+                    }
                     "exact" | "longer" | "orlonger" => vec![
                         opt("[Enter]", "Match prefix without inline action"),
                         opt("accept", "Accept matching route"),
@@ -5842,6 +6202,21 @@ fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Ve
             &["destination-address", "policy-name", "protocol", "source-address"],
             &["detail"],
         );
+        if scan.had_earlier_ambiguous {
+            return Vec::new();
+        }
+        if let Some(amb) = &scan.ambiguous_last {
+            return filter_ambiguous_flag_opts(
+                vec![
+                    opt("destination-address", "Destination address filter"),
+                    opt("detail", "Show detail log and alarm information"),
+                    opt("policy-name", "Policy name filter"),
+                    opt("protocol", "Protocol filter"),
+                    opt("source-address", "Source address filter"),
+                ],
+                amb,
+            );
+        }
         if let Some(flag) = scan.expecting_value_for {
             return match flag {
                 "policy-name" => {
@@ -5924,6 +6299,23 @@ fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Ve
             &["from-zone", "policy-name", "to-zone"],
             &["detail", "global", "hit-count", "zone-context"],
         );
+        if scan.had_earlier_ambiguous {
+            return Vec::new();
+        }
+        if let Some(amb) = &scan.ambiguous_last {
+            return filter_ambiguous_flag_opts(
+                vec![
+                    opt("detail", "Show the detailed information"),
+                    opt("from-zone", "Show the policy information matching the given source zone"),
+                    opt("global", "Show the policy information of global policies"),
+                    opt("hit-count", "Show the hit count of policies"),
+                    opt("policy-name", "Show the policy information matching the given policy name"),
+                    opt("to-zone", "Show the policy information matching the given destination zone"),
+                    opt("zone-context", "Show the count of policies in each context"),
+                ],
+                amb,
+            );
+        }
         if let Some(flag) = scan.expecting_value_for {
             return match flag {
                 "from-zone" | "to-zone" => {
@@ -5986,6 +6378,24 @@ fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Ve
             ],
             &["global"],
         );
+        if scan.had_earlier_ambiguous {
+            return Vec::new();
+        }
+        if let Some(amb) = &scan.ambiguous_last {
+            return filter_ambiguous_flag_opts(
+                vec![
+                    opt("destination-ip", "Match policy for the given destination IP"),
+                    opt("destination-port", "Match policy for the given destination port (1..65535)"),
+                    opt("from-zone", "Match policy for the given source zone"),
+                    opt("global", "Match global policy"),
+                    opt("protocol", "Match policy for the given protocol"),
+                    opt("source-ip", "Match policy for the given source IP"),
+                    opt("source-port", "Match policy for the given source port (1..65535)"),
+                    opt("to-zone", "Match policy for the given destination zone"),
+                ],
+                amb,
+            );
+        }
         if let Some(flag) = scan.expecting_value_for {
             return match flag {
                 "from-zone" | "to-zone" => zone_name_options(dev),
@@ -6051,6 +6461,20 @@ fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Ve
                 &["destination-prefix", "protocol", "source-prefix"],
                 &["summary"],
             );
+            if scan.had_earlier_ambiguous {
+                return Vec::new();
+            }
+            if let Some(amb) = &scan.ambiguous_last {
+                return filter_ambiguous_flag_opts(
+                    vec![
+                        opt("destination-prefix", "Destination IP prefix or address"),
+                        opt("protocol", "IP protocol name or number"),
+                        opt("source-prefix", "Source IP prefix or address"),
+                        opt("summary", "Show output summary"),
+                    ],
+                    amb,
+                );
+            }
             if let Some(flag) = scan.expecting_value_for {
                 return match flag {
                     "protocol" => security_protocol_candidates(),
@@ -6104,7 +6528,10 @@ fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Ve
                 "resource-usage" => vec![
                     opt("source-pool", "Show source pool resource usage information"),
                 ],
-                "static" => vec![opt("rule", "Show static NAT rule information")],
+                "static" => vec![
+                    opt("rule", "Show static NAT rule information"),
+                    opt("summary", "Show static NAT summary information"),
+                ],
                 "source" | "destination" => vec![
                     opt("pool", "Show NAT pool information"),
                     opt("rule", "Show NAT rule-set information"),
@@ -6120,10 +6547,14 @@ fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Ve
                     opt("<pool-name>", "Source address pool name"),
                     opt("all", "Display all source NAT pool resource usage"),
                 ],
-                "static" if matches_prefix(&s4, "rule") => vec![
-                    opt("<rule-name>", "Static NAT rule name"),
-                    opt("all", "Display all static NAT rule information"),
-                ],
+                "static" => match resolve_command_name(&s4, &["rule", "summary"]) {
+                    Ok("rule") => vec![
+                        opt("<rule-name>", "Static NAT rule name"),
+                        opt("all", "Display all static NAT rule information"),
+                    ],
+                    Ok("summary") => vec![opt("[Enter]", "Execute this command")],
+                    _ => Vec::new(),
+                },
                 "source" | "destination" => match resolve_command_name(&s4, &["pool", "rule", "summary"]) {
                     Ok("pool") | Ok("rule") => vec![
                         opt("all", "Show all entries"),
@@ -7352,6 +7783,22 @@ fn security_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
                     _ => {}
                 }
             }
+            if rel.len() == 7
+                && rel[2] == "vpn"
+                && rel[4] == "ike"
+                && rel[5] == "proxy-identity"
+            {
+                return match rel[6].as_str() {
+                    "local" | "remote" => {
+                        vec![opt("<ip/prefix>", "Proxy-identity IPv4 CIDR prefix")]
+                    }
+                    "service" => vec![
+                        opt("any", "Any service"),
+                        opt("<service>", "Service or application name"),
+                    ],
+                    _ => Vec::new(),
+                };
+            }
         }
         "flow" => {
             if rel.len() == 2 {
@@ -7409,6 +7856,19 @@ fn security_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
                     opt("all-tcp", "MSS for all TCP packets"),
                     opt("ipsec-vpn", "MSS for IPsec VPN packets"),
                 ];
+            }
+            if rel.len() == 4
+                && rel[2] == "tcp-mss"
+                && matches!(rel[3].as_str(), "all-tcp" | "ipsec-vpn")
+            {
+                return vec![opt("mss", "Maximum segment size (64..65535)")];
+            }
+            if rel.len() == 5
+                && rel[2] == "tcp-mss"
+                && matches!(rel[3].as_str(), "all-tcp" | "ipsec-vpn")
+                && rel[4] == "mss"
+            {
+                return vec![opt("<64..65535>", "TCP maximum segment size in bytes")];
             }
         }
         _ => {}
@@ -8067,6 +8527,68 @@ fn format_ambiguous_err(raw: &str, matches: &[String]) -> String {
     )
 }
 
+fn is_schema_keyword_candidate(k: &str, desc: &str) -> bool {
+    if k.starts_with('<') || k.starts_with('[') {
+        return false;
+    }
+    if !k.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if k != "all" && is_valid_junos_if_token(k, false) {
+        return false;
+    }
+    if desc.starts_with("Configured ")
+        || desc.contains("address book entry")
+        || desc.contains("Address book entry")
+        || desc.contains("Address set")
+        || matches!(
+            desc,
+            "Logical interface"
+                | "Physical interface"
+                | "Logical unit 0"
+                | "Aggregate interface"
+                | "Secure tunnel logical interface"
+                | "Security zone name"
+                | "Zone name"
+                | "Policy name"
+                | "Routing policy"
+                | "Routing instance name"
+                | "VLAN name"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn expand_unambiguous_keyword_with_dynamic(
+    raw_tok: &str,
+    literal_cands: &[&(String, String)],
+) -> Option<String> {
+    if !raw_tok
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        || raw_tok.contains('/')
+        || raw_tok.contains(':')
+        || raw_tok.contains('.')
+    {
+        return None;
+    }
+    let mut kw_matches: Vec<String> = literal_cands
+        .iter()
+        .filter(|(k, d)| is_schema_keyword_candidate(k, d) && matches_prefix(raw_tok, k))
+        .map(|(k, _)| k.clone())
+        .collect();
+    kw_matches.sort();
+    kw_matches.dedup();
+    if kw_matches.len() == 1 {
+        Some(kw_matches.remove(0))
+    } else {
+        None
+    }
+}
+
 fn resolve_single_token_at(
     dev: &Device,
     cand: &ConfigNode,
@@ -8143,8 +8665,12 @@ fn resolve_single_token_at(
         }
     }
 
-    // 5. Dynamic placeholder allowed: keep user-supplied identifier/value verbatim
+    // 5. Dynamic placeholder allowed: still expand unambiguous schema keyword abbreviations,
+    //    otherwise keep user-supplied identifier/value verbatim
     if has_dynamic {
+        if let Some(expanded) = expand_unambiguous_keyword_with_dynamic(raw_tok, &literal_cands) {
+            return Ok(expanded);
+        }
         return Ok(raw_tok.to_string());
     }
 
@@ -8188,6 +8714,9 @@ fn resolve_single_token_at(
         return Ok(canon.clone());
     }
     if union_has_dynamic {
+        if let Some(expanded) = expand_unambiguous_keyword_with_dynamic(raw_tok, &union_literals) {
+            return Ok(expanded);
+        }
         return Ok(raw_tok.to_string());
     }
     let union_prefix: Vec<String> = union_literals
@@ -8203,6 +8732,66 @@ fn resolve_single_token_at(
     }
 
     Err(format!("syntax error: unknown statement '{raw_tok}'"))
+}
+
+/// Validates and canonicalizes a `wildcard delete <path-with-*>` pattern against the Junos schema.
+pub(crate) fn resolve_wildcard_delete_path(
+    dev: &Device,
+    cand: &ConfigNode,
+    base_edit_path: &[String],
+    extra: &[String],
+) -> Result<Vec<String>, String> {
+    let mut cur_path: Vec<String> = base_edit_path.to_vec();
+    let mut out: Vec<String> = base_edit_path.to_vec();
+    let mut saw_wildcard = false;
+
+    for raw_tok in extra {
+        if raw_tok.contains('*') || raw_tok.contains('?') {
+            if !saw_wildcard {
+                // Verify the container at `cur_path` actually permits child statements
+                let has_schema_children = !union_schema_candidates(&cur_path)
+                    .iter()
+                    .all(|(k, _)| k == "[Enter]");
+                let has_cand_children = cand
+                    .get_path(&cur_path)
+                    .is_some_and(|n| !n.children.is_empty());
+                if !has_schema_children && !has_cand_children {
+                    return Err(format!(
+                        "syntax error: invalid wildcard pattern '{raw_tok}' at this hierarchy"
+                    ));
+                }
+                // Pick a representative child key so subsequent segments can still be schema-validated
+                let rep = cand
+                    .get_path(&cur_path)
+                    .and_then(|n| n.children.keys().next().cloned())
+                    .or_else(|| {
+                        union_schema_candidates(&cur_path)
+                            .into_iter()
+                            .find(|(k, _)| k != "[Enter]" && k != "[" && k != "]")
+                            .map(|(k, _)| {
+                                if k.starts_with('<') {
+                                    "placeholder".to_string()
+                                } else {
+                                    k
+                                }
+                            })
+                    })
+                    .unwrap_or_else(|| raw_tok.clone());
+                cur_path.push(rep);
+            } else {
+                cur_path.push(raw_tok.clone());
+            }
+            saw_wildcard = true;
+            out.push(raw_tok.clone());
+            continue;
+        }
+        let resolved =
+            resolve_single_token_at(dev, cand, &cur_path, raw_tok, ConfigPathMode::Existing)?;
+        cur_path.push(resolved.clone());
+        out.push(resolved);
+    }
+
+    Ok(out)
 }
 
 /// Resolves unambiguous Junos schema keyword abbreviations and rejects misspelled/unknown

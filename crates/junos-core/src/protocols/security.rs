@@ -376,6 +376,21 @@ pub struct IpsecVpn {
     pub established: bool,
     #[serde(default)]
     pub sa_cleared: bool,
+    #[serde(default)]
+    pub traffic_triggered: bool,
+    #[serde(default)]
+    pub negotiated_encryption: Option<String>,
+    #[serde(default)]
+    pub negotiated_authentication: Option<String>,
+}
+
+impl IpsecVpn {
+    /// Returns true if this VPN is configured with `establish-tunnels on-traffic`.
+    pub fn is_on_traffic(&self) -> bool {
+        self.establish_tunnels
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("on-traffic"))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -513,6 +528,119 @@ impl SecurityState {
             return false;
         };
         hit.allows_protocol(proto)
+    }
+
+    /// Checks whether outbound transit traffic `(src, dst)` is permitted by the IPsec VPN's
+    /// configured `traffic-selector` (or `proxy-identity`) entries. When neither is configured,
+    /// standard route-based `0.0.0.0/0` VPNs allow all traffic.
+    pub fn ipsec_traffic_selector_allows(
+        &self,
+        vpn_name: &str,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+    ) -> bool {
+        let Some(vpn) = self.ipsec_vpns.get(vpn_name) else {
+            return false;
+        };
+        if !vpn.traffic_selectors.is_empty() {
+            let matched = vpn.traffic_selectors.iter().any(|ts| {
+                let local_ok = ts.local_ip.is_none_or(|c| c.contains(src));
+                let remote_ok = ts.remote_ip.is_none_or(|c| c.contains(dst));
+                local_ok && remote_ok
+            });
+            if !matched {
+                return false;
+            }
+        }
+        if let Some(pi) = &vpn.proxy_identity {
+            let local_ok = pi.local.is_none_or(|c| c.contains(src));
+            let remote_ok = pi.remote.is_none_or(|c| c.contains(dst));
+            if !local_ok || !remote_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Checks whether inbound decrypted traffic `(src, dst)` is permitted by the IPsec VPN's
+    /// configured `traffic-selector` (or `proxy-identity`), where `src` matches `remote-ip`
+    /// and `dst` matches `local-ip`.
+    pub fn ipsec_traffic_selector_allows_inbound(
+        &self,
+        vpn_name: &str,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+    ) -> bool {
+        self.ipsec_traffic_selector_allows(vpn_name, dst, src)
+    }
+
+    /// Resolves the effective `(encryption_algorithm, authentication_algorithm)` for an IPsec VPN,
+    /// honoring peer-negotiated proposals, explicit `proposals`, and `proposal-set`
+    /// (`standard` / `compatible` / `basic`).
+    pub fn effective_proposal_algorithms(&self, vpn_name: &str) -> (String, String) {
+        let default_algos = || ("aes-128-cbc".to_string(), "hmac-sha1-96".to_string());
+        let Some(vpn) = self.ipsec_vpns.get(vpn_name) else {
+            return default_algos();
+        };
+        if let (Some(enc), Some(auth)) = (
+            vpn.negotiated_encryption.as_ref().filter(|s| !s.is_empty()),
+            vpn.negotiated_authentication
+                .as_ref()
+                .filter(|s| !s.is_empty()),
+        ) {
+            return (enc.clone(), auth.clone());
+        }
+        let Some(pol) = vpn
+            .ipsec_policy
+            .as_deref()
+            .and_then(|pn| self.ipsec_policies.get(pn))
+        else {
+            return default_algos();
+        };
+        let props = effective_ipsec_proposals(self, pol);
+        if let Some(prop) = props.first() {
+            let enc = if prop.encryption_algorithm.is_empty() {
+                "aes-128-cbc".to_string()
+            } else {
+                prop.encryption_algorithm.clone()
+            };
+            let auth = if prop.authentication_algorithm.is_empty() {
+                "hmac-sha1-96".to_string()
+            } else {
+                prop.authentication_algorithm.clone()
+            };
+            (enc, auth)
+        } else {
+            default_algos()
+        }
+    }
+
+    /// Resolves the effective `(encryption_algorithm, authentication_algorithm)` for an IKE gateway,
+    /// supporting both explicit `proposals` and `proposal-set` (`standard` / `compatible` / `basic`).
+    pub fn effective_ike_proposal_algorithms(&self, gw_name: &str) -> (String, String) {
+        let default_algos = || ("aes-128-cbc".to_string(), "sha1".to_string());
+        let Some(gw) = self.ike_gateways.get(gw_name) else {
+            return default_algos();
+        };
+        let Some(pol) = self.ike_policies.get(&gw.ike_policy) else {
+            return default_algos();
+        };
+        let props = effective_ike_proposals(self, pol);
+        if let Some(prop) = props.first() {
+            let enc = if prop.encryption_algorithm.is_empty() {
+                "aes-128-cbc".to_string()
+            } else {
+                prop.encryption_algorithm.clone()
+            };
+            let auth = if prop.authentication_algorithm.is_empty() {
+                "sha1".to_string()
+            } else {
+                prop.authentication_algorithm.clone()
+            };
+            (enc, auth)
+        } else {
+            default_algos()
+        }
     }
 
     /// Returns true if `ip` is explicitly covered by a `security nat proxy-arp` entry on `if_name`.
@@ -1077,13 +1205,15 @@ impl SecurityState {
         })
     }
 
-    /// Matches an upstream ICMP error (TimeExceeded / DestUnreachable) against an existing
-    /// flow session using the embedded original packet's 5-tuple (or outer destination IP
-    /// when embedded tuple is unavailable).
+    /// Strictly matches an upstream ICMP error (TimeExceeded / DestUnreachable) against an
+    /// existing flow session using the embedded original packet's 5-tuple, arrival zone,
+    /// and post-NAT wire identity. Never falls back to an unconditional wildcard match so
+    /// spoofed ICMP errors cannot bypass security policy and multi-zone SNAT traceroute
+    /// sessions never cross-match.
     ///
     /// `in_zone` is the zone on which the ICMP error arrived (the session's `to_zone`).
     /// `outer_dst_ip` is the ICMP error's outer IPv4 destination (matching the session's post-SNAT source IP).
-    /// `embedded_orig` optionally provides `(orig_src_ip, orig_dst_ip, orig_proto, orig_src_port, orig_dst_port)`
+    /// `embedded_orig` provides `(orig_src_ip, orig_dst_ip, orig_proto, orig_src_port, orig_dst_port)`
     /// from the ICMP error payload's embedded original IP header.
     #[allow(clippy::too_many_arguments)]
     pub fn find_session_for_icmp_error(
@@ -1092,41 +1222,9 @@ impl SecurityState {
         outer_dst_ip: Ipv4Addr,
         embedded_orig: Option<(Ipv4Addr, Ipv4Addr, u8, u16, u16)>,
     ) -> Option<usize> {
-        if let Some((emb_src, emb_dst, emb_proto, emb_sp, emb_dp)) = embedded_orig {
-            // Exact match against the session's post-NAT (or pre-NAT) forward 5-tuple
-            if let Some(idx) = self.flow_sessions.iter().rposition(|s| {
-                if s.is_ipv6 || s.protocol != emb_proto {
-                    return false;
-                }
-                if let Some(iz) = in_zone {
-                    if s.to_zone != iz {
-                        return false;
-                    }
-                }
-                let eff_src = s.nat_src_ip.unwrap_or(s.src_ip);
-                let eff_dst = s.nat_dst_ip.unwrap_or(s.dst_ip);
-                let eff_sp = s.nat_src_port.unwrap_or(s.src_port);
-                let eff_dp = s.nat_dst_port.unwrap_or(s.dst_port);
-                let ip_ok = (eff_src == emb_src && eff_dst == emb_dst)
-                    || (s.src_ip == emb_src && s.dst_ip == emb_dst);
-                let outer_ok = eff_src == outer_dst_ip || s.src_ip == outer_dst_ip;
-                let ports_ok = if emb_proto == 1 {
-                    (emb_sp == 0 || eff_sp == emb_sp || s.src_port == emb_sp)
-                        && (emb_dp == 0 || s.dst_port == emb_dp)
-                } else {
-                    (eff_sp == emb_sp || s.src_port == emb_sp)
-                        && (eff_dp == emb_dp || s.dst_port == emb_dp)
-                };
-                ip_ok && outer_ok && ports_ok
-            }) {
-                return Some(idx);
-            }
-        }
-        // Fallback when simulator ICMP error lacks embedded header: match most recent session
-        // whose post-SNAT (or original) source IP equals the ICMP error's outer destination IP
-        // and whose egress zone matches the zone where the error arrived.
+        let (emb_src, emb_dst, emb_proto, emb_sp, emb_dp) = embedded_orig?;
         self.flow_sessions.iter().rposition(|s| {
-            if s.is_ipv6 {
+            if s.is_ipv6 || s.protocol != emb_proto {
                 return false;
             }
             if let Some(iz) = in_zone {
@@ -1135,7 +1233,26 @@ impl SecurityState {
                 }
             }
             let eff_src = s.nat_src_ip.unwrap_or(s.src_ip);
-            eff_src == outer_dst_ip || s.src_ip == outer_dst_ip
+            let eff_dst = s.nat_dst_ip.unwrap_or(s.dst_ip);
+            let eff_sp = s.nat_src_port.unwrap_or(s.src_port);
+            let eff_dp = s.nat_dst_port.unwrap_or(s.dst_port);
+            let ip_ok = eff_src == outer_dst_ip && eff_src == emb_src && eff_dst == emb_dst;
+            if !ip_ok {
+                return false;
+            }
+            if emb_proto == 1 {
+                // Exact ICMP Echo ID match against `eff_sp` (real ICMP ID / PAT-translated ID).
+                // Only treat session `src_port == 0 && nat_src_port.is_none()` as legacy-unspecified
+                // when the session itself had no ICMP Echo ID recorded.
+                let id_ok = if eff_sp != 0 {
+                    eff_sp == emb_sp
+                } else {
+                    s.nat_src_port.is_none() && s.src_port == 0
+                };
+                id_ok && eff_dp == emb_dp
+            } else {
+                eff_sp == emb_sp && eff_dp == emb_dp
+            }
         })
     }
 
@@ -2465,6 +2582,9 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                         traffic_selectors,
                         established: false,
                         sa_cleared: false,
+                        traffic_triggered: false,
+                        negotiated_encryption: None,
+                        negotiated_authentication: None,
                     },
                 );
             }
@@ -3240,32 +3360,35 @@ fn ike_proposals_compatible(
     })
 }
 
-fn ipsec_policies_compatible(
+/// Negotiates the first mutually compatible IPsec proposal `(encryption, authentication)`
+/// between `my_pol` and `peer_pol` (honoring PFS, explicit `proposals`, and `proposal-set`).
+/// Returns `Some((enc, auth))` if compatible, `None` otherwise.
+fn negotiate_ipsec_policy(
     my_sec: &SecurityState,
     my_pol: &IpsecPolicy,
     peer_sec: &SecurityState,
     peer_pol: &IpsecPolicy,
-) -> bool {
+) -> Option<(String, String)> {
     let pfs_match = match (&my_pol.pfs_keys, &peer_pol.pfs_keys) {
         (None, None) => true,
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         _ => false,
     };
     if !pfs_match {
-        return false;
+        return None;
     }
     let my_has_any_spec = !my_pol.proposals.is_empty() || my_pol.proposal_set.is_some();
     let peer_has_any_spec = !peer_pol.proposals.is_empty() || peer_pol.proposal_set.is_some();
     if !my_has_any_spec && !peer_has_any_spec {
-        return true;
+        return Some(("aes-128-cbc".into(), "hmac-sha1-96".into()));
     }
     let my_props = effective_ipsec_proposals(my_sec, my_pol);
     let peer_props = effective_ipsec_proposals(peer_sec, peer_pol);
     if my_props.is_empty() || peer_props.is_empty() {
-        return false;
+        return None;
     }
-    my_props.iter().any(|mp| {
-        peer_props.iter().any(|pp| {
+    for mp in &my_props {
+        if peer_props.iter().any(|pp| {
             mp.protocol.eq_ignore_ascii_case(&pp.protocol)
                 && mp
                     .authentication_algorithm
@@ -3273,8 +3396,21 @@ fn ipsec_policies_compatible(
                 && mp
                     .encryption_algorithm
                     .eq_ignore_ascii_case(&pp.encryption_algorithm)
-        })
-    })
+        }) {
+            let enc = if mp.encryption_algorithm.is_empty() {
+                "aes-128-cbc".to_string()
+            } else {
+                mp.encryption_algorithm.clone()
+            };
+            let auth = if mp.authentication_algorithm.is_empty() {
+                "hmac-sha1-96".to_string()
+            } else {
+                mp.authentication_algorithm.clone()
+            };
+            return Some((enc, auth));
+        }
+    }
+    None
 }
 
 fn ike_identities_compatible(my_gw: &IkeGateway, peer_gw: &IkeGateway) -> bool {
@@ -3326,21 +3462,17 @@ fn ipsec_selectors_compatible(my_vpn: &IpsecVpn, peer_vpn: &IpsecVpn) -> bool {
     true
 }
 
-/// Strictly enforces `allows_host_inbound_service(ext_if, "ike")` whenever the gateway's
-/// external interface is bound to a security zone (and denies unbound interfaces on SRX when
-/// security zones exist).
+/// Strictly requires an explicit `external-interface` on the IKE gateway and enforces
+/// `allows_host_inbound_service_for_kind(kind, ext_if, "ike")` (denying unbound interfaces on SRX).
 fn gw_allows_ike_inbound(
     sec: &SecurityState,
     kind: DeviceKind,
     gw: &IkeGateway,
 ) -> bool {
     let Some(ext_if) = gw.external_interface.as_deref() else {
-        return true;
+        return false;
     };
-    if sec.zone_for_interface(ext_if).is_some() {
-        return sec.allows_host_inbound_service(ext_if, "ike");
-    }
-    kind != DeviceKind::Srx || sec.zones.is_empty()
+    sec.allows_host_inbound_service_for_kind(kind, ext_if, "ike")
 }
 
 fn ipsec_l3_next_hop(dev: &Device, dst_ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
@@ -3438,9 +3570,62 @@ fn ipsec_can_reach_peer_l3(
     false
 }
 
+/// Triggers on-demand Phase 1/2 SA negotiation for a VPN configured with
+/// `establish-tunnels on-traffic` when interesting traffic `(src_ip, dst_ip)` hits `bind_if`.
+/// Returns `true` if the VPN is established (either already up or brought up by this trigger),
+/// and `false` if blocked by `traffic-selector`, cleared, or peer-unreachable/incompatible.
+pub fn trigger_ipsec_on_traffic(
+    topo: &mut Topology,
+    dev_id: DeviceId,
+    bind_if: &str,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+) -> bool {
+    let vpn_name = {
+        let Some(dev) = topo.devices.get(&dev_id) else {
+            return false;
+        };
+        let Some(vpn) = dev
+            .security
+            .ipsec_vpns
+            .values()
+            .find(|v| v.bind_interface.as_deref() == Some(bind_if))
+        else {
+            return false;
+        };
+        if vpn.sa_cleared {
+            return false;
+        }
+        if !dev
+            .security
+            .ipsec_traffic_selector_allows(&vpn.name, src_ip, dst_ip)
+        {
+            return false;
+        }
+        if vpn.established {
+            return true;
+        }
+        if !vpn.is_on_traffic() {
+            return false;
+        }
+        vpn.name.clone()
+    };
+
+    if let Some(dev) = topo.devices.get_mut(&dev_id) {
+        if let Some(vpn) = dev.security.ipsec_vpns.get_mut(&vpn_name) {
+            vpn.traffic_triggered = true;
+        }
+    }
+    recompute_ipsec_sas(topo);
+
+    topo.devices
+        .get(&dev_id)
+        .and_then(|d| d.security.ipsec_vpns.get(&vpn_name))
+        .is_some_and(|v| v.established)
+}
+
 pub fn recompute_ipsec_sas(topo: &mut Topology) {
     let dev_ids: Vec<_> = topo.devices.keys().copied().collect();
-    let single_device_topology = topo.devices.len() == 1;
     let snapshots: BTreeMap<_, _> = dev_ids
         .iter()
         .filter_map(|id| {
@@ -3461,7 +3646,7 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
         if sec_snap.ike_gateways.is_empty() && sec_snap.ipsec_vpns.is_empty() {
             continue;
         }
-        // Track (gw_up, Option<(peer_id, matched_peer_gw_name)>)
+        // Track (gw_peer_compatible, Option<(peer_id, matched_peer_gw_name)>)
         let mut gw_results: BTreeMap<String, (bool, Option<(DeviceId, String)>)> = BTreeMap::new();
         for (gname, gw) in &sec_snap.ike_gateways {
             let mut up = false;
@@ -3524,23 +3709,27 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
                                 matched_peer = Some((peer_id, pgname.clone()));
                                 break;
                             }
-                        } else if single_device_topology {
-                            // Standalone single-device topology only: validate local policy & proposals
-                            let props_valid = (my_pol.proposals.is_empty()
-                                && my_pol.proposal_set.is_none())
-                                || !effective_ike_proposals(sec_snap, my_pol).is_empty();
-                            up = props_valid;
                         }
-                        // When topo.devices.len() > 1 and no device owns `peer_ip` (or peer interface is down),
-                        // NEVER fake UP: peer is unreachable / misconfigured -> DOWN.
+                        // Never fake UP when no reachable, compatible peer exists (even in a single-device topology).
                     }
                 }
             }
             gw_results.insert(gname.clone(), (up, matched_peer));
         }
 
-        let mut vpn_results: BTreeMap<String, bool> = BTreeMap::new();
+        // Per-VPN result: (established, st0_standby_up, Option<(enc, auth)>)
+        type VpnRecomputeResult = (bool, bool, Option<(String, String)>);
+        let mut vpn_results: BTreeMap<String, VpnRecomputeResult> = BTreeMap::new();
+        // Track whether each IKE gateway has any VPNs and whether ALL VPNs on it are waiting
+        // in `establish-tunnels on-traffic` idle mode (not triggered yet).
+        let mut gw_has_vpn: BTreeSet<String> = BTreeSet::new();
+        let mut gw_all_vpns_idle_on_traffic: BTreeMap<String, bool> = BTreeMap::new();
+
         for (vname, vpn) in &sec_snap.ipsec_vpns {
+            if let Some(gname) = &vpn.ike_gateway {
+                gw_has_vpn.insert(gname.clone());
+                gw_all_vpns_idle_on_traffic.entry(gname.clone()).or_insert(true);
+            }
             let gw_entry = vpn
                 .ike_gateway
                 .as_deref()
@@ -3549,50 +3738,98 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
                 .ipsec_policy
                 .as_ref()
                 .and_then(|p| sec_snap.ipsec_policies.get(p));
-            let up = if !vpn.sa_cleared {
+            let mut this_vpn_idle_on_traffic = false;
+            let (established, st0_up, negotiated) = if !vpn.sa_cleared {
                 match (gw_entry, my_ipsec_pol) {
                     (Some((true, Some((peer_id, peer_gw_name)))), Some(my_pol)) => {
                         let (_, _, peer_sec, _) = &snapshots[peer_id];
-                        peer_sec.ipsec_vpns.values().any(|pvpn| {
-                            !pvpn.sa_cleared
-                                && pvpn.ike_gateway.as_deref() == Some(peer_gw_name.as_str())
-                                && ipsec_selectors_compatible(vpn, pvpn)
-                                && pvpn
-                                    .ipsec_policy
-                                    .as_ref()
-                                    .and_then(|pp| peer_sec.ipsec_policies.get(pp))
-                                    .is_some_and(|peer_pol| {
-                                        ipsec_policies_compatible(
-                                            sec_snap, my_pol, peer_sec, peer_pol,
-                                        )
-                                    })
-                        })
+                        let mut matched_algos: Option<(String, String)> = None;
+                        let mut should_establish = false;
+                        for pvpn in peer_sec.ipsec_vpns.values() {
+                            if pvpn.sa_cleared
+                                || pvpn.ike_gateway.as_deref() != Some(peer_gw_name.as_str())
+                                || !ipsec_selectors_compatible(vpn, pvpn)
+                            {
+                                continue;
+                            }
+                            let Some(peer_pol) = pvpn
+                                .ipsec_policy
+                                .as_ref()
+                                .and_then(|pp| peer_sec.ipsec_policies.get(pp))
+                            else {
+                                continue;
+                            };
+                            if let Some(algos) =
+                                negotiate_ipsec_policy(sec_snap, my_pol, peer_sec, peer_pol)
+                            {
+                                matched_algos = Some(algos);
+                                let initiated = !vpn.is_on_traffic()
+                                    || !pvpn.is_on_traffic()
+                                    || vpn.traffic_triggered
+                                    || pvpn.traffic_triggered;
+                                if initiated {
+                                    should_establish = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(algos) = matched_algos {
+                            if !should_establish {
+                                this_vpn_idle_on_traffic = true;
+                            }
+                            // If `on-traffic` peer is compatible and waiting for traffic, keep `st0.x`
+                            // link_up so static routes via `st0.x` stay active to trigger negotiation.
+                            (should_establish, true, Some(algos))
+                        } else {
+                            (false, false, None)
+                        }
                     }
-                    (Some((true, None)), Some(my_pol)) if single_device_topology => {
-                        // Standalone single-device topology only: validate local IPsec policy & proposals
-                        (my_pol.proposals.is_empty() && my_pol.proposal_set.is_none())
-                            || !effective_ipsec_proposals(sec_snap, my_pol).is_empty()
-                    }
-                    _ => false,
+                    _ => (false, false, None),
                 }
             } else {
-                false
+                (false, false, None)
             };
-            vpn_results.insert(vname.clone(), up);
+            if !this_vpn_idle_on_traffic {
+                if let Some(gname) = &vpn.ike_gateway {
+                    gw_all_vpns_idle_on_traffic.insert(gname.clone(), false);
+                }
+            }
+            vpn_results.insert(vname.clone(), (established, st0_up, negotiated));
         }
 
         if let Some(dev) = topo.devices.get_mut(&id) {
-            for (gname, (up, _)) in gw_results {
+            for (gname, (peer_ok, _)) in gw_results {
                 if let Some(gw) = dev.security.ike_gateways.get_mut(&gname) {
-                    gw.established = up;
+                    // Keep Phase 1 IKE SA DOWN only when all VPNs on this gateway are explicitly
+                    // configured `establish-tunnels on-traffic` and idle waiting for traffic.
+                    // Phase 2 IPsec proposal/PFS mismatch still lets Phase 1 IKE establish!
+                    let idle_on_traffic = gw_has_vpn.contains(&gname)
+                        && gw_all_vpns_idle_on_traffic
+                            .get(&gname)
+                            .copied()
+                            .unwrap_or(false);
+                    gw.established = peer_ok && !idle_on_traffic;
                 }
             }
-            for (vname, up) in vpn_results {
+            for (vname, (up, st0_up, negotiated)) in vpn_results {
                 if let Some(vpn) = dev.security.ipsec_vpns.get_mut(&vname) {
+                    if !up {
+                        vpn.traffic_triggered = false;
+                    }
                     vpn.established = up;
+                    match negotiated {
+                        Some((enc, auth)) => {
+                            vpn.negotiated_encryption = Some(enc);
+                            vpn.negotiated_authentication = Some(auth);
+                        }
+                        None => {
+                            vpn.negotiated_encryption = None;
+                            vpn.negotiated_authentication = None;
+                        }
+                    }
                     if let Some(bind_if) = &vpn.bind_interface {
                         if let Some(iface) = dev.interfaces.get_mut(bind_if) {
-                            iface.link_up = up && iface.admin_up;
+                            iface.link_up = st0_up && iface.admin_up;
                         }
                     }
                 }

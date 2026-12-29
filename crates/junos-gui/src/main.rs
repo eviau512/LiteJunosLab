@@ -322,7 +322,6 @@ impl eframe::App for LabApp {
             if !is_open {
                 continue;
             }
-            let before_topo = self.topology.clone();
             let outcome = if let Some(win) = self.pc_windows.get_mut(&did) {
                 Some(show_pc_window(
                     ctx,
@@ -335,8 +334,10 @@ impl eframe::App for LabApp {
                 None
             };
             if let Some(out) = outcome {
-                if out.mutated {
-                    self.record_before_snapshot(before_topo, out.label, out.coalesce_key);
+                if let Some((before, label)) = out.undo_before {
+                    self.record_before_snapshot(before, label, out.coalesce_key);
+                } else if out.mutated {
+                    self.dirty = true;
                 }
             }
         }
@@ -801,5 +802,29 @@ mod tests {
         assert_eq!(new_dev.kind, DeviceKind::Srx);
         assert_eq!(app.selected_device, Some(new_dev.id));
         assert!(egui::DragAndDrop::payload::<PaletteItem>(&ctx).is_none());
+    }
+
+    #[test]
+    fn test_p0_23_open_pc_window_idle_frames_do_not_clone_or_spam_undo() {
+        let (ctx, mut app) = make_test_ctx_and_app();
+        let pc1 = app.topology.add_device(DeviceKind::Pc, [200.0, 200.0]);
+        app.open_device_console(pc1);
+        assert_eq!(app.history.undo_stack.len(), 0);
+
+        for _ in 0..10 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let win = app.pc_windows.get_mut(&pc1).unwrap();
+                let out = show_pc_window(ctx, pc1, win, &mut app.topology, &mut app.engine);
+                assert!(!out.snapshotted, "idle frame must not clone Topology");
+                assert!(!out.mutated);
+                assert!(out.undo_before.is_none());
+            });
+        }
+        assert_eq!(app.history.undo_stack.len(), 0);
+        assert!(!app.dirty);
     }
 }

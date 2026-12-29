@@ -52,9 +52,13 @@ fn test_show_platform_and_os_mode_gating() {
         assert!(err, "Router should reject '{cmd}', got ok: {msg}");
     }
 
-    // Legacy-only rejected on ELS switch, allowed on Legacy switch
+    // Legacy-only rejected on ELS switch, allowed on Legacy switch (PoE is supported on both ELS and Legacy switches)
+    let (poe_err_els, poe_msg_els) = op(&mut topo, &mut engine, l2, "show poe controller");
+    assert!(!poe_err_els, "ELS switch should accept 'show poe controller', got err: {poe_msg_els}");
+    let (poe_err_leg, poe_msg_leg) = op(&mut topo, &mut engine, l2_leg, "show poe controller");
+    assert!(!poe_err_leg, "Legacy switch should accept 'show poe controller', got err: {poe_msg_leg}");
+
     for cmd in [
-        "show poe controller",
         "show ethernet-switching mac-learning-log",
         "show ethernet-switching statistics",
     ] {

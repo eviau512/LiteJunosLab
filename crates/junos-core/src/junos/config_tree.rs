@@ -24,6 +24,8 @@ pub struct ConfigNode {
     pub child_order: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub protected: bool,
+    #[serde(skip)]
+    pub inherited_from: Option<String>,
 }
 
 impl PartialEq for ConfigNode {
@@ -52,6 +54,7 @@ impl ConfigNode {
             annotation: None,
             child_order: Vec::new(),
             protected: false,
+            inherited_from: None,
         }
     }
 
@@ -175,7 +178,7 @@ impl ConfigNode {
             .checked_sub(2)
             .map(|idx| path_to_parent[idx].as_str());
         match parent {
-            "protocol" | "destination-port" | "source-port" => {
+            "protocol" | "destination-port" | "source-port" | "icmp-type" => {
                 // Multi-value under firewall/policy `from` and security `match`
                 !matches!(grandparent, Some("from") | Some("match"))
             }
@@ -250,18 +253,17 @@ impl ConfigNode {
             | "authentication-method"
             | "lifetime-seconds"
             | "inactivity-timeout"
-            | "icmp-type"
             | "version"
             | "ttl"
             | "loops"
             | "load-balance"
-            | "local-as"
             | "ascii-text"
             | "hexadecimal"
             | "root-login"
             | "protocol-version"
             | "encrypted-password"
             | "establish-tunnels"
+            | "proposal-set"
             | "reference-bandwidth"
             | "external-preference"
             | "minimum-links"
@@ -715,6 +717,14 @@ impl ConfigNode {
                             }) {
                                 return true;
                             }
+                        } else if parent == "local-as" && elem.parse::<u32>().is_ok() {
+                            if cur
+                                .children
+                                .iter()
+                                .any(|(k, v)| k.parse::<u32>().is_ok() && v.has_protected_descendant())
+                            {
+                                return true;
+                            }
                         } else if Self::is_single_value_parent_at(&full_prefix)
                             && cur.children.values().any(Self::has_protected_descendant)
                         {
@@ -755,6 +765,14 @@ impl ConfigNode {
                         .children
                         .iter()
                         .any(|(k, v)| k != "import" && k != "export" && v.has_protected_descendant())
+                    {
+                        return true;
+                    }
+                } else if parent == "local-as" && tok.parse::<u32>().is_ok() {
+                    if cur
+                        .children
+                        .iter()
+                        .any(|(k, v)| k.parse::<u32>().is_ok() && v.has_protected_descendant())
                     {
                         return true;
                     }
@@ -813,6 +831,9 @@ impl ConfigNode {
                         } else if parent == "vrf-target" && elem != "import" && elem != "export" {
                             cur.children.retain(|k, _| k == "import" || k == "export");
                             cur.child_order.retain(|k| k == "import" || k == "export");
+                        } else if parent == "local-as" && elem.parse::<u32>().is_ok() {
+                            cur.children.retain(|k, _| k.parse::<u32>().is_err());
+                            cur.child_order.retain(|k| k.parse::<u32>().is_err());
                         } else if Self::is_single_value_parent_at(&full_prefix) {
                             cur.children.clear();
                             cur.child_order.clear();
@@ -840,6 +861,10 @@ impl ConfigNode {
                     // Only overwrite sibling direct targets so `import`/`export` subtrees survive.
                     cur.children.retain(|k, _| k == "import" || k == "export");
                     cur.child_order.retain(|k| k == "import" || k == "export");
+                } else if parent == "local-as" && tok.parse::<u32>().is_ok() {
+                    // Only overwrite sibling numeric ASN so `private`/`no-prepend-global-as`/`loops`/`alias` survive.
+                    cur.children.retain(|k, _| k.parse::<u32>().is_err());
+                    cur.child_order.retain(|k| k.parse::<u32>().is_err());
                 } else if Self::is_single_value_parent_at(&full_prefix) {
                     cur.children.clear();
                     cur.child_order.clear();
@@ -1171,6 +1196,7 @@ impl ConfigNode {
                 let mut cloned = ConfigNode::new();
                 cloned.active = v.active;
                 cloned.annotation = v.annotation.clone();
+                cloned.inherited_from = Some(group_name.to_string());
                 let mut next_path = cur_path.to_vec();
                 next_path.push(k.clone());
                 Self::merge_group_defaults_at(&mut cloned, v, group_name, &next_path);
@@ -1435,12 +1461,27 @@ impl ConfigNode {
         }
     }
 
+    /// Removes a subtree unconditionally on a staging copy (used by `load update relative`
+    /// before checking `rollback_alters_protected` against the live candidate).
+    pub(crate) fn clear_subtree_unchecked(&mut self, path: &[String]) {
+        if path.is_empty() {
+            *self = ConfigNode::new();
+            return;
+        }
+        let parent_path = &path[..path.len() - 1];
+        let leaf = &path[path.len() - 1];
+        if let Some(parent) = self.get_path_mut(parent_path) {
+            parent.children.remove(leaf);
+            parent.child_order.retain(|k| k != leaf);
+        }
+    }
+
     pub fn render_hierarchical(&self, path: &[String]) -> String {
         let Some(node) = self.get_path(path) else {
             return String::new();
         };
         let mut out = String::new();
-        Self::render_node_indented(node, 0, &mut out);
+        Self::render_node_indented(node, 0, false, None, &mut out);
         out
     }
 
@@ -1604,7 +1645,12 @@ impl ConfigNode {
 
     pub fn render_with_inheritance(&self, path: &[String]) -> String {
         let expanded = self.expanded_with_groups();
-        expanded.render_hierarchical(path)
+        let Some(node) = expanded.get_path(path) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        Self::render_node_indented(node, 0, true, None, &mut out);
+        out
     }
 
     pub fn expand_apply_groups(node: &mut ConfigNode, groups: &ConfigNode) {
@@ -1719,7 +1765,13 @@ impl ConfigNode {
         }
     }
 
-    fn render_node_indented(node: &ConfigNode, indent: usize, out: &mut String) {
+    fn render_node_indented(
+        node: &ConfigNode,
+        indent: usize,
+        show_inheritance: bool,
+        parent_inh: Option<&str>,
+        out: &mut String,
+    ) {
         let pad = "    ".repeat(indent);
         for (k, child) in node.ordered_children() {
             if let Some(ann) = &child.annotation {
@@ -1734,21 +1786,61 @@ impl ConfigNode {
             }
             let qk = quote_config_token(k);
             if child.children.is_empty() {
+                if show_inheritance {
+                    if let Some(g) = child.inherited_from.as_deref() {
+                        out.push_str(&format!("{pad}## inherited from group '{g}'\n"));
+                    }
+                }
                 out.push_str(&format!("{pad}{prefix}{qk};\n"));
             } else if child.children.len() == 1 {
                 // Keep Junos concise leaf-pair formatting where natural
                 let (ck, cc) = child.children.iter().next().unwrap();
                 if cc.children.is_empty() && cc.active && !cc.protected && cc.annotation.is_none() {
+                    if show_inheritance {
+                        if let Some(g) = child
+                            .inherited_from
+                            .as_deref()
+                            .or(cc.inherited_from.as_deref())
+                        {
+                            out.push_str(&format!("{pad}## inherited from group '{g}'\n"));
+                        }
+                    }
                     let qck = quote_config_token(ck);
                     out.push_str(&format!("{pad}{prefix}{qk} {qck};\n"));
                 } else {
+                    if show_inheritance {
+                        if let Some(g) = child.inherited_from.as_deref() {
+                            if parent_inh != Some(g) {
+                                out.push_str(&format!("{pad}## inherited from group '{g}'\n"));
+                            }
+                        }
+                    }
                     out.push_str(&format!("{pad}{prefix}{qk} {{\n"));
-                    Self::render_node_indented(child, indent + 1, out);
+                    Self::render_node_indented(
+                        child,
+                        indent + 1,
+                        show_inheritance,
+                        child.inherited_from.as_deref().or(parent_inh),
+                        out,
+                    );
                     out.push_str(&format!("{pad}}}\n"));
                 }
             } else {
+                if show_inheritance {
+                    if let Some(g) = child.inherited_from.as_deref() {
+                        if parent_inh != Some(g) {
+                            out.push_str(&format!("{pad}## inherited from group '{g}'\n"));
+                        }
+                    }
+                }
                 out.push_str(&format!("{pad}{prefix}{qk} {{\n"));
-                Self::render_node_indented(child, indent + 1, out);
+                Self::render_node_indented(
+                    child,
+                    indent + 1,
+                    show_inheritance,
+                    child.inherited_from.as_deref().or(parent_inh),
+                    out,
+                );
                 out.push_str(&format!("{pad}}}\n"));
             }
         }
@@ -2067,6 +2159,9 @@ impl JunosConfigState {
                 }
             }
         }
+        if kind == DeviceKind::Srx && effective.children.get("poe").is_some_and(|n| n.active) {
+            return Err("error: 'poe' is not supported on SRX".into());
+        }
         Self::validate_effective_node_for_kind(
             effective,
             os_mode,
@@ -2108,12 +2203,6 @@ impl JunosConfigState {
                     {
                         return Err(
                             "error: 'ethernet-switching-options' is Legacy Non-ELS syntax; not valid in Modern ELS mode."
-                                .into(),
-                        );
-                    }
-                    if node.children.get("poe").is_some_and(|n| n.active) {
-                        return Err(
-                            "error: 'poe' is Legacy Non-ELS syntax; not valid in Modern ELS mode."
                                 .into(),
                         );
                     }
@@ -2844,7 +2933,7 @@ pub fn apply_junos_config(device: &mut Device) {
     let mut vlan_if_bindings: BTreeMap<String, Vec<u16>> = BTreeMap::new();
     if let Some(vlans_node) = active.children.get("vlans").filter(|n| n.active) {
         for (vname, vnode) in &vlans_node.children {
-            if !vnode.active {
+            if !vnode.active || is_group_meta_key(vname) {
                 continue;
             }
             let no_mac_learning = vnode
@@ -3495,21 +3584,26 @@ pub fn apply_junos_config(device: &mut Device) {
         .get_path(&["poe".into(), "interface".into()])
         .filter(|n| n.active)
     {
-        for (if_spec, inode) in &poe_ifs.children {
-            if !inode.active || !inode.children.get("disable").is_some_and(|n| n.active) {
-                continue;
-            }
-            if if_spec == "all" {
-                for iface in device.interfaces.values_mut() {
-                    if !iface.is_logical {
-                        iface.poe_disabled = true;
-                    }
-                }
-            } else {
-                let phys = if_spec.split('.').next().unwrap_or(if_spec);
-                if let Some(iface) = device.interfaces.get_mut(phys) {
+        // Pass 1: Apply `poe interface all disable` baseline first
+        if poe_ifs
+            .children
+            .get("all")
+            .is_some_and(|n| n.active && n.children.get("disable").is_some_and(|d| d.active))
+        {
+            for iface in device.interfaces.values_mut() {
+                if !iface.is_logical && iface.name != "lo0" {
                     iface.poe_disabled = true;
                 }
+            }
+        }
+        // Pass 2: Specific per-interface PoE entries override `all disable`
+        for (if_spec, inode) in &poe_ifs.children {
+            if if_spec == "all" || is_group_meta_key(if_spec) || !inode.active {
+                continue;
+            }
+            let phys = if_spec.split('.').next().unwrap_or(if_spec);
+            if let Some(iface) = device.interfaces.get_mut(phys) {
+                iface.poe_disabled = inode.children.get("disable").is_some_and(|n| n.active);
             }
         }
     }
@@ -4304,6 +4398,7 @@ fn migrate_config_node(node: &ConfigNode, target: SwitchOsMode, path: &[String])
         annotation: node.annotation.clone(),
         child_order: Vec::new(),
         protected: node.protected,
+        inherited_from: node.inherited_from.clone(),
     };
     for (k, child) in node.ordered_children() {
         let mut child_path = path.to_vec();
@@ -4653,12 +4748,16 @@ fn validate_static_pref(node: &ConfigNode, ctx: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_group_meta_key(key: &str) -> bool {
+    matches!(key, "apply-groups" | "apply-groups-except")
+}
+
 fn validate_static_routes_v4(st: &ConfigNode, root: &ConfigNode, ctx: &str) -> Result<(), String> {
     let Some(routes) = st.children.get("route").filter(|n| n.active) else {
         return Ok(());
     };
     for (pfx, rnode) in routes.ordered_children() {
-        if !rnode.active {
+        if !rnode.active || is_group_meta_key(pfx) {
             continue;
         }
         if pfx.parse::<Ipv4Cidr>().is_err() {
@@ -4667,7 +4766,7 @@ fn validate_static_routes_v4(st: &ConfigNode, root: &ConfigNode, ctx: &str) -> R
         validate_static_pref(rnode, &format!("for static route {pfx}{ctx}"))?;
         if let Some(nh) = rnode.children.get("next-hop").filter(|n| n.active) {
             for (nh_s, nhc) in nh.ordered_children() {
-                if !nhc.active {
+                if !nhc.active || is_group_meta_key(nh_s) {
                     continue;
                 }
                 if nh_s.parse::<Ipv4Addr>().is_err() && !is_valid_if_next_hop(root, nh_s) {
@@ -4683,7 +4782,7 @@ fn validate_static_routes_v4(st: &ConfigNode, root: &ConfigNode, ctx: &str) -> R
             .filter(|n| n.active)
         {
             for (nh_s, qnode) in qnh.ordered_children() {
-                if !qnode.active {
+                if !qnode.active || is_group_meta_key(nh_s) {
                     continue;
                 }
                 if nh_s.parse::<Ipv4Addr>().is_err() && !is_valid_if_next_hop(root, nh_s) {
@@ -4706,7 +4805,7 @@ fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> 
         return Ok(());
     };
     for (pfx, rnode) in routes6.ordered_children() {
-        if !rnode.active {
+        if !rnode.active || is_group_meta_key(pfx) {
             continue;
         }
         if pfx.parse::<Ipv6Cidr>().is_err() {
@@ -4715,7 +4814,7 @@ fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> 
         validate_static_pref(rnode, &format!("for IPv6 static route {pfx}{ctx}"))?;
         if let Some(nh) = rnode.children.get("next-hop").filter(|n| n.active) {
             for (nh_s, nhc) in nh.ordered_children() {
-                if nhc.active && nh_s.parse::<Ipv6Addr>().is_err() {
+                if nhc.active && !is_group_meta_key(nh_s) && nh_s.parse::<Ipv6Addr>().is_err() {
                     return Err(format!(
                         "error: invalid IPv6 next-hop '{nh_s}' for static route {pfx}{ctx}"
                     ));
@@ -4728,7 +4827,7 @@ fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> 
             .filter(|n| n.active)
         {
             for (nh_s, qnode) in qnh.ordered_children() {
-                if !qnode.active {
+                if !qnode.active || is_group_meta_key(nh_s) {
                     continue;
                 }
                 if nh_s.parse::<Ipv6Addr>().is_err() && !is_valid_if_next_hop(root, nh_s) {
@@ -4796,7 +4895,7 @@ fn validate_active_semantics(
 
     if let Some(vlans) = root.children.get("vlans").filter(|n| n.active) {
         for (vname, vnode) in vlans.ordered_children() {
-            if !vnode.active {
+            if !vnode.active || is_group_meta_key(vname) {
                 continue;
             }
             defined_vlans.insert(vname.clone());
@@ -4876,7 +4975,7 @@ fn validate_active_semantics(
             }
             if let Some(v_ifs) = vnode.children.get("interface").filter(|n| n.active) {
                 for (if_spec, cnode) in v_ifs.ordered_children() {
-                    if !cnode.active {
+                    if !cnode.active || is_group_meta_key(if_spec) {
                         continue;
                     }
                     let base = if_spec.split('.').next().unwrap_or(if_spec);
@@ -4894,12 +4993,20 @@ fn validate_active_semantics(
     let mut defined_filters_v4 = BTreeSet::new();
     let mut defined_filters_v6 = BTreeSet::new();
     if let Some(fw) = root.children.get("firewall").filter(|n| n.active) {
+        // Junos shorthand `[edit firewall filter <name>]` defines IPv4 filters
+        if let Some(f4_short) = fw.children.get("filter").filter(|n| n.active) {
+            for (fname, fnode) in &f4_short.children {
+                if fnode.active && !is_group_meta_key(fname) {
+                    defined_filters_v4.insert(fname.clone());
+                }
+            }
+        }
         if let Some(f4) = fw
             .get_path(&["family".into(), "inet".into(), "filter".into()])
             .filter(|n| n.active)
         {
             for (fname, fnode) in &f4.children {
-                if fnode.active {
+                if fnode.active && !is_group_meta_key(fname) {
                     defined_filters_v4.insert(fname.clone());
                 }
             }
@@ -4909,7 +5016,7 @@ fn validate_active_semantics(
             .filter(|n| n.active)
         {
             for (fname, fnode) in &f6.children {
-                if fnode.active {
+                if fnode.active && !is_group_meta_key(fname) {
                     defined_filters_v6.insert(fname.clone());
                 }
             }
@@ -4921,7 +5028,7 @@ fn validate_active_semantics(
         .filter(|n| n.active)
     {
         for (pname, pnode) in &ps.children {
-            if pnode.active {
+            if pnode.active && !is_group_meta_key(pname) {
                 defined_policies.insert(pname.clone());
             }
         }
@@ -4947,7 +5054,7 @@ fn validate_active_semantics(
     // 2. Validate interfaces: existence, mtu, mac, vlan-tagging, 802.3ad, CIDRs, filters, conflicts, VRRP, VLAN refs
     if let Some(ifs) = root.children.get("interfaces").filter(|n| n.active) {
         for (if_name, if_node) in ifs.ordered_children() {
-            if !if_node.active {
+            if !if_node.active || is_group_meta_key(if_name) {
                 continue;
             }
             if !is_valid_interface_name_for_kind(if_name, kind, is_switch) {
@@ -5028,7 +5135,7 @@ fn validate_active_semantics(
 
             if let Some(units) = if_node.children.get("unit").filter(|n| n.active) {
                 for (uid, u_node) in units.ordered_children() {
-                    if !u_node.active {
+                    if !u_node.active || is_group_meta_key(uid) {
                         continue;
                     }
                     if let Some(vid_s) = u_node
@@ -5081,7 +5188,7 @@ fn validate_active_semantics(
                     if let Some(inet) = fam.children.get("inet").filter(|n| n.active) {
                         if let Some(addrs) = inet.children.get("address").filter(|n| n.active) {
                             for (cidr_s, cnode) in addrs.ordered_children() {
-                                if !cnode.active {
+                                if !cnode.active || is_group_meta_key(cidr_s) {
                                     continue;
                                 }
                                 if cidr_s.parse::<Ipv4Cidr>().is_err() {
@@ -5093,7 +5200,7 @@ fn validate_active_semantics(
                                     cnode.children.get("vrrp-group").filter(|n| n.active)
                                 {
                                     for (gid_s, gnode) in vg.ordered_children() {
-                                        if !gnode.active {
+                                        if !gnode.active || is_group_meta_key(gid_s) {
                                             continue;
                                         }
                                         let gid = gid_s.parse::<u16>().map_err(|_| {
@@ -5156,7 +5263,10 @@ fn validate_active_semantics(
                     if let Some(inet6) = fam.children.get("inet6").filter(|n| n.active) {
                         if let Some(addrs) = inet6.children.get("address").filter(|n| n.active) {
                             for (cidr_s, cnode) in addrs.ordered_children() {
-                                if cnode.active && cidr_s.parse::<Ipv6Cidr>().is_err() {
+                                if cnode.active
+                                    && !is_group_meta_key(cidr_s)
+                                    && cidr_s.parse::<Ipv6Cidr>().is_err()
+                                {
                                     return Err(format!(
                                         "error: invalid IPv6 CIDR '{cidr_s}' on {if_name}.{uid}"
                                     ));
@@ -5207,7 +5317,7 @@ fn validate_active_semantics(
                             .filter(|n| n.active)
                         {
                             for (mname, mnode) in members.ordered_children() {
-                                if !mnode.active || mname == "all" {
+                                if !mnode.active || mname == "all" || is_group_meta_key(mname) {
                                     continue;
                                 }
                                 let is_valid_id = mname
@@ -5242,7 +5352,7 @@ fn validate_active_semantics(
     // 3b. Validate routing-instances
     if let Some(ris) = root.children.get("routing-instances").filter(|n| n.active) {
         for (rname, rnode) in ris.ordered_children() {
-            if !rnode.active {
+            if !rnode.active || is_group_meta_key(rname) {
                 continue;
             }
             if let Some(it) = rnode
@@ -5274,7 +5384,7 @@ fn validate_active_semantics(
             }
             if let Some(ri_ifs) = rnode.children.get("interface").filter(|n| n.active) {
                 for (if_spec, cnode) in ri_ifs.ordered_children() {
-                    if !cnode.active {
+                    if !cnode.active || is_group_meta_key(if_spec) {
                         continue;
                     }
                     let base = if_spec.split('.').next().unwrap_or(if_spec);
@@ -5300,12 +5410,12 @@ fn validate_active_semantics(
         .filter(|n| n.active)
     {
         for (zname, znode) in zones.ordered_children() {
-            if !znode.active {
+            if !znode.active || is_group_meta_key(zname) {
                 continue;
             }
             if let Some(z_ifs) = znode.children.get("interfaces").filter(|n| n.active) {
                 for (if_spec, cnode) in z_ifs.ordered_children() {
-                    if !cnode.active {
+                    if !cnode.active || is_group_meta_key(if_spec) {
                         continue;
                     }
                     let base = if_spec.split('.').next().unwrap_or(if_spec);
@@ -5333,7 +5443,7 @@ fn validate_active_semantics(
         if !bgp.children.get("disable").is_some_and(|n| n.active) {
             if let Some(groups) = bgp.children.get("group").filter(|n| n.active) {
                 for (gname, gnode) in &groups.children {
-                    if !gnode.active {
+                    if !gnode.active || is_group_meta_key(gname) {
                         continue;
                     }
                     let has_local_as = gnode
@@ -5351,7 +5461,10 @@ fn validate_active_semantics(
                     for dir in ["export", "import"] {
                         if let Some(pols) = gnode.children.get(dir).filter(|n| n.active) {
                             for (pname, pnode) in &pols.children {
-                                if pnode.active && !defined_policies.contains(pname) {
+                                if pnode.active
+                                    && !is_group_meta_key(pname)
+                                    && !defined_policies.contains(pname)
+                                {
                                     return Err(format!(
                                         "error: BGP {dir} policy '{pname}' referenced in group '{gname}' is not defined under 'policy-options policy-statement'"
                                     ));

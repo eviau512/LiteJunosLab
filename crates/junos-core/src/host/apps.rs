@@ -15,7 +15,7 @@ use crate::packet::{
 };
 use crate::protocols::firewall_policy::evaluate_junos_firewall_v6;
 use crate::protocols::security::SecurityPolicyAction;
-use crate::protocols::types::{FirewallActionKind, FirewallMatchProto, RouteNextHopV6, StpState};
+use crate::protocols::types::{FirewallActionKind, FirewallMatchProto, RouteNextHopV6};
 
 #[derive(Debug, Clone)]
 pub enum BrowserFetchResult {
@@ -247,29 +247,22 @@ fn resolve_v6_route_for_probe(dev: &Device, dst_ip: Ipv6Addr) -> Option<V6RouteR
 
 fn port_accepts_vlan(mode: &SwitchPortMode, tag: Option<u16>) -> Option<u16> {
     match (mode, tag) {
+        // Access ports accept ONLY untagged frames; tagged frames are dropped (matching engine.rs).
         (SwitchPortMode::Access { vlan_id }, None) => Some(*vlan_id),
-        (SwitchPortMode::Access { vlan_id }, Some(v)) if v == *vlan_id => Some(*vlan_id),
+        (SwitchPortMode::Access { .. }, Some(_)) => None,
+        // Trunk ports accept tagged frames whose VID is in allowed_vlans.
+        (SwitchPortMode::Trunk { allowed_vlans, .. }, Some(v)) if allowed_vlans.contains(&v) => {
+            Some(v)
+        }
+        // Trunk ports accept untagged frames ONLY when `native_vlan` is explicitly configured
+        // (never defaulting to VLAN 1 when `native_vlan` is None, matching engine.rs).
         (
             SwitchPortMode::Trunk {
-                allowed_vlans,
-                native_vlan,
-            },
-            Some(v),
-        ) if allowed_vlans.contains(&v) => Some(v),
-        (
-            SwitchPortMode::Trunk {
-                allowed_vlans,
-                native_vlan,
+                native_vlan: Some(nvid),
+                ..
             },
             None,
-        ) => {
-            let nv = native_vlan.unwrap_or(1);
-            if allowed_vlans.contains(&nv) || native_vlan.is_some() {
-                Some(nv)
-            } else {
-                None
-            }
-        }
+        ) => Some(*nvid),
         _ => None,
     }
 }
@@ -291,20 +284,17 @@ fn port_egress_tag_for_vlan(mode: &SwitchPortMode, vid: u16) -> Option<Option<u1
     }
 }
 
-fn is_port_blocked_l2(dev: &Device, phys_if: &str, src_mac: MacAddr) -> bool {
-    if dev
-        .stp_ports
-        .get(phys_if)
-        .is_some_and(|s| s.state == StpState::Blocking)
-    {
+fn is_port_blocked_l2(
+    dev: &Device,
+    phys_if: &str,
+    vlan_id: Option<u16>,
+    src_mac: MacAddr,
+) -> bool {
+    if crate::protocols::stp_lag::is_stp_blocking_for_vlan(dev, phys_if, vlan_id) {
         return true;
     }
     if let Some(ae) = dev.lag_members.get(phys_if) {
-        if dev
-            .stp_ports
-            .get(ae)
-            .is_some_and(|s| s.state == StpState::Blocking)
-        {
+        if crate::protocols::stp_lag::is_stp_blocking_for_vlan(dev, ae, vlan_id) {
             return true;
         }
     }
@@ -427,7 +417,7 @@ fn find_l2_peer_v6(
     if is_svi_name(egress_if) {
         let vid = egress_vlan.or_else(|| start_dev.svi_vlan_id(egress_if))?;
         for iface in start_dev.physical_interfaces() {
-            if !iface.is_up() || is_port_blocked_l2(start_dev, &iface.name, src_mac) {
+            if !iface.is_up() || is_port_blocked_l2(start_dev, &iface.name, Some(vid), src_mac) {
                 continue;
             }
             if let Some(out_tag) = port_egress_tag_for_vlan(&iface.port_mode, vid) {
@@ -495,7 +485,10 @@ fn find_l2_peer_v6(
             let Some(peer_iface) = peer_dev.interfaces.get(peer_phys) else {
                 continue;
             };
-            if !peer_iface.is_up() || is_port_blocked_l2(peer_dev, peer_phys, src_mac) {
+            let ingress_vid = port_accepts_vlan(&peer_iface.port_mode, out_tag).or(out_tag);
+            if !peer_iface.is_up()
+                || is_port_blocked_l2(peer_dev, peer_phys, ingress_vid, src_mac)
+            {
                 continue;
             }
 
@@ -539,7 +532,7 @@ fn find_l2_peer_v6(
                     if in_lag.is_some() && peer_dev.lag_members.get(&other_if.name) == in_lag {
                         continue;
                     }
-                    if is_port_blocked_l2(peer_dev, &other_if.name, src_mac) {
+                    if is_port_blocked_l2(peer_dev, &other_if.name, Some(vid), src_mac) {
                         continue;
                     }
                     if let Some(next_tag) = port_egress_tag_for_vlan(&other_if.port_mode, vid) {
@@ -788,11 +781,15 @@ fn probe_ipv6_l4(
         }
 
         if is_local {
-            // 2a. Destination SRX zone host-inbound-traffic
-            let host_inbound_ok = topo
-                .devices
-                .get(&next_dev_id)
-                .is_none_or(|d| d.security.allows_host_inbound_service(&in_if, spec.host_inbound_svc));
+            // 2a. Destination SRX zone host-inbound-traffic (honoring 0-zone SRX Default Deny & inet6 packet-mode)
+            let host_inbound_ok = topo.devices.get(&next_dev_id).is_none_or(|d| {
+                crate::engine::is_explicit_packet_mode(d, true)
+                    || d.security.allows_host_inbound_service_for_kind(
+                        d.kind,
+                        &in_if,
+                        spec.host_inbound_svc,
+                    )
+            });
             if !host_inbound_ok {
                 let msg = format!(
                     "Security zone host-inbound-traffic denied '{}' on {in_if} ({src_ip6} -> {dst_ip6})",
@@ -993,10 +990,12 @@ fn probe_ipv6_l4(
             }
         };
 
-        // 4. Transit SRX IPv6 security policy check (real L4 proto + ports!)
+        // 4. Transit SRX IPv6 security policy check (real L4 proto + ports, 0-zone SRX Default Deny, inet6 packet-mode)
         let (enforce_srx, has_policies, in_zone, out_zone, default_permit) = {
             let ndev = &topo.devices[&next_dev_id];
-            let enforce = ndev.security.has_security_enforcement();
+            let enforce = (ndev.kind == DeviceKind::Srx
+                || ndev.security.has_security_enforcement())
+                && !crate::engine::is_explicit_packet_mode(ndev, true);
             let iz = ndev
                 .security
                 .zone_name_for_interface(&in_if)
@@ -2025,45 +2024,27 @@ pub fn list_remote_files(
     Ok(srv_host.files.keys().cloned().collect())
 }
 
-fn find_junos_stanza<'a>(active: &'a ConfigNode, path: &[&str]) -> Option<&'a ConfigNode> {
-    let segs: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
-    if let Some(node) = active.get_path(&segs) {
-        return Some(node);
-    }
-    // Also honor top-level `apply-groups` referencing `groups <name>`
-    let groups = active.children.get("groups").filter(|g| g.active)?;
-    let apply = active.children.get("apply-groups").filter(|a| a.active)?;
-    for (gname, g_ref) in apply.ordered_children() {
-        if !g_ref.active {
-            continue;
-        }
-        if let Some(gnode) = groups.children.get(gname).filter(|g| g.active) {
-            if let Some(found) = gnode.get_path(&segs) {
-                return Some(found);
-            }
-        }
-    }
-    None
+fn is_group_meta_key(key: &str) -> bool {
+    key == "apply-groups" || key == "apply-groups-except"
 }
 
-/// Checks whether SSH or Telnet is permitted by the target Junos device's `system services`
-/// configuration.
-///
-/// When a Junos device has no `system services` management stanza at all (default lab router),
-/// SSH/Telnet remain open by default for backwards compatibility. Once `system services`
-/// explicitly configures or deactivates management services (e.g. `set system services ssh`
-/// or `deactivate system services telnet`), only explicitly enabled services are accepted.
-pub fn junos_service_enabled(dev: &Device, proto: ServiceProto) -> Result<(), String> {
-    let Some(junos) = &dev.junos else {
-        return Ok(());
-    };
+fn find_junos_stanza<'a>(active: &'a ConfigNode, path: &[&str]) -> Option<&'a ConfigNode> {
+    let segs: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+    active.get_path(&segs)
+}
+
+fn junos_service_enabled_in(
+    dev: &Device,
+    active: &ConfigNode,
+    proto: ServiceProto,
+) -> Result<(), String> {
     let svc_name = match proto {
         ServiceProto::Ssh => "ssh",
         ServiceProto::Telnet => "telnet",
         _ => return Ok(()),
     };
 
-    if let Some(sys) = find_junos_stanza(&junos.active, &["system"]) {
+    if let Some(sys) = find_junos_stanza(active, &["system"]) {
         if !sys.active {
             return Err(format!(
                 "Connection refused: system configuration is deactivated on {}",
@@ -2071,7 +2052,7 @@ pub fn junos_service_enabled(dev: &Device, proto: ServiceProto) -> Result<(), St
             ));
         }
     }
-    let Some(services) = find_junos_stanza(&junos.active, &["system", "services"]) else {
+    let Some(services) = find_junos_stanza(active, &["system", "services"]) else {
         return Ok(());
     };
     if !services.active {
@@ -2121,6 +2102,21 @@ pub fn junos_service_enabled(dev: &Device, proto: ServiceProto) -> Result<(), St
     Ok(())
 }
 
+/// Checks whether SSH or Telnet is permitted by the target Junos device's `system services`
+/// configuration.
+///
+/// When a Junos device has no `system services` management stanza at all (default lab router),
+/// SSH/Telnet remain open by default for backwards compatibility. Once `system services`
+/// explicitly configures or deactivates management services (e.g. `set system services ssh`
+/// or `deactivate system services telnet`), only explicitly enabled services are accepted.
+pub fn junos_service_enabled(dev: &Device, proto: ServiceProto) -> Result<(), String> {
+    if dev.junos.is_none() {
+        return Ok(());
+    }
+    let active = crate::junos::effective_active_config(dev);
+    junos_service_enabled_in(dev, &active, proto)
+}
+
 /// Validates target Junos `system services ssh|telnet` and `system login` authorization
 /// for a PC remote login session. Returns `Ok(optional_banner)` on success.
 pub fn validate_junos_remote_access(
@@ -2128,16 +2124,17 @@ pub fn validate_junos_remote_access(
     proto: ServiceProto,
     username: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let Some(junos) = &dev.junos else {
+    if dev.junos.is_none() {
         return Ok(None);
-    };
-    junos_service_enabled(dev, proto)?;
+    }
+    let active = crate::junos::effective_active_config(dev);
+    junos_service_enabled_in(dev, &active, proto)?;
 
     let uname = username.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("lab");
 
     // Enforce `system services ssh root-login deny|deny-password|allow`
     if proto == ServiceProto::Ssh && uname.eq_ignore_ascii_case("root") {
-        if let Some(rl) = find_junos_stanza(&junos.active, &["system", "services", "ssh", "root-login"]) {
+        if let Some(rl) = find_junos_stanza(&active, &["system", "services", "ssh", "root-login"]) {
             if rl.active {
                 if rl.children.get("deny").is_some_and(|n| n.active) {
                     return Err(format!(
@@ -2147,7 +2144,7 @@ pub fn validate_junos_remote_access(
                 }
                 if rl.children.get("deny-password").is_some_and(|n| n.active) {
                     let has_root_ssh_key = find_junos_stanza(
-                        &junos.active,
+                        &active,
                         &["system", "root-authentication"],
                     )
                     .filter(|n| n.active)
@@ -2169,7 +2166,7 @@ pub fn validate_junos_remote_access(
 
     // Enforce `system login` when explicitly configured on the target Junos device
     let mut banner: Option<String> = None;
-    if let Some(login) = find_junos_stanza(&junos.active, &["system", "login"]) {
+    if let Some(login) = find_junos_stanza(&active, &["system", "login"]) {
         if !login.active {
             return Err(format!(
                 "Login denied: 'system login' is deactivated on {}",
@@ -2183,7 +2180,11 @@ pub fn validate_junos_remote_access(
             .or_else(|| login.children.get("announcement"))
             .filter(|n| n.active)
         {
-            if let Some((txt, _)) = msg_node.ordered_children().into_iter().find(|(_, c)| c.active) {
+            if let Some((txt, _)) = msg_node
+                .ordered_children()
+                .into_iter()
+                .find(|(k, c)| c.active && !is_group_meta_key(k))
+            {
                 banner = Some(txt.trim_matches('"').to_string());
             }
         }
@@ -2195,14 +2196,23 @@ pub fn validate_junos_remote_access(
                     dev.name
                 ));
             }
-            if !users_node.children.is_empty() {
+            let has_configured_users = users_node
+                .children
+                .keys()
+                .any(|k| !is_group_meta_key(k));
+            if has_configured_users {
                 if uname.eq_ignore_ascii_case("root") {
                     let has_root_auth =
-                        find_junos_stanza(&junos.active, &["system", "root-authentication"])
-                            .is_some_and(|n| n.active && !n.children.is_empty());
+                        find_junos_stanza(&active, &["system", "root-authentication"])
+                            .is_some_and(|n| {
+                                n.active
+                                    && n.children
+                                        .iter()
+                                        .any(|(k, v)| v.active && !is_group_meta_key(k))
+                            });
                     let ssh_root_allowed = proto == ServiceProto::Ssh
                         && find_junos_stanza(
-                            &junos.active,
+                            &active,
                             &["system", "services", "ssh", "root-login"],
                         )
                         .is_some_and(|rl| {
@@ -2252,7 +2262,7 @@ fn validate_snmp_access(
     client_ip: Option<Ipv4Addr>,
     community: &str,
 ) -> Result<(), String> {
-    let Some(junos) = &dev.junos else {
+    if dev.junos.is_none() {
         if community == "public" {
             return Ok(());
         }
@@ -2260,9 +2270,10 @@ fn validate_snmp_access(
             "SNMP authentication failed: invalid community '{community}' on {}",
             dev.name
         ));
-    };
+    }
+    let active = crate::junos::effective_active_config(dev);
 
-    let Some(snmp_node) = find_junos_stanza(&junos.active, &["snmp"]) else {
+    let Some(snmp_node) = find_junos_stanza(&active, &["snmp"]) else {
         // Default untouched Junos device keeps "public" open for backwards compatibility
         if community == "public" {
             return Ok(());
@@ -2289,7 +2300,11 @@ fn validate_snmp_access(
         ));
     }
 
-    let Some(entry) = comm_node.children.get(community).filter(|n| n.active) else {
+    let Some(entry) = comm_node
+        .children
+        .get(community)
+        .filter(|n| n.active && !is_group_meta_key(community))
+    else {
         return Err(format!(
             "SNMP authentication failed: invalid community '{community}' on {}",
             dev.name
@@ -2301,7 +2316,7 @@ fn validate_snmp_access(
         let active_clients: Vec<(&String, &ConfigNode)> = clients_node
             .ordered_children()
             .into_iter()
-            .filter(|(_, n)| n.active)
+            .filter(|(k, n)| n.active && !is_group_meta_key(k))
             .collect();
         if !active_clients.is_empty() {
             let Some(cip) = client_ip else {
@@ -2465,4 +2480,42 @@ pub fn snmp_mib_query(
         rows.push((oid.to_string(), "(no entries)".into()));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::port_accepts_vlan;
+    use crate::model::SwitchPortMode;
+
+    #[test]
+    fn test_port_accepts_vlan_matches_engine_l2_rules() {
+        // Access port: accepts ONLY untagged frames; rejects ALL tagged frames (even same VID)
+        let access10 = SwitchPortMode::Access { vlan_id: 10 };
+        assert_eq!(port_accepts_vlan(&access10, None), Some(10));
+        assert_eq!(port_accepts_vlan(&access10, Some(10)), None);
+        assert_eq!(port_accepts_vlan(&access10, Some(20)), None);
+
+        // Trunk port with NO native_vlan: rejects untagged frames (NEVER defaults to VLAN 1!)
+        let trunk_no_native = SwitchPortMode::Trunk {
+            allowed_vlans: vec![1, 10, 20],
+            native_vlan: None,
+        };
+        assert_eq!(port_accepts_vlan(&trunk_no_native, None), None);
+        assert_eq!(port_accepts_vlan(&trunk_no_native, Some(1)), Some(1));
+        assert_eq!(port_accepts_vlan(&trunk_no_native, Some(10)), Some(10));
+        assert_eq!(port_accepts_vlan(&trunk_no_native, Some(30)), None);
+
+        // Trunk port WITH native_vlan: accepts untagged frames into native VLAN
+        let trunk_native_99 = SwitchPortMode::Trunk {
+            allowed_vlans: vec![10, 20],
+            native_vlan: Some(99),
+        };
+        assert_eq!(port_accepts_vlan(&trunk_native_99, None), Some(99));
+        assert_eq!(port_accepts_vlan(&trunk_native_99, Some(10)), Some(10));
+        assert_eq!(port_accepts_vlan(&trunk_native_99, Some(30)), None);
+
+        // Routed port is not a switched L2 port
+        assert_eq!(port_accepts_vlan(&SwitchPortMode::Routed, None), None);
+        assert_eq!(port_accepts_vlan(&SwitchPortMode::Routed, Some(10)), None);
+    }
 }

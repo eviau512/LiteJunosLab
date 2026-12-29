@@ -111,51 +111,101 @@ pub fn parse_policy_options(active: &ConfigNode) -> PolicyOptions {
     opts
 }
 
-fn parse_route_filter_mode_ext(c: &ConfigNode) -> Option<RouteFilterMatchExt> {
-    if c.children.get("exact").is_some_and(|n| n.active) {
-        return Some(RouteFilterMatchExt::Exact);
+fn parse_inline_route_action(node: &ConfigNode) -> Option<bool> {
+    if node.children.get("accept").is_some_and(|n| n.active) {
+        Some(true)
+    } else if node.children.get("reject").is_some_and(|n| n.active) {
+        Some(false)
+    } else {
+        None
     }
-    if c.children.get("longer").is_some_and(|n| n.active) {
-        return Some(RouteFilterMatchExt::Longer);
-    }
-    if c.children.get("orlonger").is_some_and(|n| n.active) {
-        return Some(RouteFilterMatchExt::OrLonger);
-    }
-    if let Some(upto_n) = c.children.get("upto").filter(|n| n.active) {
-        if let Some(s) = first_active_key(upto_n) {
-            if let Ok(len) = s.trim_start_matches('/').parse::<u8>() {
-                if len <= 32 {
-                    return Some(RouteFilterMatchExt::Upto(len));
+}
+
+fn parse_route_filter_entries(c: &ConfigNode) -> Vec<(RouteFilterMatchExt, Option<bool>)> {
+    let mut entries = Vec::new();
+    for (mkey, mnode) in c.ordered_children() {
+        if !mnode.active {
+            continue;
+        }
+        match mkey.as_str() {
+            "exact" => {
+                entries.push((RouteFilterMatchExt::Exact, parse_inline_route_action(mnode)));
+            }
+            "longer" => {
+                entries.push((RouteFilterMatchExt::Longer, parse_inline_route_action(mnode)));
+            }
+            "orlonger" => {
+                entries.push((
+                    RouteFilterMatchExt::OrLonger,
+                    parse_inline_route_action(mnode),
+                ));
+            }
+            "upto" => {
+                for (val, vnode) in mnode.ordered_children() {
+                    if !vnode.active {
+                        continue;
+                    }
+                    if let Ok(len) = val.trim_start_matches('/').parse::<u8>() {
+                        if len <= 32 {
+                            entries.push((
+                                RouteFilterMatchExt::Upto(len),
+                                parse_inline_route_action(vnode),
+                            ));
+                        }
+                    }
                 }
             }
-        }
-        return None;
-    }
-    if let Some(plr_n) = c.children.get("prefix-length-range").filter(|n| n.active) {
-        if let Some(s) = first_active_key(plr_n) {
-            if let Some((a, b)) = s.split_once('-') {
-                let lo = a.trim_start_matches('/').parse::<u8>().ok()?;
-                let hi = b.trim_start_matches('/').parse::<u8>().ok()?;
-                if lo <= hi && hi <= 32 {
-                    return Some(RouteFilterMatchExt::PrefixLengthRange(lo, hi));
+            "prefix-length-range" => {
+                for (val, vnode) in mnode.ordered_children() {
+                    if !vnode.active {
+                        continue;
+                    }
+                    if let Some((a, b)) = val.split_once('-') {
+                        if let (Ok(lo), Ok(hi)) = (
+                            a.trim_start_matches('/').parse::<u8>(),
+                            b.trim_start_matches('/').parse::<u8>(),
+                        ) {
+                            if lo <= hi && hi <= 32 {
+                                entries.push((
+                                    RouteFilterMatchExt::PrefixLengthRange(lo, hi),
+                                    parse_inline_route_action(vnode),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
-        }
-        return None;
-    }
-    if let Some(thr_n) = c.children.get("through").filter(|n| n.active) {
-        if let Some(s) = first_active_key(thr_n) {
-            if let Ok(end_cidr) = s.parse::<Ipv4Cidr>() {
-                return Some(RouteFilterMatchExt::Through(end_cidr));
+            "through" => {
+                for (val, vnode) in mnode.ordered_children() {
+                    if !vnode.active {
+                        continue;
+                    }
+                    if let Ok(end_cidr) = val.parse::<Ipv4Cidr>() {
+                        entries.push((
+                            RouteFilterMatchExt::Through(end_cidr),
+                            parse_inline_route_action(vnode),
+                        ));
+                    }
+                }
             }
+            _ => {}
         }
-        return None;
     }
     // No qualifier specified -> default Junos orlonger when node has no active children
-    if c.ordered_children().into_iter().all(|(_, ch)| !ch.active) {
-        return Some(RouteFilterMatchExt::OrLonger);
+    if entries.is_empty() && c.ordered_children().into_iter().all(|(_, ch)| !ch.active) {
+        entries.push((RouteFilterMatchExt::OrLonger, None));
     }
-    None
+    entries
+}
+
+fn route_filter_mode_specificity(mode: RouteFilterMatchExt) -> u8 {
+    match mode {
+        RouteFilterMatchExt::Exact => 4,
+        RouteFilterMatchExt::Through(_) => 3,
+        RouteFilterMatchExt::PrefixLengthRange(_, _) | RouteFilterMatchExt::Upto(_) => 2,
+        RouteFilterMatchExt::Longer => 1,
+        RouteFilterMatchExt::OrLonger => 0,
+    }
 }
 
 fn parse_policy_protocol_token(tok: &str) -> (Option<RoutingProtocol>, Option<String>) {
@@ -253,9 +303,13 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
                         if !pl_node.active {
                             continue;
                         }
-                        if let Some(mode) = parse_route_filter_mode_ext(pl_node) {
+                        let entries = parse_route_filter_entries(pl_node);
+                        if !entries.is_empty() {
                             parsed_any = true;
-                            term.from_prefix_list_filters.push((pl_name.clone(), mode));
+                            for (mode, inline_act) in entries {
+                                term.from_prefix_list_filters.push((pl_name.clone(), mode));
+                                term.from_prefix_list_filter_inline_actions.push(inline_act);
+                            }
                         } else {
                             term.has_unrecognized_match = true;
                         }
@@ -271,19 +325,25 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
                             continue;
                         }
                         if let Ok(cidr) = k.parse::<Ipv4Cidr>() {
-                            if let Some(ext_mode) = parse_route_filter_mode_ext(c) {
+                            let entries = parse_route_filter_entries(c);
+                            if !entries.is_empty() {
                                 parsed_any = true;
-                                term.from_route_filters_ext.push((cidr, ext_mode));
-                                // Mirror basic modes into legacy `from_route_filters` for existing show/inspectors
-                                let legacy_mode = match ext_mode {
-                                    RouteFilterMatchExt::Exact => RouteFilterMatch::Exact,
-                                    RouteFilterMatchExt::Longer => RouteFilterMatch::Longer,
-                                    RouteFilterMatchExt::OrLonger
-                                    | RouteFilterMatchExt::Upto(_)
-                                    | RouteFilterMatchExt::PrefixLengthRange(_, _)
-                                    | RouteFilterMatchExt::Through(_) => RouteFilterMatch::OrLonger,
-                                };
-                                term.from_route_filters.push((cidr, legacy_mode));
+                                for (ext_mode, inline_act) in entries {
+                                    term.from_route_filters_ext.push((cidr, ext_mode));
+                                    term.from_route_filter_inline_actions.push(inline_act);
+                                    // Mirror basic modes into legacy `from_route_filters` for existing show/inspectors
+                                    let legacy_mode = match ext_mode {
+                                        RouteFilterMatchExt::Exact => RouteFilterMatch::Exact,
+                                        RouteFilterMatchExt::Longer => RouteFilterMatch::Longer,
+                                        RouteFilterMatchExt::OrLonger
+                                        | RouteFilterMatchExt::Upto(_)
+                                        | RouteFilterMatchExt::PrefixLengthRange(_, _)
+                                        | RouteFilterMatchExt::Through(_) => {
+                                            RouteFilterMatch::OrLonger
+                                        }
+                                    };
+                                    term.from_route_filters.push((cidr, legacy_mode));
+                                }
                             } else {
                                 term.has_unrecognized_match = true;
                             }
@@ -337,6 +397,36 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
             .and_then(|s| s.parse::<u32>().ok())
         {
             term.metric = Some(m);
+        }
+        if let Some(ext_type) = then
+            .children
+            .get("external")
+            .filter(|n| n.active)
+            .and_then(|ext| ext.children.get("type"))
+            .filter(|n| n.active)
+            .and_then(first_active_key)
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|&v| v == 1 || v == 2)
+            .or_else(|| {
+                then.children
+                    .get("metric-type")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .filter(|&v| v == 1 || v == 2)
+            })
+        {
+            term.external_type = Some(ext_type);
+        }
+        if let Some(orig) = then
+            .children
+            .get("origin")
+            .filter(|n| n.active)
+            .and_then(first_active_key)
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "igp" | "egp" | "incomplete"))
+        {
+            term.origin_override = Some(orig);
         }
         if then
             .children
@@ -414,6 +504,8 @@ pub struct PolicyEvalOutcome {
     pub decision: PolicyEvalDecision,
     pub local_pref: Option<u32>,
     pub metric: Option<u32>,
+    pub external_type: Option<u8>,
+    pub origin_override: Option<String>,
     pub next_hop_self: bool,
     pub load_balance_per_packet: bool,
     pub as_path_prepend: Vec<u32>,
@@ -850,6 +942,8 @@ pub fn evaluate_export_policy_with_context(
             decision: PolicyEvalDecision::NextPolicy,
             local_pref: None,
             metric: None,
+            external_type: None,
+            origin_override: None,
             next_hop_self: false,
             load_balance_per_packet: false,
             as_path_prepend: Vec::new(),
@@ -859,6 +953,8 @@ pub fn evaluate_export_policy_with_context(
 
     let mut local_pref = None;
     let mut metric = None;
+    let mut external_type = None;
+    let mut origin_override = None;
     let mut next_hop_self = false;
     let mut load_balance_per_packet = false;
     let mut as_path_prepend = Vec::new();
@@ -950,27 +1046,63 @@ pub fn evaluate_export_policy_with_context(
             }
         }
 
-        // Prefix-list-filter match
+        // Prefix-list-filter match (tracking optional inline accept/reject via longest match)
+        let mut inline_filter_action: Option<bool> = None;
         if !term.from_prefix_list_filters.is_empty() {
-            let matched = term.from_prefix_list_filters.iter().any(|(pl_name, mode)| {
-                opts.prefix_lists.get(pl_name).is_some_and(|list| {
-                    list.iter()
-                        .any(|c| route_filter_ext_matches(*c, *mode, prefix))
-                })
-            });
-            if !matched {
+            let mut best_match: Option<(u8, u8, Option<bool>)> = None;
+            for (idx, (pl_name, mode)) in term.from_prefix_list_filters.iter().enumerate() {
+                if let Some(list) = opts.prefix_lists.get(pl_name) {
+                    let act = term
+                        .from_prefix_list_filter_inline_actions
+                        .get(idx)
+                        .copied()
+                        .flatten();
+                    for c in list {
+                        if route_filter_ext_matches(*c, *mode, prefix) {
+                            let rank = (c.prefix_len, route_filter_mode_specificity(*mode));
+                            if best_match
+                                .as_ref()
+                                .is_none_or(|(bl, bs, _)| rank > (*bl, *bs))
+                            {
+                                best_match = Some((rank.0, rank.1, act));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((_, _, act)) = best_match else {
                 continue;
+            };
+            if act.is_some() {
+                inline_filter_action = act;
             }
         }
 
-        // Route-filter match (prefer full extended list; fallback to legacy list for deserialized v1 state)
+        // Route-filter match (prefer full extended list with longest-match inline accept/reject;
+        // fallback to legacy list for deserialized v1 state)
         if !term.from_route_filters_ext.is_empty() {
-            let matched = term
-                .from_route_filters_ext
-                .iter()
-                .any(|(c, mode)| route_filter_ext_matches(*c, *mode, prefix));
-            if !matched {
+            let mut best_match: Option<(u8, u8, Option<bool>)> = None;
+            for (idx, (c, mode)) in term.from_route_filters_ext.iter().enumerate() {
+                if route_filter_ext_matches(*c, *mode, prefix) {
+                    let act = term
+                        .from_route_filter_inline_actions
+                        .get(idx)
+                        .copied()
+                        .flatten();
+                    let rank = (c.prefix_len, route_filter_mode_specificity(*mode));
+                    if best_match
+                        .as_ref()
+                        .is_none_or(|(bl, bs, _)| rank > (*bl, *bs))
+                    {
+                        best_match = Some((rank.0, rank.1, act));
+                    }
+                }
+            }
+            let Some((_, _, act)) = best_match else {
                 continue;
+            };
+            if act.is_some() {
+                inline_filter_action = act;
             }
         } else if !term.from_route_filters.is_empty() {
             let matched = term
@@ -1011,6 +1143,37 @@ pub fn evaluate_export_policy_with_context(
             }
         }
 
+        // Inline `route-filter <prefix> <match> accept|reject` executes immediately upon match
+        // (taking precedence over the term's `then` block, matching Junos OS semantics).
+        if let Some(inline_accept) = inline_filter_action {
+            if !inline_accept {
+                return PolicyEvalOutcome {
+                    accepted: false,
+                    decision: PolicyEvalDecision::Reject,
+                    local_pref: None,
+                    metric: None,
+                    external_type: None,
+                    origin_override: None,
+                    next_hop_self: false,
+                    load_balance_per_packet: false,
+                    as_path_prepend: Vec::new(),
+                    community_actions: Vec::new(),
+                };
+            }
+            return PolicyEvalOutcome {
+                accepted: true,
+                decision: PolicyEvalDecision::Accept,
+                local_pref,
+                metric,
+                external_type,
+                origin_override,
+                next_hop_self,
+                load_balance_per_packet,
+                as_path_prepend,
+                community_actions,
+            };
+        }
+
         // An explicit rejecting term drops the route immediately without leaking its
         // non-terminating `then` attributes to subsequent policies.
         if term.accept == Some(false) {
@@ -1019,6 +1182,8 @@ pub fn evaluate_export_policy_with_context(
                 decision: PolicyEvalDecision::Reject,
                 local_pref: None,
                 metric: None,
+                external_type: None,
+                origin_override: None,
                 next_hop_self: false,
                 load_balance_per_packet: false,
                 as_path_prepend: Vec::new(),
@@ -1032,6 +1197,12 @@ pub fn evaluate_export_policy_with_context(
         }
         if term.metric.is_some() {
             metric = term.metric;
+        }
+        if term.external_type.is_some() {
+            external_type = term.external_type;
+        }
+        if term.origin_override.is_some() {
+            origin_override = term.origin_override.clone();
         }
         if term.next_hop_self {
             next_hop_self = true;
@@ -1051,6 +1222,8 @@ pub fn evaluate_export_policy_with_context(
                 decision: PolicyEvalDecision::Accept,
                 local_pref,
                 metric,
+                external_type,
+                origin_override,
                 next_hop_self,
                 load_balance_per_packet,
                 as_path_prepend,
@@ -1063,6 +1236,8 @@ pub fn evaluate_export_policy_with_context(
                 decision: PolicyEvalDecision::NextPolicy,
                 local_pref,
                 metric,
+                external_type,
+                origin_override,
                 next_hop_self,
                 load_balance_per_packet,
                 as_path_prepend,
@@ -1077,6 +1252,8 @@ pub fn evaluate_export_policy_with_context(
         decision: PolicyEvalDecision::NextPolicy,
         local_pref,
         metric,
+        external_type,
+        origin_override,
         next_hop_self,
         load_balance_per_packet,
         as_path_prepend,
@@ -1261,20 +1438,41 @@ fn parse_port_or_range(tok: &str) -> Option<(u16, u16)> {
     }
 }
 
-fn parse_icmp_type_token(tok: &str) -> Option<u8> {
-    match tok.to_ascii_lowercase().as_str() {
-        "echo-reply" => Some(0),
-        "unreachable" | "destination-unreachable" => Some(3),
-        "source-quench" => Some(4),
-        "redirect" => Some(5),
-        "echo-request" => Some(8),
-        "router-advertisement" => Some(9),
-        "router-solicit" => Some(10),
-        "time-exceeded" => Some(11),
-        "parameter-problem" => Some(12),
-        "timestamp" => Some(13),
-        "timestamp-reply" => Some(14),
-        other => other.parse::<u8>().ok(),
+fn parse_icmp_type_token(tok: &str, is_v6: bool) -> Option<u8> {
+    let low = tok.to_ascii_lowercase();
+    if is_v6 {
+        match low.as_str() {
+            "destination-unreachable" | "unreachable" => Some(1),
+            "packet-too-big" => Some(2),
+            "time-exceeded" => Some(3),
+            "parameter-problem" => Some(4),
+            "echo-request" => Some(128),
+            "echo-reply" => Some(129),
+            "membership-query" => Some(130),
+            "membership-report" => Some(131),
+            "membership-termination" => Some(132),
+            "router-solicitation" | "router-solicit" => Some(133),
+            "router-advertisement" => Some(134),
+            "neighbor-solicitation" | "neighbor-solicit" => Some(135),
+            "neighbor-advertisement" => Some(136),
+            "redirect" => Some(137),
+            other => other.parse::<u8>().ok(),
+        }
+    } else {
+        match low.as_str() {
+            "echo-reply" => Some(0),
+            "unreachable" | "destination-unreachable" => Some(3),
+            "source-quench" => Some(4),
+            "redirect" => Some(5),
+            "echo-request" => Some(8),
+            "router-advertisement" => Some(9),
+            "router-solicit" | "router-solicitation" => Some(10),
+            "time-exceeded" => Some(11),
+            "parameter-problem" => Some(12),
+            "timestamp" => Some(13),
+            "timestamp-reply" => Some(14),
+            other => other.parse::<u8>().ok(),
+        }
     }
 }
 
@@ -1571,7 +1769,7 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
                         if it_c.children.get("except").is_some_and(|n| n.active) {
                             icmp_type_except = true;
                         }
-                        if let Some(code) = parse_icmp_type_token(it) {
+                        if let Some(code) = parse_icmp_type_token(it, is_v6) {
                             parsed_any = true;
                             if !icmp_types.contains(&code) {
                                 icmp_types.push(code);
