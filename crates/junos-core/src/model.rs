@@ -1252,6 +1252,15 @@ impl Topology {
                     }
                 }
             }
+            // Flush dynamic MAC table entries learned on ports that went down
+            let up_ifs: std::collections::BTreeSet<String> = dev
+                .interfaces
+                .iter()
+                .filter(|(_, i)| i.is_up())
+                .map(|(k, _)| k.clone())
+                .collect();
+            dev.mac_table
+                .retain(|_, entry| !entry.dynamic || up_ifs.contains(&entry.interface));
         }
         crate::protocols::recompute_control_plane(self);
     }

@@ -44,6 +44,14 @@ pub struct EthernetFrame {
     pub tcp_flags: Option<TcpFlags>,
     #[serde(default)]
     pub esp: Option<EspHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_esp_payload: Option<Box<L2Payload>>,
+    #[serde(default)]
+    pub df: bool,
+    #[serde(default)]
+    pub dscp: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_code: Option<u8>,
 }
 
 impl EthernetFrame {
@@ -73,6 +81,10 @@ impl EthernetFrame {
             icmp_embedded_v6: None,
             tcp_flags,
             esp: None,
+            inner_esp_payload: None,
+            df: false,
+            dscp: 0,
+            icmp_code: None,
         }
     }
 
@@ -95,11 +107,17 @@ impl EthernetFrame {
                     payload_label(&ip.payload)
                 }
             }
-            L2Payload::Ipv6(ip6) => match &ip6.payload {
-                L3Payload::Icmp(_) => "ICMPv6",
-                L3Payload::Ndp { .. } => "NDP",
-                _ => "IPv6",
-            },
+            L2Payload::Ipv6(ip6) => {
+                if ip6.next_header == 50 {
+                    "ESP"
+                } else {
+                    match &ip6.payload {
+                        L3Payload::Icmp(_) => "ICMPv6",
+                        L3Payload::Ndp { .. } => "NDP",
+                        _ => "IPv6",
+                    }
+                }
+            }
         }
     }
 
@@ -161,20 +179,34 @@ impl EthernetFrame {
                 None => format!("EAPOL-Response ({username})"),
             },
             L2Payload::Ipv4(ip) => {
-                format!(
-                    "{}: {} -> {}{tcp_tag}{esp_tag}{vlan}{mpls}",
-                    payload_summary(&ip.payload),
-                    ip.src_ip,
-                    ip.dst_ip
-                )
+                if ip.protocol == 50 {
+                    format!(
+                        "ESP: {} -> {}{esp_tag}{vlan}{mpls}",
+                        ip.src_ip, ip.dst_ip
+                    )
+                } else {
+                    format!(
+                        "{}: {} -> {}{tcp_tag}{esp_tag}{vlan}{mpls}",
+                        payload_summary(&ip.payload),
+                        ip.src_ip,
+                        ip.dst_ip
+                    )
+                }
             }
             L2Payload::Ipv6(ip6) => {
-                format!(
-                    "IPv6 {}: {} -> {}{tcp_tag}{esp_tag}{vlan}{mpls}",
-                    payload_summary(&ip6.payload),
-                    ip6.src_ip,
-                    ip6.dst_ip
-                )
+                if ip6.next_header == 50 {
+                    format!(
+                        "ESP: {} -> {}{esp_tag}{vlan}{mpls}",
+                        ip6.src_ip, ip6.dst_ip
+                    )
+                } else {
+                    format!(
+                        "IPv6 {}: {} -> {}{tcp_tag}{esp_tag}{vlan}{mpls}",
+                        payload_summary(&ip6.payload),
+                        ip6.src_ip,
+                        ip6.dst_ip
+                    )
+                }
             }
         }
     }

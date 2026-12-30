@@ -871,12 +871,13 @@ fn cmd_ping(
     args: &[&str],
 ) -> String {
     if args.is_empty() || args.contains(&"/?") {
-        return "Usage: ping [-t] [-n count] [-l size] [-i ttl] [-4|-6] target_name".into();
+        return "Usage: ping [-t] [-f] [-n count] [-l size] [-i ttl] [-4|-6] target_name".into();
     }
 
     let mut count = 4u16;
     let mut ttl = 64u8;
     let mut data_bytes: Option<u16> = None;
+    let mut do_not_fragment = false;
     let mut force_v4 = false;
     let mut force_v6 = false;
     let mut target: Option<&str> = None;
@@ -900,6 +901,10 @@ fn cmd_ping(
             }
             "-t" => {
                 count = 8;
+                i += 1;
+            }
+            "-f" => {
+                do_not_fragment = true;
                 i += 1;
             }
             "-l" => {
@@ -937,7 +942,7 @@ fn cmd_ping(
             }
             _ if tok.starts_with('-') => {
                 return format!(
-                    "Bad option {tok}.\nUsage: ping [-t] [-n count] [-l size] [-i ttl] [-4|-6] target_name"
+                    "Bad option {tok}.\nUsage: ping [-t] [-f] [-n count] [-l size] [-i ttl] [-4|-6] target_name"
                 );
             }
             _ => {
@@ -982,9 +987,14 @@ fn cmd_ping(
         Ok(ip) => ip,
         Err(e) => return format!("Ping request could not find host {t}. ({e})"),
     };
-    let res = engine.run_ping_in_vrf_with_options(
-        topo, dev_id, dst4, count, ttl, None, None, data_bytes,
-    );
+    let opts = crate::engine::PingOptions {
+        count,
+        ttl,
+        data_bytes,
+        do_not_fragment,
+        ..crate::engine::PingOptions::default()
+    };
+    let res = engine.run_ping_with_options(topo, dev_id, dst4, &opts);
     res.lines.join("\n")
 }
 

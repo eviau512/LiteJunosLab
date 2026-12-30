@@ -1,14 +1,20 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use junos_core::junos::apply_junos_config;
 use junos_core::protocols::firewall_policy::{
     apply_community_actions, evaluate_export_policy, evaluate_export_policy_with_context,
     evaluate_junos_firewall_v4, evaluate_junos_firewall_v4_detailed,
-    evaluate_junos_firewall_v6_detailed, match_as_path_regex, FirewallEvalContext,
-    PolicyEvalDecision, PolicyRouteContext,
+    evaluate_junos_firewall_v4_with_meta, evaluate_junos_firewall_v6_detailed,
+    evaluate_junos_firewall_v6_with_meta, match_as_path_regex, parse_dscp_token,
+    parse_icmp_code_token, FirewallEvalContext, FirewallPacketMeta, PolicyEvalDecision,
+    PolicyRouteContext,
 };
 use junos_core::protocols::security::{
-    recompute_ipsec_sas, trigger_ipsec_on_traffic, SecurityPolicyAction,
+    allows_host_inbound_protocol_for_dev, allows_host_inbound_service_for_dev, compute_esp_spi,
+    find_ipsec_vpn_for_dev_wan_peer, is_explicit_packet_mode_v4, is_explicit_packet_mode_v6,
+    recompute_ipsec_sas, resolve_ipsec_vpn_wan_endpoints, trigger_ipsec_on_traffic,
+    trigger_policy_ipsec_on_traffic, SecurityPolicyAction, STANDARD_JUNOS_ALGS,
 };
 use junos_core::protocols::services::{
     apply_destination_nat, apply_destination_static_nat, apply_destination_static_nat_in_ri,
@@ -629,7 +635,7 @@ fn test_p0_7_firewall_fail_closed_protocols_ranges_except_prefix_list_and_action
             // Shorthand `set firewall filter` (without `family inet`)
             "set firewall filter SHORT-F term t-ospf from protocol ospf",
             "set firewall filter SHORT-F term t-ospf then accept",
-            "set firewall filter SHORT-F term t-unrec from dscp ef",
+            "set firewall filter SHORT-F term t-unrec from dscp invalid-dscp-name",
             "set firewall filter SHORT-F term t-unrec then accept",
             "set firewall filter SHORT-F term t-drop then discard",
             // Full family inet filter with ranges, prefix-list, except, icmp-type, tcp-established, FBF, packet-mode, log
@@ -1656,4 +1662,926 @@ fn test_r2_p0_7_ipv6_firewall_icmp_type_codes_and_p0_15_inline_route_filter_acti
         evaluate_export_policy(opts, "INLINE-RF", "10.20.5.0/25".parse().unwrap(), None).decision,
         PolicyEvalDecision::Accept
     );
+}
+
+fn set_raw_config_lines(topo: &mut Topology, dev: DeviceId, lines: &[&str]) {
+    let d = topo.devices.get_mut(&dev).unwrap();
+    let junos = d.junos.as_mut().expect("junos device");
+    for line in lines {
+        let toks: Vec<String> = line.split_whitespace().map(String::from).collect();
+        junos.active.set(&toks);
+        junos.candidate = junos.active.clone();
+    }
+    apply_junos_config(d);
+}
+
+// ============================================================================
+// Round 3 Deliverables: ESP SPI, Packet-Mode Control Plane, Firewall Clauses,
+// Inline Route-Filter (set + hierarchical), SRX Stage 2 Security Completeness
+// ============================================================================
+
+#[test]
+fn test_r3_compute_esp_spi_fnv1a_deterministic_and_non_zero() {
+    // Verify exact FNV-1a 32-bit formula: offset = 0x811c9dc5, prime = 0x01000193
+    let expected_fnv = |name: &str| -> u32 {
+        let mut h: u32 = 0x811c_9dc5;
+        for &b in name.as_bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        h
+    };
+    for name in ["", "v1", "vpn-branch", "vpn-hq", "policy-vpn-site-b"] {
+        let h = expected_fnv(name);
+        let out_spi = compute_esp_spi(name, true);
+        let in_spi = compute_esp_spi(name, false);
+        assert_eq!(out_spi, 0x8000_0000 | (h & 0x7fff_ffff));
+        assert_eq!(in_spi, 0x4000_0000 | (h & 0x3fff_ffff));
+        assert_ne!(out_spi, 0);
+        assert_ne!(in_spi, 0);
+        assert_ne!(out_spi, in_spi);
+        assert_eq!(out_spi & 0x8000_0000, 0x8000_0000);
+        assert_eq!(in_spi & 0xc000_0000, 0x4000_0000);
+    }
+    assert_ne!(compute_esp_spi("vpn-a", true), compute_esp_spi("vpn-b", true));
+}
+
+#[test]
+fn test_r3_p0_1_control_plane_explicit_packet_mode_awareness_on_srx() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let peer = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let _ = topo.connect(srx, "ge-0/0/0", peer, "ge-0/0/0");
+
+    // 0-zone SRX in default flow mode -> OSPF, BGP, LDP, VRRP, IS-IS, RIP all denied!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set routing-options router-id 10.255.0.1",
+            "set routing-options autonomous-system 65001",
+            "set interfaces lo0 unit 0 family inet address 10.255.0.1/32",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30 vrrp-group 10 virtual-address 10.0.12.3",
+            "set interfaces ge-0/0/0 unit 0 family mpls",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+            "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+            "set protocols bgp group EBGP type external",
+            "set protocols bgp group EBGP peer-as 65002",
+            "set protocols bgp group EBGP neighbor 10.0.12.2",
+            "set protocols mpls interface ge-0/0/0.0",
+            "set protocols ldp interface ge-0/0/0.0",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        peer,
+        &[
+            "set routing-options router-id 10.255.0.2",
+            "set routing-options autonomous-system 65002",
+            "set interfaces lo0 unit 0 family inet address 10.255.0.2/32",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+            "set interfaces ge-0/0/0 unit 0 family mpls",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+            "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+            "set protocols bgp group EBGP type external",
+            "set protocols bgp group EBGP peer-as 65001",
+            "set protocols bgp group EBGP neighbor 10.0.12.1",
+            "set protocols mpls interface ge-0/0/0.0",
+            "set protocols ldp interface ge-0/0/0.0",
+        ],
+    );
+    recompute_control_plane(&mut topo);
+    assert!(!is_explicit_packet_mode_v4(&topo.devices[&srx]));
+    assert!(!is_explicit_packet_mode_v6(&topo.devices[&srx]));
+    assert!(!allows_host_inbound_protocol_for_dev(
+        &topo.devices[&srx],
+        "ge-0/0/0",
+        "ospf"
+    ));
+    assert!(topo.devices[&srx].ospf_neighbors.is_empty());
+    assert!(topo.devices[&srx].bgp_peers.iter().all(|p| !p.established));
+    assert!(topo.devices[&srx]
+        .dynamic_routes
+        .iter()
+        .all(|r| r.protocol != RoutingProtocol::Ldp));
+
+    // Configuring ONLY `family mpls mode packet-based` or `family inet6 mode packet-based`
+    // MUST NOT enable IPv4 packet-mode for IPv4 control-plane protocols!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set security forwarding-options family mpls mode packet-based",
+            "set security forwarding-options family inet6 mode packet-based",
+        ],
+    );
+    recompute_control_plane(&mut topo);
+    assert!(!is_explicit_packet_mode_v4(&topo.devices[&srx]));
+    assert!(is_explicit_packet_mode_v6(&topo.devices[&srx]));
+    assert!(
+        topo.devices[&srx].ospf_neighbors.is_empty(),
+        "inet6/mpls packet-based must not bypass IPv4 OSPF zone enforcement"
+    );
+
+    // Explicitly enable `family inet mode packet-based` via `apply-groups` (tests effective_active_config!)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set groups PKT-MODE security forwarding-options family inet mode packet-based",
+            "set apply-groups PKT-MODE",
+        ],
+    );
+    recompute_control_plane(&mut topo);
+    let s = &topo.devices[&srx];
+    assert!(is_explicit_packet_mode_v4(s));
+    assert!(allows_host_inbound_protocol_for_dev(s, "ge-0/0/0", "ospf"));
+    assert!(allows_host_inbound_protocol_for_dev(s, "ge-0/0/0", "bgp"));
+    assert!(allows_host_inbound_protocol_for_dev(s, "ge-0/0/0", "ldp"));
+    assert!(allows_host_inbound_protocol_for_dev(s, "ge-0/0/0", "vrrp"));
+    assert!(allows_host_inbound_service_for_dev(s, "ge-0/0/0", "ike"));
+    assert_eq!(
+        s.ospf_neighbors.len(),
+        1,
+        "SRX in explicit family inet packet-based must form OSPF adjacency without zones"
+    );
+    assert!(
+        s.bgp_peers.iter().any(|p| p.established),
+        "SRX in explicit family inet packet-based must establish BGP without zones"
+    );
+    assert!(
+        s.dynamic_routes
+            .iter()
+            .any(|r| r.protocol == RoutingProtocol::Ldp),
+        "SRX in explicit family inet packet-based must establish LDP without zones"
+    );
+    assert!(
+        s.vrrp_groups.iter().any(|v| v.is_master),
+        "SRX in explicit family inet packet-based must elect VRRP Master without zones"
+    );
+}
+
+#[test]
+fn test_r3_p0_7_firewall_address_prefix_list_dscp_icmp_code_and_inline_route_filter_layouts() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+
+    // Token parser sanity checks
+    assert_eq!(parse_dscp_token("be"), Some(0));
+    assert_eq!(parse_dscp_token("cs0"), Some(0));
+    assert_eq!(parse_dscp_token("cs7"), Some(56));
+    assert_eq!(parse_dscp_token("af11"), Some(10));
+    assert_eq!(parse_dscp_token("af43"), Some(38));
+    assert_eq!(parse_dscp_token("ef"), Some(46));
+    assert_eq!(parse_dscp_token("63"), Some(63));
+    assert_eq!(parse_dscp_token("64"), None);
+    assert_eq!(parse_icmp_code_token("fragmentation-needed", false), Some(4));
+    assert_eq!(parse_icmp_code_token("port-unreachable", false), Some(3));
+    assert_eq!(parse_icmp_code_token("port-unreachable", true), Some(4));
+    assert_eq!(parse_icmp_code_token("address-unreachable", true), Some(3));
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r,
+        &[
+            "set policy-options prefix-list CORP 10.50.0.0/16",
+            "set policy-options prefix-list CORP6 2001:db8:50::/48",
+            "set policy-options prefix-list PL-FILTER 172.16.0.0/16",
+            "set policy-options prefix-list PL-FILTER 172.16.10.0/24",
+            "set policy-options prefix-list PL-BLOCK 172.16.20.0/24",
+            // IPv4 filter testing `from address`, `from prefix-list`, `from dscp`, `from icmp-code`
+            "set firewall family inet filter NEW-CLAUSES term t-addr from address 192.168.10.0/24",
+            "set firewall family inet filter NEW-CLAUSES term t-addr from address 192.168.10.99/32 except",
+            "set firewall family inet filter NEW-CLAUSES term t-addr then accept",
+            "set firewall family inet filter NEW-CLAUSES term t-pl from prefix-list CORP",
+            "set firewall family inet filter NEW-CLAUSES term t-pl then accept",
+            "set firewall family inet filter NEW-CLAUSES term t-dscp from dscp [ ef af21 50 ]",
+            "set firewall family inet filter NEW-CLAUSES term t-dscp then accept",
+            "set firewall family inet filter NEW-CLAUSES term t-icmp from protocol icmp",
+            "set firewall family inet filter NEW-CLAUSES term t-icmp from icmp-type unreachable",
+            "set firewall family inet filter NEW-CLAUSES term t-icmp from icmp-code fragmentation-needed",
+            "set firewall family inet filter NEW-CLAUSES term t-icmp then accept",
+            "set firewall family inet filter NEW-CLAUSES term t-drop then discard",
+            // IPv6 filter testing `from address`, `from prefix-list`, `from dscp`, `from icmp-code`
+            "set firewall family inet6 filter NEW-V6 term t-addr6 from address 2001:db8:10::/48",
+            "set firewall family inet6 filter NEW-V6 term t-addr6 then accept",
+            "set firewall family inet6 filter NEW-V6 term t-pl6 from prefix-list CORP6",
+            "set firewall family inet6 filter NEW-V6 term t-pl6 then accept",
+            "set firewall family inet6 filter NEW-V6 term t-dscp6 from dscp cs4",
+            "set firewall family inet6 filter NEW-V6 term t-dscp6 then accept",
+            "set firewall family inet6 filter NEW-V6 term t-icmp6 from next-header icmpv6",
+            "set firewall family inet6 filter NEW-V6 term t-icmp6 from icmp-type destination-unreachable",
+            "set firewall family inet6 filter NEW-V6 term t-icmp6 from icmp-code port-unreachable",
+            "set firewall family inet6 filter NEW-V6 term t-icmp6 then accept",
+            "set firewall family inet6 filter NEW-V6 term t-drop6 then discard",
+            // Single-line `set` inline `route-filter` and `prefix-list-filter`
+            "set policy-options policy-statement SET-INLINE term t1 from route-filter 172.16.0.0/16 orlonger accept",
+            "set policy-options policy-statement SET-INLINE term t1 from route-filter 172.16.10.0/24 exact reject",
+            "set policy-options policy-statement SET-INLINE term t1 then reject",
+            "set policy-options policy-statement SET-PLF term t1 from prefix-list-filter PL-FILTER orlonger accept",
+            "set policy-options policy-statement SET-PLF term t1 from prefix-list-filter PL-BLOCK exact reject",
+            "set policy-options policy-statement SET-PLF term t1 then reject",
+        ],
+    );
+
+    // Also load hierarchical block layout via `load merge terminal`!
+    {
+        let mut sess = CliSession::default();
+        assert!(!execute_cli_line(&mut topo, &mut engine, r, &mut sess, "configure").is_error);
+        let load_out = execute_cli_line(
+            &mut topo,
+            &mut engine,
+            r,
+            &mut sess,
+            "load merge terminal",
+        );
+        assert!(!load_out.is_error, "load merge start failed: {}", load_out.text);
+        let hier = r#"policy-options {
+    policy-statement HIER-INLINE {
+        term t1 {
+            from {
+                route-filter 10.0.0.0/8 orlonger {
+                    accept;
+                }
+                route-filter 10.1.0.0/16 upto /24 {
+                    reject;
+                }
+                route-filter 10.1.2.0/24 exact accept;
+            }
+            then reject;
+        }
+        term t2 {
+            from {
+                prefix-list-filter PL-FILTER exact {
+                    accept;
+                }
+            }
+            then reject;
+        }
+    }
+}
+^D"#;
+        for line in hier.lines() {
+            let out = execute_cli_line(&mut topo, &mut engine, r, &mut sess, line);
+            assert!(!out.is_error, "hier line '{line}' failed: {}", out.text);
+        }
+        let c = execute_cli_line(&mut topo, &mut engine, r, &mut sess, "commit");
+        assert!(!c.is_error, "hier commit failed: {}", c.text);
+    }
+
+    let dev = &topo.devices[&r];
+    let f4 = &dev.firewall_filters["NEW-CLAUSES"];
+    let f6 = &dev.firewall_filters_v6["NEW-V6"];
+    let mut cnt = BTreeMap::new();
+    let ctx = FirewallEvalContext {
+        policy_options: Some(&dev.policy_options),
+        icmp_type: None,
+        tcp_is_established: None,
+        tcp_is_initial: None,
+    };
+
+    // 1. `from address` matches EITHER src OR dst (and honors `except`)
+    assert_eq!(
+        evaluate_junos_firewall_v4_with_meta(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(192, 168, 10, 5),
+            Ipv4Addr::new(8, 8, 8, 8),
+            FirewallMatchProto::Tcp,
+            Some(50000),
+            Some(443),
+            &ctx,
+            &FirewallPacketMeta::default(),
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-addr")
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v4_with_meta(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(192, 168, 10, 5),
+            FirewallMatchProto::Tcp,
+            Some(443),
+            Some(50000),
+            &ctx,
+            &FirewallPacketMeta::default(),
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-addr")
+    );
+    // Excluded .99 must NOT match `t-addr` -> falls through to `t-drop`
+    assert_eq!(
+        evaluate_junos_firewall_v4_with_meta(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(192, 168, 10, 99),
+            Ipv4Addr::new(8, 8, 8, 8),
+            FirewallMatchProto::Tcp,
+            Some(50000),
+            Some(443),
+            &ctx,
+            &FirewallPacketMeta::default(),
+        )
+        .action,
+        FirewallActionKind::Discard
+    );
+
+    // 2. `from prefix-list` matches EITHER src OR dst
+    assert_eq!(
+        evaluate_junos_firewall_v4_with_meta(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(10, 50, 1, 10),
+            FirewallMatchProto::Udp,
+            Some(1234),
+            Some(53),
+            &ctx,
+            &FirewallPacketMeta::default(),
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-pl")
+    );
+
+    // 3. `from dscp` matches EF(46), AF21(18), 50, and fails closed when DSCP is absent or CS0(0)
+    assert_eq!(
+        evaluate_junos_firewall_v4_with_meta(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(2, 2, 2, 2),
+            FirewallMatchProto::Udp,
+            Some(5000),
+            Some(5060),
+            &ctx,
+            &FirewallPacketMeta {
+                dscp: Some(46),
+                icmp_code: None,
+            },
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-dscp")
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v4_with_meta(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(2, 2, 2, 2),
+            FirewallMatchProto::Udp,
+            Some(5000),
+            Some(5060),
+            &ctx,
+            &FirewallPacketMeta {
+                dscp: Some(18),
+                icmp_code: None,
+            },
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-dscp")
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v4_with_meta(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(2, 2, 2, 2),
+            FirewallMatchProto::Udp,
+            Some(5000),
+            Some(5060),
+            &ctx,
+            &FirewallPacketMeta {
+                dscp: Some(0),
+                icmp_code: None,
+            },
+        )
+        .action,
+        FirewallActionKind::Discard
+    );
+
+    // 4. `from icmp-code` matches type 3 / code 4 (fragmentation-needed), rejects code 3
+    let ctx_icmp = FirewallEvalContext {
+        policy_options: Some(&dev.policy_options),
+        icmp_type: Some(3),
+        tcp_is_established: None,
+        tcp_is_initial: None,
+    };
+    assert_eq!(
+        evaluate_junos_firewall_v4_with_meta(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(2, 2, 2, 2),
+            FirewallMatchProto::Icmp,
+            None,
+            None,
+            &ctx_icmp,
+            &FirewallPacketMeta {
+                dscp: None,
+                icmp_code: Some(4),
+            },
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-icmp")
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v4_with_meta(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(2, 2, 2, 2),
+            FirewallMatchProto::Icmp,
+            None,
+            None,
+            &ctx_icmp,
+            &FirewallPacketMeta {
+                dscp: None,
+                icmp_code: Some(3),
+            },
+        )
+        .action,
+        FirewallActionKind::Discard
+    );
+
+    // 5. IPv6 `from address`, `from prefix-list`, `from dscp`, `from icmp-code`
+    assert_eq!(
+        evaluate_junos_firewall_v6_with_meta(
+            f6,
+            &mut cnt,
+            "2001:db8:99::1".parse().unwrap(),
+            "2001:db8:10::5".parse().unwrap(),
+            FirewallMatchProto::Tcp,
+            Some(1000),
+            Some(443),
+            &ctx,
+            &FirewallPacketMeta::default(),
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-addr6")
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v6_with_meta(
+            f6,
+            &mut cnt,
+            "2001:db8:50::9".parse().unwrap(),
+            "2001:db8:99::1".parse().unwrap(),
+            FirewallMatchProto::Tcp,
+            Some(1000),
+            Some(443),
+            &ctx,
+            &FirewallPacketMeta::default(),
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-pl6")
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v6_with_meta(
+            f6,
+            &mut cnt,
+            "2001:db8:99::1".parse().unwrap(),
+            "2001:db8:99::2".parse().unwrap(),
+            FirewallMatchProto::Udp,
+            Some(1000),
+            Some(5000),
+            &ctx,
+            &FirewallPacketMeta {
+                dscp: Some(32), // cs4
+                icmp_code: None,
+            },
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-dscp6")
+    );
+    let ctx_icmp6 = FirewallEvalContext {
+        policy_options: Some(&dev.policy_options),
+        icmp_type: Some(1),
+        tcp_is_established: None,
+        tcp_is_initial: None,
+    };
+    assert_eq!(
+        evaluate_junos_firewall_v6_with_meta(
+            f6,
+            &mut cnt,
+            "2001:db8:99::1".parse().unwrap(),
+            "2001:db8:99::2".parse().unwrap(),
+            FirewallMatchProto::Icmp,
+            None,
+            None,
+            &ctx_icmp6,
+            &FirewallPacketMeta {
+                dscp: None,
+                icmp_code: Some(4), // ICMPv6 port-unreachable = 4
+            },
+        )
+        .matched_term
+        .as_deref(),
+        Some("t-icmp6")
+    );
+
+    // 6. Inline `prefix-list-filter` + `route-filter` specificity in BOTH `set` and hierarchical layouts
+    let opts = &dev.policy_options;
+    assert_eq!(
+        evaluate_export_policy(opts, "SET-INLINE", "172.16.1.0/24".parse().unwrap(), None)
+            .decision,
+        PolicyEvalDecision::Accept
+    );
+    assert_eq!(
+        evaluate_export_policy(opts, "SET-INLINE", "172.16.10.0/24".parse().unwrap(), None)
+            .decision,
+        PolicyEvalDecision::Reject,
+        "More-specific `route-filter 172.16.10.0/24 exact reject` must beat `orlonger accept`"
+    );
+    assert_eq!(
+        evaluate_export_policy(opts, "SET-PLF", "172.16.5.0/24".parse().unwrap(), None).decision,
+        PolicyEvalDecision::Accept
+    );
+    assert_eq!(
+        evaluate_export_policy(opts, "SET-PLF", "172.16.20.0/24".parse().unwrap(), None).decision,
+        PolicyEvalDecision::Reject,
+        "More-specific `prefix-list-filter PL-BLOCK exact reject` must beat `PL-FILTER orlonger accept`"
+    );
+
+    // Hierarchical `HIER-INLINE`:
+    // 10.9.0.0/16 -> matches `10.0.0.0/8 orlonger { accept; }` -> Accept (overrides term `then reject`)
+    assert_eq!(
+        evaluate_export_policy(opts, "HIER-INLINE", "10.9.0.0/16".parse().unwrap(), None)
+            .decision,
+        PolicyEvalDecision::Accept
+    );
+    // 10.1.5.0/24 -> matches `10.1.0.0/16 upto /24 { then reject; }` -> Reject
+    assert_eq!(
+        evaluate_export_policy(opts, "HIER-INLINE", "10.1.5.0/24".parse().unwrap(), None)
+            .decision,
+        PolicyEvalDecision::Reject
+    );
+    // 10.1.2.0/24 -> matches most-specific `10.1.2.0/24 exact accept` -> Accept!
+    assert_eq!(
+        evaluate_export_policy(opts, "HIER-INLINE", "10.1.2.0/24".parse().unwrap(), None)
+            .decision,
+        PolicyEvalDecision::Accept
+    );
+    // 172.16.10.0/24 -> matches hierarchical term t2 `prefix-list-filter PL-FILTER exact { accept; }` -> Accept!
+    assert_eq!(
+        evaluate_export_policy(opts, "HIER-INLINE", "172.16.10.0/24".parse().unwrap(), None)
+            .decision,
+        PolicyEvalDecision::Accept
+    );
+    // 172.16.99.0/24 -> not exact match in PL-FILTER -> falls through to NextPolicy
+    assert_eq!(
+        evaluate_export_policy(opts, "HIER-INLINE", "172.16.99.0/24".parse().unwrap(), None)
+            .decision,
+        PolicyEvalDecision::NextPolicy
+    );
+}
+
+#[test]
+fn test_r3_stage2_srx_apps_address_books_functional_mgmt_junos_host_and_alg() {
+    let mut topo = Topology::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+
+    set_raw_config_lines(
+        &mut topo,
+        srx,
+        &[
+            "interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+            "interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
+            "interfaces fxp0 unit 0 family inet address 192.168.99.1/24",
+            "security zones security-zone trust interfaces ge-0/0/0.0",
+            "security zones security-zone trust host-inbound-traffic system-services ping",
+            "security zones security-zone untrust interfaces ge-0/0/1.0",
+            "security zones security-zone untrust host-inbound-traffic system-services ssh",
+            "security zones security-zone untrust host-inbound-traffic system-services ping",
+            // functional-zone management
+            "security zones functional-zone management interfaces fxp0.0 host-inbound-traffic system-services ssh",
+            "security zones functional-zone management interfaces fxp0.0 host-inbound-traffic system-services snmp",
+            "security zones functional-zone management interfaces fxp0.0 host-inbound-traffic system-services telnet except",
+            // wildcard-address & range-address in global address-book + zone address-book
+            "security address-book global address WILD-SITES wildcard-address 10.1.0.5/255.255.0.255",
+            "security address-book global address RANGE-DMZ range-address 172.16.1.10 to 172.16.1.20",
+            "security address-book global address RANGE-V6 range-address 2001:db8:1::10 to 2001:db8:1::20",
+            "security address-book global address ADMIN-NET 203.0.113.100/32",
+            "security address-book global address-set COMBINED-SET address WILD-SITES",
+            "security address-book global address-set COMBINED-SET address RANGE-DMZ",
+            // custom application with icmp-type and icmp-code
+            "applications application APP-ICMP-FRAG protocol icmp",
+            "applications application APP-ICMP-FRAG icmp-type unreachable",
+            "applications application APP-ICMP-FRAG icmp-code fragmentation-needed",
+            "applications application APP-ICMP-TERM term t1 protocol icmp",
+            "applications application APP-ICMP-TERM term t1 icmp-type 8",
+            "applications application APP-ICMP-TERM term t1 icmp-code 0",
+            // junos-host policy restricting untrust -> junos-host to ADMIN-NET SSH only
+            "security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH match source-address ADMIN-NET",
+            "security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH match destination-address any",
+            "security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH match application junos-ssh",
+            "security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH then permit",
+            // security alg disable
+            "security alg ftp disable",
+            "security alg sip disable",
+        ],
+    );
+
+    // Verify `.jlab` save/load roundtrip preserves all Stage 2 fields cleanly!
+    let saved = save_to_string("stage2-srx", &topo).expect("save_to_string");
+    let mut loaded = load_from_string(&saved).expect("load_from_string");
+    let sec = &mut loaded.topology.devices.get_mut(&srx).unwrap().security;
+
+    // 1. All 18 new built-in `junos-*` applications
+    assert!(sec.resolve_application_match("junos-bgp", 6, 50000, 179));
+    assert!(!sec.resolve_application_match("junos-bgp", 17, 50000, 179));
+    assert!(sec.resolve_application_match("junos-ike", 17, 500, 500));
+    assert!(sec.resolve_application_match("junos-ike-nat", 17, 4500, 4500));
+    assert!(sec.resolve_application_match("junos-gre", 47, 0, 0));
+    assert!(sec.resolve_application_match("junos-esp", 50, 0, 0));
+    assert!(sec.resolve_application_match("junos-rdp", 6, 50000, 3389));
+    assert!(sec.resolve_application_match("junos-syslog", 17, 50000, 514));
+    assert!(sec.resolve_application_match("junos-ntp", 17, 123, 123));
+    assert!(sec.resolve_application_match("junos-snmp", 17, 50000, 161));
+    assert!(sec.resolve_application_match("junos-ldap", 6, 50000, 389));
+    assert!(sec.resolve_application_match("junos-ldaps", 6, 50000, 636));
+    assert!(sec.resolve_application_match("junos-smtp", 6, 50000, 25));
+    assert!(sec.resolve_application_match("junos-pop3", 6, 50000, 110));
+    assert!(sec.resolve_application_match("junos-imap", 6, 50000, 143));
+    assert!(sec.resolve_application_match("junos-tftp", 17, 50000, 69));
+    assert!(sec.resolve_application_match_icmp("junos-icmp6-all", 58, 0, 0, Some(135), Some(0)));
+    assert!(sec.resolve_application_match_icmp("junos-icmp6-ping", 58, 0, 0, Some(128), Some(0)));
+    assert!(!sec.resolve_application_match_icmp("junos-icmp6-ping", 58, 0, 0, Some(129), Some(0)));
+    assert!(sec.resolve_application_match("junos-traceroute", 17, 40000, 33434));
+    assert!(sec.resolve_application_match("junos-traceroute", 17, 40000, 33523));
+    assert!(!sec.resolve_application_match("junos-traceroute", 17, 40000, 33524));
+
+    // 2. Custom application `icmp-type` & `icmp-code` matching (top-level & per-term)
+    assert!(sec.resolve_application_match_icmp("APP-ICMP-FRAG", 1, 0, 0, Some(3), Some(4)));
+    assert!(!sec.resolve_application_match_icmp("APP-ICMP-FRAG", 1, 0, 0, Some(3), Some(3)));
+    assert!(!sec.resolve_application_match_icmp("APP-ICMP-FRAG", 1, 0, 0, Some(8), Some(0)));
+    assert!(!sec.resolve_application_match("APP-ICMP-FRAG", 1, 0, 0));
+    assert!(sec.resolve_application_match_icmp("APP-ICMP-TERM", 1, 0, 0, Some(8), Some(0)));
+    assert!(!sec.resolve_application_match_icmp("APP-ICMP-TERM", 1, 0, 0, Some(8), Some(1)));
+
+    // 3. Wildcard-address & range-address matching (and via address-set)
+    assert!(sec.resolve_address_match("trust", "WILD-SITES", Ipv4Addr::new(10, 1, 0, 5)));
+    assert!(sec.resolve_address_match("trust", "WILD-SITES", Ipv4Addr::new(10, 1, 77, 5)));
+    assert!(!sec.resolve_address_match("trust", "WILD-SITES", Ipv4Addr::new(10, 1, 77, 6)));
+    assert!(!sec.resolve_address_match("trust", "WILD-SITES", Ipv4Addr::new(10, 2, 77, 5)));
+
+    assert!(sec.resolve_address_match("trust", "RANGE-DMZ", Ipv4Addr::new(172, 16, 1, 10)));
+    assert!(sec.resolve_address_match("trust", "RANGE-DMZ", Ipv4Addr::new(172, 16, 1, 15)));
+    assert!(sec.resolve_address_match("trust", "RANGE-DMZ", Ipv4Addr::new(172, 16, 1, 20)));
+    assert!(!sec.resolve_address_match("trust", "RANGE-DMZ", Ipv4Addr::new(172, 16, 1, 9)));
+    assert!(!sec.resolve_address_match("trust", "RANGE-DMZ", Ipv4Addr::new(172, 16, 1, 21)));
+    assert!(sec.resolve_address_match("trust", "COMBINED-SET", Ipv4Addr::new(10, 1, 42, 5)));
+    assert!(sec.resolve_address_match("trust", "COMBINED-SET", Ipv4Addr::new(172, 16, 1, 18)));
+    assert!(sec.resolve_address_match_v6("trust", "RANGE-V6", "2001:db8:1::15".parse().unwrap()));
+    assert!(!sec.resolve_address_match_v6("trust", "RANGE-V6", "2001:db8:1::21".parse().unwrap()));
+
+    // 4. `functional-zone management` host-inbound services
+    assert!(sec.is_management_zone_interface("fxp0"));
+    assert!(sec.is_management_zone_interface("fxp0.0"));
+    assert!(sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "fxp0.0", "ssh"));
+    assert!(sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "fxp0", "snmp"));
+    assert!(!sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "fxp0.0", "telnet"));
+    assert!(!sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "fxp0.0", "http"));
+
+    // 5. `junos-host` zone policy evaluation (opt-in per from-zone!)
+    assert!(!sec.has_junos_host_policies("trust"));
+    assert_eq!(
+        sec.evaluate_junos_host_policy(
+            "trust",
+            IpAddr::V4(Ipv4Addr::new(10, 0, 1, 50)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
+            1,
+            1234,
+            0,
+            false,
+        ),
+        None,
+        "Zones without `to-zone junos-host` policies must stay unrestricted (None)"
+    );
+    assert!(sec.has_junos_host_policies("untrust"));
+    let allowed = sec.evaluate_junos_host_policy(
+        "untrust",
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 100)),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+        6,
+        50000,
+        22,
+        true,
+    );
+    assert_eq!(
+        allowed,
+        Some(("ALLOW-ADMIN-SSH".to_string(), SecurityPolicyAction::Permit, false, false))
+    );
+    let denied = sec.evaluate_junos_host_policy(
+        "untrust",
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200)),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+        6,
+        50000,
+        22,
+        false,
+    );
+    assert_eq!(
+        denied,
+        Some(("default-policy".to_string(), SecurityPolicyAction::Deny, false, false))
+    );
+
+    // 6. `security alg` status & disable toggles
+    for &alg in STANDARD_JUNOS_ALGS {
+        if alg == "ftp" || alg == "sip" {
+            assert!(!sec.alg_enabled(alg), "disabled ALG '{alg}' must return false");
+        } else {
+            assert!(sec.alg_enabled(alg), "standard ALG '{alg}' must default to true");
+        }
+    }
+    assert!(!sec.alg_enabled("nonexistent-alg"));
+}
+
+#[test]
+fn test_r3_stage2_policy_based_ipsec_sa_and_wan_peer_lookup_helpers() {
+    let mut topo = Topology::new();
+    let srx1 = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let srx2 = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+    let _ = topo.connect(srx1, "ge-0/0/0", srx2, "ge-0/0/0");
+
+    // Configure Policy-Based IPsec VPNs WITHOUT `bind-interface st0.x`!
+    set_raw_config_lines(
+        &mut topo,
+        srx1,
+        &[
+            "interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30",
+            "interfaces ge-0/0/1 unit 0 family inet address 10.10.0.1/24",
+            "security zones security-zone untrust interfaces ge-0/0/0.0",
+            "security zones security-zone untrust host-inbound-traffic system-services ike",
+            "security zones security-zone trust interfaces ge-0/0/1.0",
+            "security ike policy pol1 mode main",
+            "security ike policy pol1 proposal-set standard",
+            "security ike policy pol1 pre-shared-key ascii-text psk123",
+            "security ike gateway gw-b ike-policy pol1",
+            "security ike gateway gw-b address 192.0.2.2",
+            "security ike gateway gw-b external-interface ge-0/0/0.0",
+            "security ike gateway gw-b version v2-only",
+            "security ipsec policy ipol1 proposal-set standard",
+            "security ipsec vpn vpn-policy-b ike gateway gw-b",
+            "security ipsec vpn vpn-policy-b ike ipsec-policy ipol1",
+            "security ipsec vpn vpn-orphan ike gateway gw-b",
+            "security ipsec vpn vpn-orphan ike ipsec-policy ipol1",
+            "security policies from-zone trust to-zone untrust policy VPN-OUT match source-address 10.10.0.0/24",
+            "security policies from-zone trust to-zone untrust policy VPN-OUT match destination-address 10.20.0.0/24",
+            "security policies from-zone trust to-zone untrust policy VPN-OUT match application any",
+            "security policies from-zone trust to-zone untrust policy VPN-OUT then permit tunnel ipsec-vpn vpn-policy-b pair-policy VPN-IN",
+            "security policies from-zone untrust to-zone trust policy VPN-IN match source-address 10.20.0.0/24",
+            "security policies from-zone untrust to-zone trust policy VPN-IN match destination-address 10.10.0.0/24",
+            "security policies from-zone untrust to-zone trust policy VPN-IN match application any",
+            "security policies from-zone untrust to-zone trust policy VPN-IN then permit tunnel ipsec-vpn vpn-policy-b pair-policy VPN-OUT",
+        ],
+    );
+    set_raw_config_lines(
+        &mut topo,
+        srx2,
+        &[
+            "interfaces ge-0/0/0 unit 0 family inet address 192.0.2.2/30",
+            "interfaces ge-0/0/1 unit 0 family inet address 10.20.0.1/24",
+            "security zones security-zone untrust interfaces ge-0/0/0.0",
+            "security zones security-zone untrust host-inbound-traffic system-services ike",
+            "security zones security-zone trust interfaces ge-0/0/1.0",
+            "security ike policy pol1 mode main",
+            "security ike policy pol1 proposal-set standard",
+            "security ike policy pol1 pre-shared-key ascii-text psk123",
+            "security ike gateway gw-a ike-policy pol1",
+            "security ike gateway gw-a address 192.0.2.1",
+            "security ike gateway gw-a external-interface ge-0/0/0.0",
+            "security ike gateway gw-a version v2-only",
+            "security ipsec policy ipol1 proposal-set standard",
+            "security ipsec vpn vpn-policy-a ike gateway gw-a",
+            "security ipsec vpn vpn-policy-a ike ipsec-policy ipol1",
+            "security policies from-zone trust to-zone untrust policy VPN-OUT match source-address 10.20.0.0/24",
+            "security policies from-zone trust to-zone untrust policy VPN-OUT match destination-address 10.10.0.0/24",
+            "security policies from-zone trust to-zone untrust policy VPN-OUT match application any",
+            "security policies from-zone trust to-zone untrust policy VPN-OUT then permit tunnel ipsec-vpn vpn-policy-a pair-policy VPN-IN",
+        ],
+    );
+
+    recompute_ipsec_sas(&mut topo);
+
+    let d1 = &topo.devices[&srx1];
+    let d2 = &topo.devices[&srx2];
+
+    // 1. Policy-based VPN establishes cleanly WITHOUT `bind-interface st0.x`!
+    assert!(d1.security.ipsec_vpns["vpn-policy-b"].bind_interface.is_none());
+    assert!(
+        d1.security.ipsec_vpns["vpn-policy-b"].established,
+        "Policy-based VPN referenced by active permit policy must establish"
+    );
+    assert!(d2.security.ipsec_vpns["vpn-policy-a"].established);
+
+    // 2. Orphan VPN (no `bind-interface` AND no referencing policy) stays DOWN!
+    assert!(
+        !d1.security.ipsec_vpns["vpn-orphan"].established,
+        "Orphan IPsec VPN without bind-interface or referencing policy must remain DOWN"
+    );
+
+    // 3. Policy fields (`tunnel_ipsec_vpn`, `pair_policy`) and lookup helpers
+    let pol_out = d1
+        .security
+        .policies
+        .iter()
+        .find(|p| p.name == "VPN-OUT")
+        .expect("VPN-OUT policy");
+    assert_eq!(pol_out.tunnel_ipsec_vpn.as_deref(), Some("vpn-policy-b"));
+    assert_eq!(pol_out.pair_policy.as_deref(), Some("VPN-IN"));
+
+    let found_vpn = d1
+        .security
+        .find_policy_based_ipsec_vpn("trust", "untrust", "VPN-OUT")
+        .expect("find_policy_based_ipsec_vpn");
+    assert_eq!(found_vpn.name, "vpn-policy-b");
+
+    let (flow_pol, flow_vpn) = d1
+        .security
+        .find_policy_tunnel_for_flow(
+            "trust",
+            "untrust",
+            Ipv4Addr::new(10, 10, 0, 5),
+            Ipv4Addr::new(10, 20, 0, 9),
+            1,
+            100,
+            0,
+        )
+        .expect("find_policy_tunnel_for_flow");
+    assert_eq!(flow_pol.name, "VPN-OUT");
+    assert_eq!(flow_vpn.name, "vpn-policy-b");
+
+    // 4. Inbound peer lookup (works even when peers use different local VPN names!)
+    let spi_from_srx1 = compute_esp_spi("vpn-policy-b", true);
+    let inbound_on_srx2 = d2
+        .security
+        .find_inbound_ipsec_vpn_by_peer(Ipv4Addr::new(192, 0, 2, 1), Some(spi_from_srx1))
+        .expect("find_inbound_ipsec_vpn_by_peer");
+    assert_eq!(inbound_on_srx2.name, "vpn-policy-a");
+
+    // 5. WAN peer lookup & endpoint resolution helpers for multi-hop ESP routing
+    assert_eq!(
+        resolve_ipsec_vpn_wan_endpoints(d1, "vpn-policy-b"),
+        Some((
+            "ge-0/0/0".to_string(),
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(192, 0, 2, 2),
+        ))
+    );
+    assert_eq!(
+        d1.security
+            .find_ipsec_vpn_for_wan_peer(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2))
+            .map(|v| v.name.as_str()),
+        Some("vpn-policy-b")
+    );
+    assert_eq!(
+        find_ipsec_vpn_for_dev_wan_peer(d2, Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 1))
+            .map(|v| v.name.as_str()),
+        Some("vpn-policy-a")
+    );
+    assert!(
+        find_ipsec_vpn_for_dev_wan_peer(d2, Ipv4Addr::new(192, 0, 2, 99), Ipv4Addr::new(192, 0, 2, 1))
+            .is_none()
+    );
+
+    // 6. Policy-based `on-traffic` trigger helper
+    set_raw_config_lines(
+        &mut topo,
+        srx1,
+        &["security ipsec vpn vpn-policy-b establish-tunnels on-traffic"],
+    );
+    set_raw_config_lines(
+        &mut topo,
+        srx2,
+        &["security ipsec vpn vpn-policy-a establish-tunnels on-traffic"],
+    );
+    recompute_ipsec_sas(&mut topo);
+    assert!(!topo.devices[&srx1].security.ipsec_vpns["vpn-policy-b"].established);
+    assert!(trigger_policy_ipsec_on_traffic(
+        &mut topo,
+        srx1,
+        "vpn-policy-b",
+        Ipv4Addr::new(10, 10, 0, 5),
+        Ipv4Addr::new(10, 20, 0, 9),
+    ));
+    assert!(topo.devices[&srx1].security.ipsec_vpns["vpn-policy-b"].established);
+    assert!(topo.devices[&srx2].security.ipsec_vpns["vpn-policy-a"].established);
 }

@@ -45,7 +45,7 @@ fn test_srx_zones_host_inbound_traffic_and_ospf_gating() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_trust = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc_untrust = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
     let r2 = topo.add_device(DeviceKind::Router, [200.0, 100.0]);
 
@@ -128,7 +128,7 @@ fn test_srx_policies_address_book_apps_insert_and_flow_sessions() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_trust = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let srv_untrust = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(pc_trust, "eth0", srx, "ge-0/0/1");
@@ -242,7 +242,7 @@ fn test_srx_destination_nat_port_translation_and_nat_show_clear() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let client = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let server = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(client, "eth0", srx, "ge-0/0/0");
@@ -299,8 +299,8 @@ fn test_srx_destination_nat_port_translation_and_nat_show_clear() {
 fn test_srx_screen_ike_ipsec_st0_and_alarms() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
-    let srx1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
-    let srx2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx1 = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let srx2 = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let _ = topo.connect(srx1, "ge-0/0/0", srx2, "ge-0/0/0");
 
     let build_vpn_cmds = |local_ip: &str, peer_ip: &str, st_ip: &str| -> Vec<String> {
@@ -424,7 +424,7 @@ fn test_operational_commands_and_srx300_help_completions() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let _ = topo.connect(pc, "eth0", srx, "ge-0/0/0");
 
     if let Some(d) = topo.devices.get_mut(&pc) {
@@ -447,6 +447,7 @@ fn test_operational_commands_and_srx300_help_completions() {
             "set access address-assignment pool LAN family inet range r1 low 10.20.0.50",
             "set access address-assignment pool LAN family inet range r1 high 10.20.0.60",
             "set access address-assignment pool LAN family inet dhcp-attributes router 10.20.0.1",
+            "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services dhcp",
         ],
     );
 
@@ -479,7 +480,7 @@ fn test_operational_commands_and_srx300_help_completions() {
     op(&mut topo, &mut engine, srx, "clear firewall all");
     let rb = op(&mut topo, &mut engine, srx, "request system reboot");
     assert!(rb.contains("System rebooted cleanly"), "{rb}");
-    assert_eq!(topo.devices[&srx].name, "R1");
+    assert_eq!(topo.devices[&srx].name, "SRX1");
 
     // Verify help & completions
     let dev = topo.devices.get(&srx).unwrap();
@@ -501,7 +502,7 @@ fn test_operational_commands_and_srx300_help_completions() {
 #[test]
 fn test_jlab_v1_backwards_compat_with_srx_fields() {
     let mut topo = Topology::new();
-    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
     let mut engine = SimEngine::new();
     cfg_commit(
         &mut topo,
@@ -522,7 +523,7 @@ fn test_jlab_v1_backwards_compat_with_srx_fields() {
     // Simulate legacy v1 JSON without `protected` / `saved_files`
     let stripped = json.replace("\"saved_files\": {},", "");
     let loaded2 = load_from_string(&stripped).unwrap();
-    assert_eq!(loaded2.topology.devices[&r1].name, "R1");
+    assert_eq!(loaded2.topology.devices[&r1].name, "SRX1");
     let _ = Ipv4Addr::UNSPECIFIED;
 }
 
@@ -531,7 +532,7 @@ fn test_p0_1_return_nat_ttl_flow_counters_and_snat_dnat_combo() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let client = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let server = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(client, "eth0", srx, "ge-0/0/1");
@@ -616,7 +617,7 @@ fn test_p0_2_dnat_not_recorded_when_security_policy_denies() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let client = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let server = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(client, "eth0", srx, "ge-0/0/0");
@@ -666,7 +667,7 @@ fn test_p0_3_unbound_interface_denied_when_security_policies_active() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_trust = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc_unbound = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(pc_trust, "eth0", srx, "ge-0/0/1");
@@ -704,7 +705,7 @@ fn test_p0_4_dns_response_matches_stateful_flow_session_under_deny_all() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let dns_srv = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(pc, "eth0", srx, "ge-0/0/1");
@@ -754,7 +755,7 @@ fn test_p0_5_insert_updates_partial_eq_compare_exit_and_commit_confirmed() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc1 = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc2 = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
     let _ = topo.connect(pc1, "eth0", srx, "ge-0/0/1");
     let _ = topo.connect(srx, "ge-0/0/0", pc2, "eth0");
@@ -875,7 +876,7 @@ fn test_p1_1_to_p1_6_commands_and_validation() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let srv = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(pc, "eth0", srx, "ge-0/0/1");
@@ -996,7 +997,7 @@ fn test_p1_1_to_p1_6_commands_and_validation() {
 fn test_p1_7_p1_8_live_srx300_completions() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
-    let srx = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
     cfg_commit(
         &mut topo,
         &mut engine,
@@ -1059,14 +1060,15 @@ fn test_p1_7_p1_8_live_srx300_completions() {
 fn test_p2_1_to_p2_3_model_ipv6_ping_size_and_xml_edit_path() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
-    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r_plain = topo.add_device(DeviceKind::Router, [-100.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
     let r2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
     let _ = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0");
 
-    // P2-1: Plain router is consistent (vMX-Lite / RE-vMX-Lite)
-    assert!(op(&mut topo, &mut engine, r1, "show version").contains("vMX-Lite"));
-    assert!(op(&mut topo, &mut engine, r1, "show chassis hardware").contains("vMX-Lite"));
-    assert!(op(&mut topo, &mut engine, r1, "show chassis routing-engine").contains("RE-vMX-Lite"));
+    // P2-1: Plain router is consistent (vMX-Lite / RE-vMX-Lite) and never masquerades as SRX300
+    assert!(op(&mut topo, &mut engine, r_plain, "show version").contains("vMX-Lite"));
+    assert!(op(&mut topo, &mut engine, r_plain, "show chassis hardware").contains("vMX-Lite"));
+    assert!(op(&mut topo, &mut engine, r_plain, "show chassis routing-engine").contains("RE-vMX-Lite"));
 
     cfg_commit(
         &mut topo,
@@ -1085,7 +1087,7 @@ fn test_p2_1_to_p2_3_model_ipv6_ping_size_and_xml_edit_path() {
         &["set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:20::2/64"],
     );
 
-    // P2-1: SRX-configured router is consistent (SRX300 / RE-SRX300)
+    // P2-1: SRX device is consistent (SRX300 / RE-SRX300)
     assert!(op(&mut topo, &mut engine, r1, "show version").contains("SRX300"));
     assert!(op(&mut topo, &mut engine, r1, "show chassis hardware").contains("SRX300"));
     assert!(op(&mut topo, &mut engine, r1, "show chassis routing-engine").contains("RE-SRX300"));
@@ -1125,7 +1127,7 @@ fn test_deep_p0_1_ipv6_zones_policies_host_inbound_and_flow_sessions() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_trust = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc_untrust = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
     let pc_unbound = topo.add_device(DeviceKind::Pc, [100.0, 100.0]);
 
@@ -1137,7 +1139,7 @@ fn test_deep_p0_1_ipv6_zones_policies_host_inbound_and_flow_sessions() {
     setup_pc_v6(&mut topo, pc_untrust, "PC-Untrust", "2001:db8:2::10/64", "2001:db8:2::1");
     setup_pc_v6(&mut topo, pc_unbound, "PC-Unbound", "2001:db8:3::10/64", "2001:db8:3::1");
 
-    // Packet-mode default: router with no `security policies` forwards IPv6 freely
+    // Explicit IPv6 packet-mode on SRX forwards IPv6 freely; removing it restores flow-based enforcement
     cfg_commit(
         &mut topo,
         &mut engine,
@@ -1146,6 +1148,7 @@ fn test_deep_p0_1_ipv6_zones_policies_host_inbound_and_flow_sessions() {
             "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:1::1/64",
             "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:2::1/64",
             "set interfaces ge-0/0/2 unit 0 family inet6 address 2001:db8:3::1/64",
+            "set security forwarding-options family inet6 mode packet-based",
         ],
     );
     assert_eq!(
@@ -1155,12 +1158,13 @@ fn test_deep_p0_1_ipv6_zones_policies_host_inbound_and_flow_sessions() {
         1
     );
 
-    // Enable SRX zones, host-inbound-traffic (ssh only on trust initially), and deny-all policy
+    // Disable packet-mode and enable SRX zones, host-inbound-traffic (ssh only on trust initially), and deny-all policy
     cfg_commit(
         &mut topo,
         &mut engine,
         srx,
         &[
+            "delete security forwarding-options family inet6 mode packet-based",
             "set security address-book global address UNTRUST_V6 2001:db8:2::0/64",
             "set security zones security-zone trust interfaces ge-0/0/1.0",
             "set security zones security-zone trust host-inbound-traffic system-services ssh",
@@ -1228,7 +1232,7 @@ fn test_deep_p0_2_security_screen_ids_enforcement_and_stats() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_ext = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc_int = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
     let _ = topo.connect(pc_ext, "eth0", srx, "ge-0/0/0");
     let _ = topo.connect(srx, "ge-0/0/1", pc_int, "eth0");
@@ -1307,8 +1311,8 @@ fn test_deep_p0_3_and_p0_4_st0_static_route_forwarding_and_clear_request_ike() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc1 = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
-    let srx2 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+    let srx1 = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+    let srx2 = topo.add_device(DeviceKind::Srx, [200.0, 0.0]);
     let pc2 = topo.add_device(DeviceKind::Pc, [300.0, 0.0]);
 
     let _ = topo.connect(pc1, "eth0", srx1, "ge-0/0/1");
@@ -1400,7 +1404,7 @@ fn test_deep_p0_5_and_p0_6_nat_off_exemption_static_nat_zone_hits_and_bare_ip() 
     let mut engine = SimEngine::new();
     let pc_exempt = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
     let pc_dmz = topo.add_device(DeviceKind::Pc, [0.0, 100.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc_ext = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(pc_exempt, "eth0", srx, "ge-0/0/1");
@@ -1503,7 +1507,7 @@ fn test_deep_p1_1_to_p1_3_protect_guards_lo0_zone_subif_units_and_sec_log_close(
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_trust = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc_untrust = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(pc_trust, "eth0", srx, "ge-0/0/1");
@@ -1622,7 +1626,7 @@ fn test_deep_p1_4_to_p1_14_and_p2_cli_help_validation_and_pipes() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let _ = topo.connect(pc, "eth0", srx, "ge-0/0/0");
     setup_pc(&mut topo, pc, "PC", "203.0.113.10/24", "203.0.113.1");
 
@@ -1816,7 +1820,7 @@ fn test_round3_clean_sweep_r3_p0_1_p1_and_p2_fixes() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_ext = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc_srv = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
     let sw = topo.add_device(DeviceKind::L2Switch, [300.0, 0.0]);
 
@@ -1965,8 +1969,8 @@ fn test_round3_clean_sweep_r3_p0_1_p1_and_p2_fixes() {
     op(&mut topo, &mut engine, srx, "clear ospf neighbor 1.1.1.1");
 
     // R3-P1-4: `routing-instances <name> interface st0.0` preserves `st0.0` & binds VRF + forwards end-to-end over VRF st0.0
-    let srx_vrf = topo.add_device(DeviceKind::Router, [400.0, 0.0]);
-    let peer_vrf = topo.add_device(DeviceKind::Router, [400.0, 100.0]);
+    let srx_vrf = topo.add_device(DeviceKind::Srx, [400.0, 0.0]);
+    let peer_vrf = topo.add_device(DeviceKind::Srx, [400.0, 100.0]);
     let pc_vrf = topo.add_device(DeviceKind::Pc, [500.0, 0.0]);
     let pc_vrf2 = topo.add_device(DeviceKind::Pc, [500.0, 100.0]);
     let _ = topo.connect(pc_vrf, "eth0", srx_vrf, "ge-0/0/1");
@@ -2031,6 +2035,14 @@ fn test_round3_clean_sweep_r3_p0_1_p1_and_p2_fixes() {
             "set security ipsec vpn vpn1 bind-interface st0.0",
             "set security ipsec vpn vpn1 ike gateway gw1",
             "set security ipsec vpn vpn1 ike ipsec-policy ipol1",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ike",
+            "set security zones security-zone vpn interfaces st0.0",
+            "set security policies from-zone trust to-zone vpn policy p1 match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone vpn policy p1 then permit",
+            "set security policies from-zone vpn to-zone trust policy p2 match source-address any destination-address any application any",
+            "set security policies from-zone vpn to-zone trust policy p2 then permit",
         ],
     );
     let dev_vrf = &topo.devices[&srx_vrf];
@@ -2114,7 +2126,7 @@ fn test_round4_static_nat_outbound_precedence_and_nat_help_parity() {
     let pc_stat = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
     let pc_other = topo.add_device(DeviceKind::Pc, [0.0, 100.0]);
     let sw_trust = topo.add_device(DeviceKind::L2Switch, [100.0, 50.0]);
-    let srx = topo.add_device(DeviceKind::Router, [200.0, 50.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [200.0, 50.0]);
     let pc_untrust = topo.add_device(DeviceKind::Pc, [300.0, 0.0]);
     let pc_dmz = topo.add_device(DeviceKind::Pc, [300.0, 100.0]);
 

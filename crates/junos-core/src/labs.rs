@@ -1114,8 +1114,8 @@ pub fn verify_lab(id: &str, topo: &mut Topology, engine: &mut SimEngine) -> LabV
                 .is_some_and(|d| {
                     let members_ok = d.lag_members.get("ge-0/0/1").map(String::as_str) == Some("ae0")
                         && d.lag_members.get("ge-0/0/2").map(String::as_str) == Some("ae0");
-                    let lacp_active = d.junos.as_ref().is_some_and(|j| {
-                        j.active
+                    let lacp_active = d.junos.is_some()
+                        && crate::junos::effective_active_config(d)
                             .get_path(&[
                                 "interfaces".into(),
                                 "ae0".into(),
@@ -1123,8 +1123,7 @@ pub fn verify_lab(id: &str, topo: &mut Topology, engine: &mut SimEngine) -> LabV
                                 "lacp".into(),
                                 "active".into(),
                             ])
-                            .is_some_and(|n| n.active)
-                    });
+                            .is_some_and(|n| n.active);
                     members_ok && lacp_active
                 });
             checks.push(LabCheckResult {
@@ -1334,8 +1333,8 @@ pub fn verify_lab(id: &str, topo: &mut Topology, engine: &mut SimEngine) -> LabV
             let ra_ok = find_dev(topo, "R1")
                 .and_then(|r| topo.devices.get(&r))
                 .is_some_and(|d| {
-                    d.junos.as_ref().is_some_and(|j| {
-                        j.active
+                    d.junos.is_some()
+                        && crate::junos::effective_active_config(d)
                             .get_path(&[
                                 "protocols".into(),
                                 "router-advertisement".into(),
@@ -1343,7 +1342,6 @@ pub fn verify_lab(id: &str, topo: &mut Topology, engine: &mut SimEngine) -> LabV
                                 "ge-0/0/0".into(),
                             ])
                             .is_some_and(|n| n.active)
-                    })
                 });
             let pc_has_v6 = pc1_id
                 .and_then(|p| topo.devices.get(&p))

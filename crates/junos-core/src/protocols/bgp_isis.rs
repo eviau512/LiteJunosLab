@@ -432,10 +432,11 @@ pub fn recompute_isis(topo: &mut Topology) {
             {
                 continue;
             }
-            if !udev
-                .security
-                .allows_host_inbound_protocol_for_kind(udev.kind, &icfg.if_name, "isis")
-            {
+            if !crate::protocols::security::allows_host_inbound_protocol_for_dev(
+                udev,
+                &icfg.if_name,
+                "isis",
+            ) {
                 continue;
             }
             for (vid, v_if, peer_ip) in discover_l2_peers_v4(topo, *uid, &icfg.if_name) {
@@ -451,10 +452,9 @@ pub fn recompute_isis(topo: &mut Topology) {
                 if vcfg.iso_net.is_none() {
                     continue;
                 }
-                if !vdev
-                    .security
-                    .allows_host_inbound_protocol_for_kind(vdev.kind, &v_if, "isis")
-                {
+                if !crate::protocols::security::allows_host_inbound_protocol_for_dev(
+                    vdev, &v_if, "isis",
+                ) {
                     continue;
                 }
                 if !expanded_active(vdev)
@@ -897,18 +897,16 @@ pub fn recompute_rip(topo: &mut Topology) {
             {
                 continue;
             }
-            if !udev
-                .security
-                .allows_host_inbound_protocol_for_kind(udev.kind, local_if, "rip")
-            {
+            if !crate::protocols::security::allows_host_inbound_protocol_for_dev(
+                udev, local_if, "rip",
+            ) {
                 continue;
             }
             for (vid, v_if, pip) in discover_l2_peers_v4(topo, *uid, local_if) {
                 let vdev = &topo.devices[&vid];
-                if !vdev
-                    .security
-                    .allows_host_inbound_protocol_for_kind(vdev.kind, &v_if, "rip")
-                {
+                if !crate::protocols::security::allows_host_inbound_protocol_for_dev(
+                    vdev, &v_if, "rip",
+                ) {
                     continue;
                 }
                 let v_vrf = vdev
@@ -1205,15 +1203,35 @@ fn parse_bgp_families(node: &ConfigNode) -> Option<Vec<String>> {
             list.push("inet-unicast".into());
         }
     }
+    if let Some(inet6) = fam.children.get("inet6").filter(|n| n.active) {
+        if inet6.children.is_empty() || inet6.children.get("unicast").is_some_and(|n| n.active) {
+            list.push("inet6-unicast".into());
+        }
+        if inet6
+            .children
+            .get("labeled-unicast")
+            .is_some_and(|n| n.active)
+        {
+            list.push("inet6-labeled-unicast".into());
+        }
+    }
     if fam.children.get("inet-vpn").is_some_and(|n| n.active) {
         list.push("inet-vpn".into());
+    }
+    if fam.children.get("inet6-vpn").is_some_and(|n| n.active) {
+        list.push("inet6-vpn".into());
     }
     if let Some(evpn) = fam.children.get("evpn").filter(|n| n.active) {
         if evpn.children.is_empty() || evpn.children.get("signaling").is_some_and(|n| n.active) {
             list.push("evpn".into());
         }
     }
-    (!list.is_empty()).then_some(list)
+    let has_active_family_child = fam.children.values().any(|c| c.active);
+    if !list.is_empty() || has_active_family_child {
+        Some(list)
+    } else {
+        None
+    }
 }
 
 fn parse_multihop(node: &ConfigNode) -> Option<(Option<u8>, bool)> {
@@ -1829,8 +1847,7 @@ fn evaluate_bgp_sessions(
                 resolve_next_hops_with_metric(udev, u_vrf.as_deref(), ncfg.peer_ip, u_underlay).0
             };
             let u_inbound_ok = u_hops.iter().any(|(uif, _)| {
-                udev.security
-                    .allows_host_inbound_protocol_for_kind(udev.kind, uif, "bgp")
+                crate::protocols::security::allows_host_inbound_protocol_for_dev(udev, uif, "bgp")
             });
 
             // Authentic Junos TCP source IP selection:
@@ -1924,8 +1941,9 @@ fn evaluate_bgp_sessions(
                                 .0
                             };
                         if !p_hops.iter().any(|(pif, _)| {
-                            pdev.security
-                                .allows_host_inbound_protocol_for_kind(pdev.kind, pif, "bgp")
+                            crate::protocols::security::allows_host_inbound_protocol_for_dev(
+                                pdev, pif, "bgp",
+                            )
                         }) {
                             continue;
                         }

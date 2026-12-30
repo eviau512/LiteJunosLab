@@ -5,9 +5,14 @@ use junos_core::host::{HostState, Ipv4ConfigMode};
 use junos_core::{execute_cli_line, CliSession};
 use junos_core::model::{DeviceId, DeviceKind, Ipv4Cidr, SwitchOsMode, Topology};
 use junos_core::protocols::mpls_vrf::vrrp_group_accepts_data;
+use junos_core::protocols::ospf::{
+    compute_ospf_interface_states, compute_ospf_lsdb, compute_ospf_route_types,
+};
 use junos_core::protocols::recompute_control_plane;
 use junos_core::protocols::stp_lag::is_stp_blocking_for_vlan;
-use junos_core::protocols::types::{RoutingProtocol, StpRole, StpState};
+use junos_core::protocols::types::{
+    OspfLsaType, OspfRouteType, RoutingProtocol, StpRole, StpState,
+};
 use junos_core::wireless::{
     ap_uplink_powered_and_up, is_ssid_broadcast_active, scan_visible_ssids, sync_ap_adoptions,
     WirelessSecurity,
@@ -3350,5 +3355,386 @@ fn test_r2_p0_11_no_legacy_compat_backdoors_for_l3vpn_ldp_and_isis() {
                 .all(|r| r.protocol != RoutingProtocol::Isis),
             "IS-IS MUST NOT install routes without `family iso`"
         );
+    }
+}
+
+// ============================================================================
+// Round 3: BGP `family inet6 unicast`-only Honesty Fix & OSPF Real DR/BDR + LSDB
+// ============================================================================
+
+#[test]
+fn test_r3_bgp_family_inet6_only_never_silently_falls_back_to_inet_unicast() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let _ = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0");
+
+    // R1 configures ONLY `family inet6 unicast`; R2 configures NO `family` (defaults to `inet-unicast`)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+            "set interfaces lo0 unit 0 family inet address 192.0.2.1/32",
+            "set routing-options autonomous-system 65001",
+            "set policy-options policy-statement EXP-LO term t1 from protocol direct",
+            "set policy-options policy-statement EXP-LO term t1 then accept",
+            "set protocols bgp group V6-ONLY type external",
+            "set protocols bgp group V6-ONLY peer-as 65002",
+            "set protocols bgp group V6-ONLY export EXP-LO",
+            "set protocols bgp group V6-ONLY family inet6 unicast",
+            "set protocols bgp group V6-ONLY neighbor 10.0.12.2",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+            "set interfaces lo0 unit 0 family inet address 192.0.2.2/32",
+            "set routing-options autonomous-system 65002",
+            "set protocols bgp group DEFAULT-V4 type external",
+            "set protocols bgp group DEFAULT-V4 peer-as 65001",
+            "set protocols bgp group DEFAULT-V4 neighbor 10.0.12.1",
+        ],
+    );
+    recompute_control_plane(&mut topo);
+
+    let p1 = topo.devices[&r1]
+        .bgp_peers
+        .first()
+        .expect("R1 BGP peer entry");
+    let p2 = topo.devices[&r2]
+        .bgp_peers
+        .first()
+        .expect("R2 BGP peer entry");
+    assert_eq!(
+        p1.families,
+        vec!["inet6-unicast".to_string()],
+        "Explicit `family inet6 unicast`-only must NOT silently fall back to `inet-unicast`"
+    );
+    assert_eq!(
+        p2.families,
+        vec!["inet-unicast".to_string()],
+        "Omitted `family` block must continue defaulting to `inet-unicast`"
+    );
+    assert!(
+        !p1.established && !p2.established,
+        "inet6-only peer and inet-only peer have no common address family and must NOT establish"
+    );
+    assert!(
+        topo.devices[&r2]
+            .dynamic_routes
+            .iter()
+            .all(|r| r.protocol != RoutingProtocol::Bgp),
+        "No IPv4 BGP routes may be exchanged over mismatched families"
+    );
+
+    // Now configure R2 with `family inet6 unicast` ONLY as well:
+    // Both negotiate `["inet6-unicast"]` ONLY — IPv4 unicast routes MUST STILL NOT leak!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &["set protocols bgp group DEFAULT-V4 family inet6 unicast"],
+    );
+    recompute_control_plane(&mut topo);
+    let p1b = &topo.devices[&r1].bgp_peers[0];
+    let p2b = &topo.devices[&r2].bgp_peers[0];
+    assert!(p1b.established && p2b.established);
+    assert_eq!(p1b.families, vec!["inet6-unicast".to_string()]);
+    assert_eq!(p2b.families, vec!["inet6-unicast".to_string()]);
+    assert!(
+        topo.devices[&r2]
+            .dynamic_routes
+            .iter()
+            .all(|r| r.protocol != RoutingProtocol::Bgp),
+        "inet6-unicast-only BGP session must NOT advertise IPv4 unicast routes"
+    );
+}
+
+#[test]
+fn test_r3_ospf_real_dr_bdr_election_p2p_and_summary_external_lsdb() {
+    // Part 1: 4-router broadcast LAN (L2 switch) DR/BDR/DROther election + P2P link + all-prio-0 dead segment
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let sw = topo.add_device(DeviceKind::L2Switch, [100.0, 0.0]);
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, -60.0]); // prio 200, RID 1.1.1.1 -> DR
+        let r2 = topo.add_device(DeviceKind::Router, [0.0, 60.0]);  // prio 128, RID 2.2.2.2 -> DROther (lower RID than R3!)
+        let r3 = topo.add_device(DeviceKind::Router, [200.0, -60.0]); // prio 128, RID 3.3.3.3 -> BDR (tie-break highest RID!)
+        let r4 = topo.add_device(DeviceKind::Router, [200.0, 60.0]);  // prio 0, RID 4.4.4.4 -> DROther (ineligible!)
+        let r5 = topo.add_device(DeviceKind::Router, [300.0, -60.0]); // P2P link from R1
+
+        let _ = topo.connect(r1, "ge-0/0/0", sw, "ge-0/0/0");
+        let _ = topo.connect(r2, "ge-0/0/0", sw, "ge-0/0/1");
+        let _ = topo.connect(r3, "ge-0/0/0", sw, "ge-0/0/2");
+        let _ = topo.connect(r4, "ge-0/0/0", sw, "ge-0/0/3");
+        let _ = topo.connect(r1, "ge-0/0/1", r5, "ge-0/0/0");
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set routing-options router-id 1.1.1.1",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.15.1/30",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 200",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/1.0 interface-type p2p",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/1.0 priority 0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set routing-options router-id 2.2.2.2",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.2/24",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 128",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r3,
+            &[
+                "set routing-options router-id 3.3.3.3",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.3/24",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 128",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r4,
+            &[
+                "set routing-options router-id 4.4.4.4",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.4/24",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r5,
+            &[
+                "set routing-options router-id 5.5.5.5",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.15.2/30",
+                "set interfaces lo0 unit 0 family inet address 10.55.55.55/32",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 interface-type p2p",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+
+        // On R2 (DROther):
+        // - R1 (1.1.1.1, prio 200) is DR, state Full
+        // - R3 (3.3.3.3, prio 128) is BDR (wins tie-break over R2's 2.2.2.2!), state Full
+        // - R4 (4.4.4.4, prio 0) is DROther, state 2Way (DROther <-> DROther!)
+        let r2_nbrs = &topo.devices[&r2].ospf_neighbors;
+        assert_eq!(r2_nbrs.len(), 3);
+        let n_r1 = r2_nbrs.iter().find(|n| n.neighbor_id == Ipv4Addr::new(1, 1, 1, 1)).unwrap();
+        let n_r3 = r2_nbrs.iter().find(|n| n.neighbor_id == Ipv4Addr::new(3, 3, 3, 3)).unwrap();
+        let n_r4 = r2_nbrs.iter().find(|n| n.neighbor_id == Ipv4Addr::new(4, 4, 4, 4)).unwrap();
+        assert_eq!(n_r1.role.as_deref(), Some("DR"));
+        assert_eq!(n_r1.local_role.as_deref(), Some("DROther"));
+        assert_eq!(n_r1.priority, Some(200));
+        assert_eq!(n_r1.dr_ip, Some(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(n_r1.bdr_ip, Some(Ipv4Addr::new(10, 0, 0, 3)));
+        assert_eq!(n_r1.state, "Full");
+        assert_eq!(n_r3.role.as_deref(), Some("BDR"));
+        assert_eq!(n_r3.state, "Full");
+        assert_eq!(n_r4.role.as_deref(), Some("DROther"));
+        assert_eq!(n_r4.priority, Some(0));
+        assert_eq!(
+            n_r4.state, "2Way",
+            "DROther <-> DROther broadcast neighbors must stay in 2Way"
+        );
+
+        // Point-to-point link R1 <-> R5: P2P reports no DR/BDR and reaches Full even with prio 0!
+        let r1_p2p = topo.devices[&r1]
+            .ospf_neighbors
+            .iter()
+            .find(|n| n.interface == "ge-0/0/1")
+            .expect("R1 P2P neighbor");
+        assert_eq!(r1_p2p.role.as_deref(), Some("P2P"));
+        assert_eq!(r1_p2p.local_role.as_deref(), Some("P2P"));
+        assert_eq!(r1_p2p.dr_ip, None);
+        assert_eq!(r1_p2p.bdr_ip, None);
+        assert_eq!(r1_p2p.state, "Full");
+
+        let r1_ifs = compute_ospf_interface_states(&topo, r1, None);
+        assert!(r1_ifs
+            .iter()
+            .any(|s| s.interface == "ge-0/0/0" && s.state == "DR" && s.neighbor_count == 3));
+        assert!(r1_ifs
+            .iter()
+            .any(|s| s.interface == "ge-0/0/1" && s.state == "PtToPt" && s.dr_ip.is_none()));
+
+        // Broadcast Network LSA (Type 2) exists with lsa_id = DR IP (10.0.0.1) & adv_rtr = 1.1.1.1
+        let lsdb_r2 = compute_ospf_lsdb(&topo, r2, None);
+        assert!(lsdb_r2.iter().any(|l| {
+            l.lsa_type == OspfLsaType::Network
+                && l.lsa_id == Ipv4Addr::new(10, 0, 0, 1)
+                && l.advertising_router == Ipv4Addr::new(1, 1, 1, 1)
+        }));
+    }
+
+    // Part 2: All-priority-0 broadcast link elects NO DR/BDR and installs NO OSPF routes
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let ra = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let rb = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let _ = topo.connect(ra, "ge-0/0/0", rb, "ge-0/0/0");
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            ra,
+            &[
+                "set routing-options router-id 1.1.1.1",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.9.0.1/30",
+                "set protocols ospf area 0 interface ge-0/0/0.0 priority 0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            rb,
+            &[
+                "set routing-options router-id 2.2.2.2",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.9.0.2/30",
+                "set interfaces lo0 unit 0 family inet address 10.99.99.1/32",
+                "set protocols ospf area 0 interface ge-0/0/0.0 priority 0",
+                "set protocols ospf area 0 interface lo0.0 passive",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+        let na = &topo.devices[&ra].ospf_neighbors[0];
+        assert_eq!(na.state, "2Way");
+        assert_eq!(na.dr_ip, None);
+        assert_eq!(na.bdr_ip, None);
+        assert_eq!(na.role.as_deref(), Some("DROther"));
+        assert!(
+            topo.devices[&ra]
+                .dynamic_routes
+                .iter()
+                .all(|r| r.protocol != RoutingProtocol::Ospf),
+            "All-priority-0 broadcast segment with no DR must not propagate OSPF routes"
+        );
+    }
+
+    // Part 3: Multi-area + ASBR Summary (Type 3), ASBRSum (Type 4), External (Type 5), and Route Types (Intra/Inter/Ext1/Ext2)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r_a1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);   // Area 1 internal
+        let abr = topo.add_device(DeviceKind::Router, [100.0, 0.0]);  // ABR Area 1 <-> Area 0
+        let asbr = topo.add_device(DeviceKind::Router, [200.0, 0.0]); // Area 0 ASBR exporting E1 & E2
+        let _ = topo.connect(r_a1, "ge-0/0/0", abr, "ge-0/0/0");
+        let _ = topo.connect(abr, "ge-0/0/1", asbr, "ge-0/0/0");
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_a1,
+            &[
+                "set routing-options router-id 10.0.0.1",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/30",
+                "set interfaces lo0 unit 0 family inet address 10.1.1.1/32",
+                "set protocols ospf area 0.0.0.1 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.1 interface lo0.0 passive",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            abr,
+            &[
+                "set routing-options router-id 10.0.0.2",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.2/30",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.1/30",
+                "set interfaces lo0 unit 0 family inet address 10.2.2.2/32",
+                "set protocols ospf area 0.0.0.1 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.1 interface lo0.0 passive",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/1.0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            asbr,
+            &[
+                "set routing-options router-id 10.0.0.3",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.2/30",
+                "set interfaces lo0 unit 0 family inet address 10.3.3.3/32",
+                "set routing-options static route 198.51.100.0/24 discard",
+                "set routing-options static route 203.0.113.0/24 discard",
+                "set policy-options policy-statement EXP-EXT term e1 from route-filter 198.51.100.0/24 exact",
+                "set policy-options policy-statement EXP-EXT term e1 then metric 20",
+                "set policy-options policy-statement EXP-EXT term e1 then external type 1",
+                "set policy-options policy-statement EXP-EXT term e1 then accept",
+                "set policy-options policy-statement EXP-EXT term e2 from route-filter 203.0.113.0/24 exact",
+                "set policy-options policy-statement EXP-EXT term e2 then metric 50",
+                "set policy-options policy-statement EXP-EXT term e2 then external type 2",
+                "set policy-options policy-statement EXP-EXT term e2 then accept",
+                "set protocols ospf export EXP-EXT",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+
+        let rtypes = compute_ospf_route_types(&topo, r_a1, None);
+        assert_eq!(
+            rtypes.get(&"10.2.2.2/32".parse().unwrap()),
+            Some(&OspfRouteType::Intra)
+        );
+        assert_eq!(
+            rtypes.get(&"10.3.3.3/32".parse().unwrap()),
+            Some(&OspfRouteType::Inter)
+        );
+        assert_eq!(
+            rtypes.get(&"198.51.100.0/24".parse().unwrap()),
+            Some(&OspfRouteType::Ext1)
+        );
+        assert_eq!(
+            rtypes.get(&"203.0.113.0/24".parse().unwrap()),
+            Some(&OspfRouteType::Ext2)
+        );
+
+        let lsdb = compute_ospf_lsdb(&topo, r_a1, None);
+        assert!(lsdb.iter().any(|l| {
+            l.lsa_type == OspfLsaType::Summary
+                && l.area.as_deref() == Some("0.0.0.1")
+                && l.lsa_id == Ipv4Addr::new(10, 3, 3, 3)
+                && l.advertising_router == Ipv4Addr::new(10, 0, 0, 2)
+        }));
+        assert!(lsdb.iter().any(|l| {
+            l.lsa_type == OspfLsaType::AsbrSummary
+                && l.area.as_deref() == Some("0.0.0.1")
+                && l.lsa_id == Ipv4Addr::new(10, 0, 0, 3)
+                && l.advertising_router == Ipv4Addr::new(10, 0, 0, 2)
+        }));
+        assert!(lsdb.iter().any(|l| {
+            l.lsa_type == OspfLsaType::External
+                && l.area.is_none()
+                && l.lsa_id == Ipv4Addr::new(198, 51, 100, 0)
+                && l.external_type == Some(1)
+                && l.metric == 20
+        }));
+        assert!(lsdb.iter().any(|l| {
+            l.lsa_type == OspfLsaType::External
+                && l.area.is_none()
+                && l.lsa_id == Ipv4Addr::new(203, 0, 113, 0)
+                && l.external_type == Some(2)
+                && l.metric == 50
+        }));
     }
 }

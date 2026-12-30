@@ -2733,3 +2733,1528 @@ fn test_r2_audit_probe_http_dnat_pool_range_multi_client_isolation() {
         "probe_http across DNAT pool range must resolve BOTH WEB-A and WEB-B per client (not collapse to Client 1's server): {resolved_servers:?}"
     );
 }
+
+// ============================================================================
+// Round 3 (`r3-engine`): live_05 LAG Flow-Hash Load Balancing + Disconnect Failover
+// ============================================================================
+
+#[test]
+fn test_r3_live_05_lag_multi_member_flow_hash_and_disconnect_failover() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_a = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let sw_els = topo.add_device(DeviceKind::L2Switch, [120.0, 0.0]);
+    let sw_leg = topo.add_device(DeviceKind::L2Switch, [260.0, 0.0]);
+    let pc_b = topo.add_device(DeviceKind::Pc, [380.0, 0.0]);
+
+    topo.devices.get_mut(&sw_els).unwrap().name = "SW-ELS".into();
+    topo.devices.get_mut(&sw_leg).unwrap().name = "SW-LEG".into();
+
+    topo.connect(pc_a, "eth0", sw_els, "ge-0/0/0").unwrap();
+    let link_lag_1 = topo.connect(sw_els, "ge-0/0/1", sw_leg, "ge-0/0/1").unwrap();
+    let link_lag_2 = topo.connect(sw_els, "ge-0/0/2", sw_leg, "ge-0/0/2").unwrap();
+    topo.connect(sw_leg, "ge-0/0/0", pc_b, "eth0").unwrap();
+    let _ = link_lag_1;
+
+    setup_pc_v4(&mut topo, pc_a, "PC-A", "10.10.10.10/24", None);
+    setup_pc_v4(&mut topo, pc_b, "PC-B", "10.10.10.20/24", None);
+
+    for sw in [sw_els, sw_leg] {
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            sw,
+            &[
+                "set chassis aggregated-devices ethernet device-count 2",
+                "set vlans v10 vlan-id 10",
+                "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode access",
+                "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members v10",
+                "set interfaces ge-0/0/1 ether-options 802.3ad ae0",
+                "set interfaces ge-0/0/2 ether-options 802.3ad ae0",
+                "set interfaces ae0 aggregated-ether-options lacp active",
+                "set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk",
+                "set interfaces ae0 unit 0 family ethernet-switching vlan members v10",
+            ],
+        );
+    }
+    recompute_control_plane(&mut topo);
+
+    // Seed ARP + MAC table via initial ping
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_a, "10.10.10.20".parse().unwrap(), 1).received,
+        1
+    );
+
+    // Send 20 varied TCP/UDP flows over the 2-link LACP `ae0`
+    engine.clear_traces();
+    let dst_ip: Ipv4Addr = "10.10.10.20".parse().unwrap();
+    for i in 0u16..20 {
+        let proto = if i % 2 == 0 {
+            junos_core::ServiceProto::Tcp
+        } else {
+            junos_core::ServiceProto::Udp
+        };
+        let dst_port = 5000 + i * 7;
+        let res = engine.probe_service(&mut topo, pc_a, dst_ip, proto, dst_port, "lag-hash");
+        assert!(
+            res.is_ok(),
+            "Flow {i} ({proto:?} port {dst_port}) over ae0 must succeed: {res:?}"
+        );
+    }
+
+    let mut sw_els_egress_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for rec in &engine.trace_log {
+        if rec.device_id == sw_els && rec.ingress_if == "ge-0/0/0" {
+            for (oif, _) in &rec.outputs {
+                *sw_els_egress_counts.entry(oif.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let cnt1 = sw_els_egress_counts.get("ge-0/0/1").copied().unwrap_or(0);
+    let cnt2 = sw_els_egress_counts.get("ge-0/0/2").copied().unwrap_or(0);
+    assert!(
+        cnt1 > 0 && cnt2 > 0,
+        "2-link LACP ae0 must flow-hash across BOTH ge-0/0/1 ({cnt1}) and ge-0/0/2 ({cnt2}): {sw_els_egress_counts:?}"
+    );
+
+    // Disconnect 1 member (`link_lag_2` = ge-0/0/2) and verify 0-loss failover onto ge-0/0/1!
+    topo.disconnect(link_lag_2);
+    engine.clear_traces();
+    let failover_ping = engine.run_ping(&mut topo, pc_a, dst_ip, 4);
+    assert_eq!(
+        failover_ping.received, 4,
+        "Disconnecting 1 LAG member must fail over cleanly with 0 packet loss: {:?}",
+        failover_ping.lines
+    );
+    for i in 0u16..8 {
+        assert!(
+            engine
+                .probe_service(
+                    &mut topo,
+                    pc_a,
+                    dst_ip,
+                    junos_core::ServiceProto::Tcp,
+                    6000 + i,
+                    "failover"
+                )
+                .is_ok(),
+            "TCP flow {i} must succeed with 0 loss after 1 LAG link disconnect"
+        );
+    }
+    let used_after_disconnect: std::collections::BTreeSet<String> = engine
+        .trace_log
+        .iter()
+        .filter(|r| r.device_id == sw_els && r.ingress_if == "ge-0/0/0")
+        .flat_map(|r| r.outputs.iter().map(|(oif, _)| oif.clone()))
+        .collect();
+    assert_eq!(
+        used_after_disconnect,
+        std::collections::BTreeSet::from(["ge-0/0/1".to_string()]),
+        "After disconnecting ge-0/0/2, all LAG egress must use ge-0/0/1 only"
+    );
+}
+
+// ============================================================================
+// Round 3 (`r3-engine`): live_23 & live_25 Multi-Hop WAN IPsec ESP Transit,
+// Intermediate ESP Filter Block & Encryption-Side Outbound EspHeader Trace
+// ============================================================================
+
+#[test]
+fn test_r3_live_23_and_25_multihop_wan_ipsec_esp_routing_filter_and_outbound_trace() {
+    // Part A: Built-in `jncis-sec-ipsec-vpn` lab (direct-connected) passes 100% AND
+    // encrypting gateway SRX-HQ's own outbound trace visibly carries EspHeader + protocol == 50!
+    {
+        let mut lab_topo = junos_core::labs::build_lab("jncis-sec-ipsec-vpn").unwrap();
+        let mut lab_engine = SimEngine::new();
+        let report = junos_core::labs::verify_lab("jncis-sec-ipsec-vpn", &mut lab_topo, &mut lab_engine);
+        assert!(
+            report.checks.iter().all(|c| c.passed),
+            "jncis-sec-ipsec-vpn lab checks must all pass: {report:?}"
+        );
+        let srx_hq = lab_topo
+            .devices
+            .values()
+            .find(|d| d.name == "SRX-HQ")
+            .unwrap()
+            .id;
+        let expected_spi = junos_core::engine::compute_esp_spi("vpn-branch", true);
+        let hq_out_esp = lab_engine.trace_log.iter().find_map(|r| {
+            if r.device_id != srx_hq {
+                return None;
+            }
+            r.outputs.iter().find_map(|(_, f)| {
+                let is_proto_50 = matches!(&f.payload, L2Payload::Ipv4(ip) if ip.protocol == 50);
+                if is_proto_50 {
+                    f.esp.clone()
+                } else {
+                    None
+                }
+            })
+        });
+        let esp = hq_out_esp.expect(
+            "live_25: SRX-HQ's own outbound PacketTraceRecord.outputs MUST carry EspHeader & ip.protocol == 50",
+        );
+        assert_eq!(
+            esp.spi, expected_spi,
+            "Outbound ESP SPI must match deterministic FNV-1a SPI"
+        );
+        // Finding #5 regression: `show security ipsec statistics` must report non-zero encrypted & decrypted counts on st0.x
+        let stats_hq = op(
+            &mut lab_topo,
+            &mut lab_engine,
+            srx_hq,
+            "show security ipsec statistics",
+        );
+        let parse_stat = |out: &str, prefix: &str| -> u64 {
+            out.lines()
+                .find_map(|l| l.trim().strip_prefix(prefix))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        assert!(
+            parse_stat(&stats_hq, "ESP packets encrypted:") >= 1
+                && parse_stat(&stats_hq, "ESP packets decrypted:") >= 1,
+            "show security ipsec statistics on SRX-HQ must report non-zero encrypted and decrypted packets:\n{stats_hq}"
+        );
+    }
+
+    // Part B: Multi-hop WAN IPsec (`PC-A -- SRX-A -- R-ISP -- SRX-B -- PC-B`)
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_a = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx_a = topo.add_device(DeviceKind::Srx, [120.0, 0.0]);
+    let r_isp = topo.add_device(DeviceKind::Router, [240.0, 0.0]);
+    let srx_b = topo.add_device(DeviceKind::Srx, [360.0, 0.0]);
+    let pc_b = topo.add_device(DeviceKind::Pc, [480.0, 0.0]);
+
+    topo.devices.get_mut(&srx_a).unwrap().name = "SRX-A".into();
+    topo.devices.get_mut(&r_isp).unwrap().name = "R-ISP".into();
+    topo.devices.get_mut(&srx_b).unwrap().name = "SRX-B".into();
+
+    topo.connect(pc_a, "eth0", srx_a, "ge-0/0/0").unwrap();
+    topo.connect(srx_a, "ge-0/0/1", r_isp, "ge-0/0/0").unwrap();
+    topo.connect(r_isp, "ge-0/0/1", srx_b, "ge-0/0/1").unwrap();
+    topo.connect(srx_b, "ge-0/0/0", pc_b, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc_a, "PC-A", "10.10.0.10/24", Some("10.10.0.1"));
+    setup_pc_v4(&mut topo, pc_b, "PC-B", "10.20.0.10/24", Some("10.20.0.1"));
+
+    // R-ISP ONLY knows public WAN subnets (ZERO knowledge of 10.10.0.0/24 or 10.20.0.0/24!)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_isp,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.2/30",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_a,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/30",
+            "set interfaces st0 unit 0 family inet",
+            "set routing-options static route 0.0.0.0/0 next-hop 203.0.113.2",
+            "set routing-options static route 10.20.0.0/24 next-hop st0.0",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0 host-inbound-traffic system-services ike",
+            "set security zones security-zone vpn interfaces st0.0",
+            "set security policies from-zone trust to-zone vpn policy p-out match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone vpn policy p-out then permit",
+            "set security policies from-zone vpn to-zone trust policy p-in match source-address any destination-address any application any",
+            "set security policies from-zone vpn to-zone trust policy p-in then permit",
+            "set security ike policy ike-p proposal-set standard",
+            "set security ike policy ike-p pre-shared-key ascii-text MultiHopKey!",
+            "set security ike gateway gw-b ike-policy ike-p",
+            "set security ike gateway gw-b address 198.51.100.1",
+            "set security ike gateway gw-b external-interface ge-0/0/1.0",
+            "set security ipsec policy ipsec-p proposal-set standard",
+            "set security ipsec vpn vpn-to-b bind-interface st0.0",
+            "set security ipsec vpn vpn-to-b ike gateway gw-b",
+            "set security ipsec vpn vpn-to-b ike ipsec-policy ipsec-p",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_b,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.20.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.1/30",
+            "set interfaces st0 unit 0 family inet",
+            "set routing-options static route 0.0.0.0/0 next-hop 198.51.100.2",
+            "set routing-options static route 10.10.0.0/24 next-hop st0.0",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0 host-inbound-traffic system-services ike",
+            "set security zones security-zone vpn interfaces st0.0",
+            "set security policies from-zone trust to-zone vpn policy p-out match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone vpn policy p-out then permit",
+            "set security policies from-zone vpn to-zone trust policy p-in match source-address any destination-address any application any",
+            "set security policies from-zone vpn to-zone trust policy p-in then permit",
+            "set security ike policy ike-p proposal-set standard",
+            "set security ike policy ike-p pre-shared-key ascii-text MultiHopKey!",
+            "set security ike gateway gw-a ike-policy ike-p",
+            "set security ike gateway gw-a address 203.0.113.1",
+            "set security ike gateway gw-a external-interface ge-0/0/1.0",
+            "set security ipsec policy ipsec-p proposal-set standard",
+            "set security ipsec vpn vpn-to-a bind-interface st0.0",
+            "set security ipsec vpn vpn-to-a ike gateway gw-a",
+            "set security ipsec vpn vpn-to-a ike ipsec-policy ipsec-p",
+        ],
+    );
+
+    engine.clear_traces();
+    let ping = engine.run_ping(&mut topo, pc_a, "10.20.0.10".parse().unwrap(), 2);
+    assert_eq!(
+        ping.received, 2,
+        "Multi-hop IPsec VPN across R-ISP must pass 2/2 pings: {:?}",
+        ping.lines
+    );
+
+    // 1. Verify R-ISP actually received, traced, decremented TTL 64->63 on, and forwarded real ESP (proto 50)!
+    // (Packet 1 triggers real WAN ARP on R-ISP; once resolved, Packet 2 has both inbound ESP ttl=64 and outbound ESP ttl=63 on the same hop record.)
+    let isp_forwarded_esp = engine.trace_log.iter().any(|r| {
+        r.device_id == r_isp
+            && r.inbound_frame.esp.is_some()
+            && matches!(
+                &r.inbound_frame.payload,
+                L2Payload::Ipv4(ip)
+                    if ip.protocol == 50
+                        && ip.ttl == 64
+                        && ip.src_ip == "203.0.113.1".parse::<Ipv4Addr>().unwrap()
+                        && ip.dst_ip == "198.51.100.1".parse::<Ipv4Addr>().unwrap()
+            )
+            && r.outputs.iter().any(|(oif, f)| {
+                oif == "ge-0/0/1"
+                    && f.esp.is_some()
+                    && matches!(&f.payload, L2Payload::Ipv4(ip) if ip.protocol == 50 && ip.ttl == 63)
+            })
+    });
+    assert!(
+        isp_forwarded_esp,
+        "live_23: R-ISP MUST appear in trace_log routing real outer IPv4 ESP (proto=50, TTL 64->63) out ge-0/0/1!"
+    );
+
+    // 2. Verify SRX-A's own outbound trace carries EspHeader + protocol == 50 + deterministic FNV-1a SPI
+    // directly alongside the plaintext inbound frame on the encrypting hop!
+    let srx_a_expected_spi = junos_core::engine::compute_esp_spi("vpn-to-b", true);
+    let srx_a_out_esp = engine.trace_log.iter().find_map(|r| {
+        if r.device_id != srx_a || r.ingress_if != "ge-0/0/0" {
+            return None;
+        }
+        r.outputs.iter().find_map(|(oif, f)| {
+            if oif == "ge-0/0/1"
+                && matches!(&f.payload, L2Payload::Ipv4(ip) if ip.protocol == 50)
+            {
+                f.esp.clone()
+            } else {
+                None
+            }
+        })
+    });
+    let esp_a = srx_a_out_esp.expect("live_25: SRX-A encrypting hop outbound trace must carry EspHeader");
+    assert_eq!(esp_a.spi, srx_a_expected_spi);
+    assert_eq!(esp_a.encryption, "aes-256-cbc");
+    assert_eq!(esp_a.authentication, "hmac-sha-256-128");
+
+    // 3. Verify SRX-B recorded ESP decryption on ge-0/0/1 and injected decrypted packet into st0.0!
+    assert!(
+        engine.trace_log.iter().any(|r| {
+            r.device_id == srx_b
+                && r.ingress_if == "ge-0/0/1"
+                && r.decisions.iter().any(|d| d.contains("IPsec ESP decrypt"))
+        }),
+        "SRX-B must log IPsec ESP decrypt on WAN ingress ge-0/0/1"
+    );
+    assert!(
+        engine
+            .trace_log
+            .iter()
+            .any(|r| r.device_id == srx_b && r.ingress_if == "st0.0"),
+        "SRX-B must inject decrypted inner packet into st0.0"
+    );
+    let stats_a = op(&mut topo, &mut engine, srx_a, "show security ipsec statistics");
+    let enc_a = stats_a
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ESP packets encrypted:"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let dec_a = stats_a
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ESP packets decrypted:"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(
+        enc_a >= 2 && dec_a >= 2,
+        "Multi-hop st0.0 IPsec statistics on SRX-A must count >=2 encrypted & decrypted packets:\n{stats_a}"
+    );
+
+    // 4. Configure `from protocol esp then discard` on R-ISP -> MUST genuinely block the tunnel!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_isp,
+        &[
+            "set firewall family inet filter BLOCK-ESP term drop-esp from protocol esp",
+            "set firewall family inet filter BLOCK-ESP term drop-esp then log",
+            "set firewall family inet filter BLOCK-ESP term drop-esp then discard",
+            "set firewall family inet filter BLOCK-ESP term allow-rest then accept",
+            "set interfaces ge-0/0/0 unit 0 family inet filter input BLOCK-ESP",
+        ],
+    );
+    engine.clear_traces();
+    let blocked = engine.run_ping(&mut topo, pc_a, "10.20.0.10".parse().unwrap(), 2);
+    assert_eq!(
+        blocked.received, 0,
+        "R-ISP `from protocol esp then discard` MUST block multi-hop IPsec tunnel: {:?}",
+        blocked.lines
+    );
+    assert!(
+        engine.trace_log.iter().any(|r| {
+            r.device_id == r_isp
+                && r.dropped_reason
+                    .as_deref()
+                    .is_some_and(|d| d.contains("BLOCK-ESP") && d.contains("Discard"))
+        }),
+        "R-ISP trace_log must record BLOCK-ESP Discard drop"
+    );
+    assert!(
+        topo.devices[&r_isp]
+            .security
+            .security_logs
+            .iter()
+            .any(|l| l.contains("FW_LOG") && l.contains("BLOCK-ESP") && l.contains("proto=esp")),
+        "Firewall `then log` must write clean FW_LOG entry with proto=esp: {:?}",
+        topo.devices[&r_isp].security.security_logs
+    );
+
+    // 5. Remove BLOCK-ESP filter -> tunnel recovers immediately!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_isp,
+        &["delete interfaces ge-0/0/0 unit 0 family inet filter input"],
+    );
+    assert_eq!(
+        engine.run_ping(&mut topo, pc_a, "10.20.0.10".parse().unwrap(), 1).received,
+        1,
+        "Removing R-ISP ESP discard filter must restore multi-hop IPsec"
+    );
+}
+
+// ============================================================================
+// Round 3 (`r3-engine`): P0-8 ECMP BGP-over-LDP `show route` & `forwarding-table`
+// ============================================================================
+
+#[test]
+fn test_r3_p0_8_ecmp_bgp_over_ldp_show_route_and_forwarding_table_multipath() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pe0 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let p1 = topo.add_device(DeviceKind::Router, [120.0, -60.0]);
+    let p2 = topo.add_device(DeviceKind::Router, [120.0, 60.0]);
+    let pe2 = topo.add_device(DeviceKind::Router, [240.0, -60.0]);
+    let pe3 = topo.add_device(DeviceKind::Router, [240.0, 60.0]);
+
+    topo.connect(pe0, "ge-0/0/0", p1, "ge-0/0/0").unwrap();
+    topo.connect(pe0, "ge-0/0/1", p2, "ge-0/0/0").unwrap();
+    topo.connect(p1, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
+    topo.connect(p2, "ge-0/0/1", pe3, "ge-0/0/0").unwrap();
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        pe0,
+        &[
+            "set interfaces lo0 unit 0 family inet address 10.255.0.1/32",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/30",
+            "set interfaces ge-0/0/0 unit 0 family mpls",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/30",
+            "set interfaces ge-0/0/1 unit 0 family mpls",
+            "set protocols ospf area 0 interface all",
+            "set protocols mpls interface all",
+            "set protocols ldp interface all",
+            "set routing-options autonomous-system 65000",
+            "set policy-options policy-statement LB-ALL then load-balance per-packet",
+            "set routing-options forwarding-table export LB-ALL",
+            "set protocols bgp group IBGP type internal",
+            "set protocols bgp group IBGP local-address 10.255.0.1",
+            "set protocols bgp group IBGP multipath",
+            "set protocols bgp group IBGP neighbor 10.255.0.2",
+            "set protocols bgp group IBGP neighbor 10.255.0.3",
+        ],
+    );
+    for (p, lo, i0, i1) in [
+        (p1, "10.255.0.11", "10.0.1.2/30", "10.0.3.1/30"),
+        (p2, "10.255.0.12", "10.0.2.2/30", "10.0.4.1/30"),
+    ] {
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            p,
+            &[
+                &format!("set interfaces lo0 unit 0 family inet address {lo}/32"),
+                &format!("set interfaces ge-0/0/0 unit 0 family inet address {i0}"),
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                &format!("set interfaces ge-0/0/1 unit 0 family inet address {i1}"),
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set protocols ospf area 0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+            ],
+        );
+    }
+    for (pe, lo, if_ip) in [
+        (pe2, "10.255.0.2", "10.0.3.2/30"),
+        (pe3, "10.255.0.3", "10.0.4.2/30"),
+    ] {
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe,
+            &[
+                &format!("set interfaces lo0 unit 0 family inet address {lo}/32"),
+                &format!("set interfaces ge-0/0/0 unit 0 family inet address {if_ip}"),
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set protocols ospf area 0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+                "set routing-options autonomous-system 65000",
+                "set routing-options static route 198.51.200.0/24 discard",
+                "set policy-options policy-statement EXP term 1 from protocol static",
+                "set policy-options policy-statement EXP term 1 then next-hop self",
+                "set policy-options policy-statement EXP term 1 then accept",
+                "set protocols bgp group IBGP type internal",
+                &format!("set protocols bgp group IBGP local-address {lo}"),
+                "set protocols bgp group IBGP export EXP",
+                "set protocols bgp group IBGP neighbor 10.255.0.1",
+            ],
+        );
+    }
+    recompute_control_plane(&mut topo);
+
+    let pe0_dev = &topo.devices[&pe0];
+    let bgp_routes: Vec<_> = pe0_dev
+        .dynamic_routes
+        .iter()
+        .filter(|r| {
+            r.protocol == RoutingProtocol::Bgp
+                && r.prefix == "198.51.200.0/24".parse().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        bgp_routes.len(),
+        2,
+        "Expected 2 distinct BGP-over-LDP DynamicRoute entries with separate Push stacks: {bgp_routes:?}"
+    );
+    let lbl_0 = bgp_routes[0].mpls_push_labels[0];
+    let lbl_1 = bgp_routes[1].mpls_push_labels[0];
+    assert_ne!(lbl_0, lbl_1, "PE2 and PE3 LDP transport labels must differ");
+
+    let rt = format_routing_table_with_options(pe0_dev, Some("inet.0"), Some("198.51.200.0/24"), None);
+    let fib =
+        format_forwarding_table_with_options(pe0_dev, Some("inet.0"), Some("198.51.200.0/24"), None);
+
+    for (label, text) in [("show route", &rt), ("show route forwarding-table", &fib)] {
+        assert!(
+            text.contains(&format!("Push {lbl_0}")) && text.contains(&format!("Push {lbl_1}")),
+            "{label} MUST display BOTH tied ECMP BGP-over-LDP Push labels ({lbl_0} and {lbl_1}):\n{text}"
+        );
+        assert!(
+            text.contains("> to 10.0.1.2 via ge-0/0/0") && text.contains("> to 10.0.2.2 via ge-0/0/1"),
+            "{label} MUST mark BOTH tied ECMP paths active (`>`):\n{text}"
+        );
+    }
+
+    // Without forwarding-table load-balance export, only 1 path is active in forwarding-table
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        pe0,
+        &["delete routing-options forwarding-table export LB-ALL"],
+    );
+    let fib_no_ecmp = format_forwarding_table_with_options(
+        &topo.devices[&pe0],
+        Some("inet.0"),
+        Some("198.51.200.0/24"),
+        None,
+    );
+    let active_hop_lines = fib_no_ecmp
+        .lines()
+        .filter(|l| l.trim_start().starts_with("> to "))
+        .count();
+    assert_eq!(
+        active_hop_lines, 1,
+        "Without forwarding-table ECMP policy, forwarding-table must show only 1 active path:\n{fib_no_ecmp}"
+    );
+}
+
+// ============================================================================
+// Round 3 (`r3-engine`): Advanced `ping` Options (`do-not-fragment`/MTU,
+// `interface`, `tos`/`dscp`, `bypass-routing`)
+// ============================================================================
+
+#[test]
+fn test_r3_ping_advanced_options_df_mtu_tos_interface_and_bypass_routing() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_a = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Router, [120.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [240.0, 0.0]);
+    let pc_b = topo.add_device(DeviceKind::Pc, [360.0, 0.0]);
+
+    topo.connect(pc_a, "eth0", r1, "ge-0/0/0").unwrap();
+    topo.connect(r1, "ge-0/0/1", r2, "ge-0/0/0").unwrap();
+    topo.connect(r2, "ge-0/0/1", pc_b, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc_a, "PC-A", "10.0.1.10/24", Some("10.0.1.1"));
+    setup_pc_v4(&mut topo, pc_b, "PC-B", "10.0.2.10/24", Some("10.0.2.1"));
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+            "set interfaces ge-0/0/1 mtu 1400",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.12.1/30",
+            "set routing-options static route 10.0.2.0/24 next-hop 10.0.12.2",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/24",
+            "set routing-options static route 10.0.1.0/24 next-hop 10.0.12.1",
+        ],
+    );
+
+    // 1. DF ping exceeding transit router R1 ge-0/0/1 MTU (1400): 1380 + 28 = 1408 > 1400 -> ICMP type 3 code 4!
+    engine.clear_traces();
+    let df_opts = junos_core::engine::PingOptions {
+        count: 1,
+        ttl: 64,
+        data_bytes: Some(1380),
+        do_not_fragment: true,
+        ..Default::default()
+    };
+    let df_fail =
+        engine.run_ping_with_options(&mut topo, pc_a, "10.0.2.10".parse().unwrap(), &df_opts);
+    assert_eq!(df_fail.received, 0, "DF ping exceeding MTU 1400 must fail");
+    assert!(
+        df_fail
+            .lines
+            .iter()
+            .any(|l| l.contains("Frag needed and DF set (ICMP type 3, code 4)")),
+        "DF MTU failure must report ICMP type 3 code 4: {:?}",
+        df_fail.lines
+    );
+    assert!(
+        engine.trace_log.iter().any(|r| {
+            r.device_id == r1
+                && r.outputs.iter().any(|(_, f)| {
+                    f.icmp_code == Some(4)
+                        && f.icmp_embedded_v4.is_some()
+                        && matches!(
+                            &f.payload,
+                            L2Payload::Ipv4(ip)
+                                if matches!(ip.payload, L3Payload::Icmp(IcmpPacket::DestUnreachable))
+                        )
+                })
+        }),
+        "R1 must emit ICMPv4 DestUnreachable with icmp_code=Some(4) and icmp_embedded_v4"
+    );
+
+    // 2. DF ping fitting within MTU 1400 (1372 + 28 = 1400) with ToS=0xb8 (DSCP=46 EF) succeeds & preserves DSCP!
+    engine.clear_traces();
+    let ok_opts = junos_core::engine::PingOptions {
+        count: 1,
+        ttl: 64,
+        data_bytes: Some(1372),
+        do_not_fragment: true,
+        tos: Some(0xb8),
+        ..Default::default()
+    };
+    let df_ok =
+        engine.run_ping_with_options(&mut topo, pc_a, "10.0.2.10".parse().unwrap(), &ok_opts);
+    assert_eq!(
+        df_ok.received, 1,
+        "DF ping fitting MTU 1400 (1372+28=1400) must succeed: {:?}",
+        df_ok.lines
+    );
+    assert!(
+        engine
+            .trace_log
+            .iter()
+            .any(|r| r.device_id == pc_b && r.inbound_frame.df && r.inbound_frame.dscp == 46),
+        "PC-B must receive frame with df=true and dscp=46 (ToS 0xb8 >> 2)"
+    );
+
+    // 3. Default 1500 MTU enforcement with DF=true on unconfigured-MTU interface (1480 + 28 = 1508 > 1500)
+    let df_default_fail = engine.run_ping_with_options(
+        &mut topo,
+        pc_a,
+        "10.0.1.1".parse().unwrap(),
+        &junos_core::engine::PingOptions {
+            count: 1,
+            ttl: 64,
+            data_bytes: Some(1480),
+            do_not_fragment: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(df_default_fail.received, 0);
+    assert!(
+        df_default_fail
+            .lines
+            .iter()
+            .any(|l| l.contains("exceeds MTU (1500)")),
+        "DF ping > 1500B on default-MTU interface must fail locally: {:?}",
+        df_default_fail.lines
+    );
+
+    // 4. `bypass_routing: true` succeeds for direct subnet and rejects remote routed subnet
+    let bypass_direct = engine.run_ping_with_options(
+        &mut topo,
+        pc_a,
+        "10.0.1.1".parse().unwrap(),
+        &junos_core::engine::PingOptions {
+            count: 1,
+            ttl: 64,
+            bypass_routing: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(bypass_direct.received, 1);
+    let bypass_remote = engine.run_ping_with_options(
+        &mut topo,
+        pc_a,
+        "10.0.2.10".parse().unwrap(),
+        &junos_core::engine::PingOptions {
+            count: 1,
+            ttl: 64,
+            bypass_routing: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(bypass_remote.received, 0);
+    assert!(
+        bypass_remote
+            .lines
+            .iter()
+            .any(|l| l.contains("bypass-routing")),
+        "bypass-routing to non-direct subnet must fail cleanly: {:?}",
+        bypass_remote.lines
+    );
+
+    // 5. `egress_interface` option forces egress interface on R1
+    let if_ping = engine.run_ping_with_options(
+        &mut topo,
+        r1,
+        "10.0.1.10".parse().unwrap(),
+        &junos_core::engine::PingOptions {
+            count: 1,
+            ttl: 64,
+            egress_interface: Some("ge-0/0/0".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(if_ping.received, 1);
+
+    // 6. PC command `ping -f -l 1380 -n 1 10.0.2.10` triggers Fragmentation Needed
+    let pc_cmd_out =
+        junos_core::execute_pc_command(&mut topo, &mut engine, pc_a, "ping -f -l 1380 -n 1 10.0.2.10");
+    assert!(
+        pc_cmd_out.contains("Frag needed and DF set"),
+        "PC ping -f exceeding transit MTU must report Frag needed: {pc_cmd_out}"
+    );
+}
+
+// ============================================================================
+// Round 3 Integration Glue Tests (`integrator-5`)
+// ============================================================================
+
+#[test]
+fn test_r3_glue_cli_ping_transit_mtu_df_and_dscp_icmp_code_firewall_e2e() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+    let r3 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+    topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+    topo.connect(r2, "ge-0/0/1", r3, "ge-0/0/0").unwrap();
+
+    // R1 has standard 1500B MTU; R2->R3 egress link has smaller MTU 1200B.
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set system host-name R1",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+            "set routing-options static route 10.0.23.0/30 next-hop 10.0.12.2",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set system host-name R2",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+            "set interfaces ge-0/0/1 mtu 1200",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.1/30",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r3,
+        &[
+            "set system host-name R3",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.23.2/30",
+            "set routing-options static route 10.0.12.0/30 next-hop 10.0.23.1",
+        ],
+    );
+
+    // 1. Glue #2: Junos CLI `ping ... do-not-fragment` hitting smaller MTU on transit hop R2
+    // must return ICMP Type 3 Code 4 ("Frag needed and DF set") end-to-end to the CLI!
+    let df_transit = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ping 10.0.23.2 count 1 size 1300 do-not-fragment",
+    );
+    assert!(
+        df_transit.contains("Frag needed and DF set (ICMP type 3, code 4)")
+            && df_transit.contains("100% packet loss"),
+        "CLI ping do-not-fragment exceeding transit R2 MTU 1200 must return ICMP Type 3 Code 4:\n{df_transit}"
+    );
+    let df_fits = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ping 10.0.23.2 count 1 size 1100 do-not-fragment",
+    );
+    assert!(
+        df_fits.contains("1 packets received"),
+        "CLI ping do-not-fragment within transit MTU 1200 must succeed:\n{df_fits}"
+    );
+
+    // `bypass-routing` fails for multi-hop target, succeeds for direct neighbor
+    let bypass_far = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ping 10.0.23.2 count 1 bypass-routing",
+    );
+    assert!(
+        bypass_far.contains("bypass-routing") && bypass_far.contains("100% packet loss"),
+        "CLI ping bypass-routing to non-direct target must fail:\n{bypass_far}"
+    );
+    let bypass_direct = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ping 10.0.12.2 count 1 bypass-routing",
+    );
+    assert!(
+        bypass_direct.contains("1 packets received"),
+        "CLI ping bypass-routing to direct neighbor must succeed:\n{bypass_direct}"
+    );
+
+    // 2. Glue #3: Firewall `from dscp ef` on transit R2 drops `ping ... tos 184` (DSCP 46 = EF)
+    // while allowing `ping ... tos 0` (DSCP 0 = BE).
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set firewall family inet filter DSCP-GUARD term drop-ef from dscp ef",
+            "set firewall family inet filter DSCP-GUARD term drop-ef then count DROP-EF",
+            "set firewall family inet filter DSCP-GUARD term drop-ef then discard",
+            "set firewall family inet filter DSCP-GUARD term allow-rest then accept",
+            "set interfaces ge-0/0/0 unit 0 family inet filter input DSCP-GUARD",
+        ],
+    );
+    let ef_drop = op(&mut topo, &mut engine, r1, "ping 10.0.23.2 count 1 tos 184");
+    assert!(
+        ef_drop.contains("0 packets received") && ef_drop.contains("100% packet loss"),
+        "ping tos 184 (DSCP EF) must be discarded by R2 `from dscp ef` filter:\n{ef_drop}"
+    );
+    let r2_cnt = topo.devices[&r2]
+        .firewall_counters
+        .get("DROP-EF")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(r2_cnt, 1, "DROP-EF counter must record exactly 1 discarded EF packet");
+
+    let be_pass = op(&mut topo, &mut engine, r1, "ping 10.0.23.2 count 1 tos 0");
+    assert!(
+        be_pass.contains("1 packets received"),
+        "ping tos 0 (DSCP BE) must pass R2 `from dscp ef` filter:\n{be_pass}"
+    );
+
+    // 3. Glue #3: Firewall `from icmp-code fragmentation-needed` (code 4) on R1 ingress
+    // catches the ICMP Type 3 Code 4 error returned by transit R2!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set firewall family inet filter ICMP-CODE-FLT term drop-frag from protocol icmp",
+            "set firewall family inet filter ICMP-CODE-FLT term drop-frag from icmp-code fragmentation-needed",
+            "set firewall family inet filter ICMP-CODE-FLT term drop-frag then count DROP-FRAG",
+            "set firewall family inet filter ICMP-CODE-FLT term drop-frag then discard",
+            "set firewall family inet filter ICMP-CODE-FLT term allow-rest then accept",
+            "set interfaces ge-0/0/0 unit 0 family inet filter input ICMP-CODE-FLT",
+        ],
+    );
+    let blocked_frag = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ping 10.0.23.2 count 1 size 1300 do-not-fragment",
+    );
+    assert!(
+        !blocked_frag.contains("Frag needed and DF set") && blocked_frag.contains("Request timeout"),
+        "R1 `from icmp-code fragmentation-needed` must block ICMP Type 3 Code 4 reply:\n{blocked_frag}"
+    );
+    let frag_cnt = topo.devices[&r1]
+        .firewall_counters
+        .get("DROP-FRAG")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(frag_cnt, 1, "DROP-FRAG counter must match ICMP code 4 packet");
+    // Normal Echo Reply (ICMP code 0) must still pass!
+    let normal_ok = op(&mut topo, &mut engine, r1, "ping 10.0.23.2 count 1");
+    assert!(
+        normal_ok.contains("1 packets received"),
+        "Normal ICMP Echo Reply (code 0) must pass `from icmp-code fragmentation-needed`:\n{normal_ok}"
+    );
+}
+
+#[test]
+fn test_r3_glue_policy_based_ipsec_multihop_esp_spi_and_junos_host_e2e() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pc_a = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx_a = topo.add_device(DeviceKind::Srx, [120.0, 0.0]);
+    let r_isp = topo.add_device(DeviceKind::Router, [240.0, 0.0]);
+    let srx_b = topo.add_device(DeviceKind::Srx, [360.0, 0.0]);
+    let pc_b = topo.add_device(DeviceKind::Pc, [480.0, 0.0]);
+    let pc_guest = topo.add_device(DeviceKind::Pc, [0.0, 120.0]);
+    let sw_lan = topo.add_device(DeviceKind::L2Switch, [60.0, 60.0]);
+
+    // Topology: PC-A & PC-GUEST -- SW-LAN -- SRX-A -- R-ISP -- SRX-B -- PC-B (NO st0 interfaces!)
+    topo.connect(pc_a, "eth0", sw_lan, "ge-0/0/1").unwrap();
+    topo.connect(pc_guest, "eth0", sw_lan, "ge-0/0/2").unwrap();
+    topo.connect(sw_lan, "ge-0/0/0", srx_a, "ge-0/0/1").unwrap();
+    topo.connect(srx_a, "ge-0/0/0", r_isp, "ge-0/0/0").unwrap();
+    topo.connect(r_isp, "ge-0/0/1", srx_b, "ge-0/0/0").unwrap();
+    topo.connect(srx_b, "ge-0/0/1", pc_b, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc_a, "PC-A", "10.1.0.10/24", Some("10.1.0.1"));
+    setup_pc_v4(&mut topo, pc_guest, "PC-GUEST", "10.1.0.20/24", Some("10.1.0.1"));
+    setup_pc_v4(&mut topo, pc_b, "PC-B", "10.2.0.10/24", Some("10.2.0.1"));
+    setup_pc_v6(&mut topo, pc_a, "PC-A", "2001:db8:1::10/64", Some("2001:db8:1::1"));
+    setup_pc_v6(&mut topo, pc_guest, "PC-GUEST", "2001:db8:1::20/64", Some("2001:db8:1::1"));
+
+    // R-ISP knows ONLY the WAN subnets (203.0.113.0/30 & 198.51.100.0/30) — ZERO routes to 10.1/10.2 LANs!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_isp,
+        &[
+            "set system host-name R-ISP",
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.1/30",
+        ],
+    );
+
+    // SRX-A: Policy-based IPsec VPN `vpn-to-b` (NO `st0.x`!) + `junos-host` management policy
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_a,
+        &[
+            "set system host-name SRX-A",
+            "set system services ssh",
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.1.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:1::1/64",
+            "set routing-options static route 0.0.0.0/0 next-hop 203.0.113.2",
+            "set security ike policy ike-pol mode main",
+            "set security ike policy ike-pol proposal-set standard",
+            "set security ike policy ike-pol pre-shared-key ascii-text srx-policy-psk",
+            "set security ike gateway gw-b ike-policy ike-pol",
+            "set security ike gateway gw-b address 198.51.100.2",
+            "set security ike gateway gw-b external-interface ge-0/0/0.0",
+            "set security ipsec policy ipsec-pol proposal-set standard",
+            "set security ipsec vpn vpn-to-b ike gateway gw-b",
+            "set security ipsec vpn vpn-to-b ike ipsec-policy ipsec-pol",
+            "set security address-book global address net-a 10.1.0.0/24",
+            "set security address-book global address net-b 10.2.0.0/24",
+            "set security address-book global address admin-v4 10.1.0.10/32",
+            "set security address-book global address admin-v6 2001:db8:1::10/128",
+            "set security zones security-zone trust interfaces ge-0/0/1.0 host-inbound-traffic system-services ping",
+            "set security zones security-zone trust interfaces ge-0/0/1.0 host-inbound-traffic system-services ssh",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services ike",
+            "set security policies from-zone trust to-zone untrust policy allow-vpn-out match source-address net-a destination-address net-b application any",
+            "set security policies from-zone trust to-zone untrust policy allow-vpn-out then permit tunnel ipsec-vpn vpn-to-b pair-policy allow-vpn-in",
+            "set security policies from-zone untrust to-zone trust policy allow-vpn-in match source-address net-b destination-address net-a application any",
+            "set security policies from-zone untrust to-zone trust policy allow-vpn-in then permit tunnel ipsec-vpn vpn-to-b pair-policy allow-vpn-out",
+            "set security policies from-zone trust to-zone junos-host policy allow-admin-v4 match source-address admin-v4 destination-address any application [ junos-ping junos-ssh ]",
+            "set security policies from-zone trust to-zone junos-host policy allow-admin-v4 then permit",
+            "set security policies from-zone trust to-zone junos-host policy allow-admin-v6 match source-address admin-v6 destination-address any application junos-icmp6-ping",
+            "set security policies from-zone trust to-zone junos-host policy allow-admin-v6 then permit",
+        ],
+    );
+
+    // SRX-B: Symmetric Policy-based IPsec VPN `vpn-to-a` (NO `st0.x`!)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_b,
+        &[
+            "set system host-name SRX-B",
+            "set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.2.0.1/24",
+            "set routing-options static route 0.0.0.0/0 next-hop 198.51.100.1",
+            "set security ike policy ike-pol mode main",
+            "set security ike policy ike-pol proposal-set standard",
+            "set security ike policy ike-pol pre-shared-key ascii-text srx-policy-psk",
+            "set security ike gateway gw-a ike-policy ike-pol",
+            "set security ike gateway gw-a address 203.0.113.1",
+            "set security ike gateway gw-a external-interface ge-0/0/0.0",
+            "set security ipsec policy ipsec-pol proposal-set standard",
+            "set security ipsec vpn vpn-to-a ike gateway gw-a",
+            "set security ipsec vpn vpn-to-a ike ipsec-policy ipsec-pol",
+            "set security address-book global address net-a 10.1.0.0/24",
+            "set security address-book global address net-b 10.2.0.0/24",
+            "set security zones security-zone trust interfaces ge-0/0/1.0 host-inbound-traffic system-services ping",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services ike",
+            "set security policies from-zone trust to-zone untrust policy allow-vpn-out match source-address net-b destination-address net-a application any",
+            "set security policies from-zone trust to-zone untrust policy allow-vpn-out then permit tunnel ipsec-vpn vpn-to-a pair-policy allow-vpn-in",
+            "set security policies from-zone untrust to-zone trust policy allow-vpn-in match source-address net-a destination-address net-b application any",
+            "set security policies from-zone untrust to-zone trust policy allow-vpn-in then permit tunnel ipsec-vpn vpn-to-a pair-policy allow-vpn-out",
+        ],
+    );
+
+    // 1. Glue #1: Single ESP SPI source of truth across security.rs, engine.rs, and `show security ipsec sa`
+    let expected_spi_a = junos_core::protocols::security::compute_esp_spi("vpn-to-b", true);
+    assert_eq!(
+        expected_spi_a,
+        junos_core::engine::compute_esp_spi("vpn-to-b", true)
+    );
+    let sa_a = op(
+        &mut topo,
+        &mut engine,
+        srx_a,
+        "show security ipsec security-associations",
+    );
+    let spi_hex = format!("0x{:08x}", expected_spi_a);
+    assert!(
+        sa_a.contains(&spi_hex) && sa_a.contains("vpn-to-b") && sa_a.contains("-, UP"),
+        "show security ipsec sa must display exact shared SPI {spi_hex} and policy-based UP state:\n{sa_a}"
+    );
+
+    // 2. Glue #4A: Real multi-hop policy-based IPsec ping (count=2 covers slow-path, fast-path, and return-session ESP!)
+    engine.trace_log.clear();
+    let ping_res = engine.run_ping(&mut topo, pc_a, "10.2.0.10".parse().unwrap(), 2);
+    assert_eq!(
+        ping_res.received, 2,
+        "Policy-based IPsec ping PC-A -> PC-B across R-ISP (no st0!) must succeed (both slow & fast path): {:?}",
+        ping_res.lines
+    );
+
+    // Verify SRX-A outbound trace carries EspHeader with exact SPI matching `show security ipsec sa`
+    let srx_a_esp = engine.trace_log.iter().find_map(|rec| {
+        if rec.device_id != srx_a {
+            return None;
+        }
+        rec.outputs.iter().find_map(|(_, f)| {
+            if let L2Payload::Ipv4(ip) = &f.payload {
+                if ip.protocol == 50 {
+                    return f.esp.clone();
+                }
+            }
+            None
+        })
+    });
+    let srx_a_esp = srx_a_esp.expect("SRX-A policy-based outbound output must carry EspHeader");
+    assert_eq!(
+        srx_a_esp.spi, expected_spi_a,
+        "Data-plane EspHeader.spi must equal show security ipsec sa SPI"
+    );
+
+    // Verify R-ISP routed outer ESP in BOTH directions (SRX-A->SRX-B AND return SRX-B->SRX-A!)
+    let isp_fwd_esp = engine.trace_log.iter().any(|rec| {
+        rec.device_id == r_isp
+            && matches!(
+                &rec.inbound_frame.payload,
+                L2Payload::Ipv4(ip)
+                    if ip.protocol == 50
+                        && ip.src_ip == Ipv4Addr::new(203, 0, 113, 1)
+                        && ip.dst_ip == Ipv4Addr::new(198, 51, 100, 2)
+            )
+            && rec.outputs.iter().any(|(_, f)| {
+                matches!(&f.payload, L2Payload::Ipv4(op) if op.protocol == 50 && op.ttl == 63)
+            })
+    });
+    let isp_rev_esp = engine.trace_log.iter().any(|rec| {
+        rec.device_id == r_isp
+            && matches!(
+                &rec.inbound_frame.payload,
+                L2Payload::Ipv4(ip)
+                    if ip.protocol == 50
+                        && ip.src_ip == Ipv4Addr::new(198, 51, 100, 2)
+                        && ip.dst_ip == Ipv4Addr::new(203, 0, 113, 1)
+            )
+            && rec.outputs.iter().any(|(_, f)| {
+                matches!(&f.payload, L2Payload::Ipv4(op) if op.protocol == 50 && op.ttl == 63)
+            })
+    });
+    assert!(isp_fwd_esp, "R-ISP must route forward ESP 203.0.113.1 -> 198.51.100.2 with TTL 64->63");
+    assert!(isp_rev_esp, "R-ISP must route return ESP 198.51.100.2 -> 203.0.113.1 with TTL 64->63");
+
+    // Verify PC-B received clean decrypted plaintext (no stale EspHeader)
+    let pcb_rx_clean = engine.trace_log.iter().any(|rec| {
+        rec.device_id == pc_b
+            && rec.inbound_frame.esp.is_none()
+            && matches!(
+                &rec.inbound_frame.payload,
+                L2Payload::Ipv4(ip)
+                    if ip.src_ip == Ipv4Addr::new(10, 1, 0, 10)
+                        && ip.dst_ip == Ipv4Addr::new(10, 2, 0, 10)
+                        && matches!(ip.payload, L3Payload::Icmp(IcmpPacket::EchoRequest { .. }))
+            )
+    });
+    assert!(pcb_rx_clean, "PC-B must receive decrypted plaintext ICMP EchoRequest without stale EspHeader");
+
+    // Verify R-ISP `from protocol esp then discard` blocks policy-based IPsec and removing it recovers
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_isp,
+        &[
+            "set firewall family inet filter BLOCK-ESP term t1 from protocol esp",
+            "set firewall family inet filter BLOCK-ESP term t1 then discard",
+            "set firewall family inet filter BLOCK-ESP term t2 then accept",
+            "set interfaces ge-0/0/0 unit 0 family inet filter input BLOCK-ESP",
+        ],
+    );
+    let blocked_vpn = engine.run_ping(&mut topo, pc_a, "10.2.0.10".parse().unwrap(), 1);
+    assert_eq!(
+        blocked_vpn.received, 0,
+        "R-ISP ESP discard filter must block policy-based IPsec transit"
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_isp,
+        &["delete interfaces ge-0/0/0 unit 0 family inet filter input"],
+    );
+    let recovered_vpn = engine.run_ping(&mut topo, pc_a, "10.2.0.10".parse().unwrap(), 1);
+    assert_eq!(
+        recovered_vpn.received, 1,
+        "Policy-based IPsec must recover cleanly after removing R-ISP ESP block"
+    );
+
+    // Negative security check: unencrypted plaintext arriving on SRX-B's WAN interface matching
+    // the inbound tunnel policy `allow-vpn-in` MUST be dropped (requires ESP tunnel!).
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_isp,
+        &[
+            "set interfaces lo0 unit 0 family inet address 10.1.0.99/32",
+            "set routing-options static route 10.2.0.0/24 next-hop 198.51.100.2",
+        ],
+    );
+    let spoof_plain = engine.run_ping_with_options(
+        &mut topo,
+        r_isp,
+        "10.2.0.10".parse().unwrap(),
+        &junos_core::engine::PingOptions {
+            count: 1,
+            ttl: 64,
+            source_ip: Some("10.1.0.99".parse().unwrap()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        spoof_plain.received, 0,
+        "Unencrypted plaintext arriving on WAN matching inbound tunnel policy must be dropped: {:?}",
+        spoof_plain.lines
+    );
+
+    // 3. Glue #4B: `from-zone trust to-zone junos-host` policy data-plane enforcement (IPv4 + IPv6)
+    // PC-A (10.1.0.10) matches `allow-admin-v4` -> ping & SSH to SRX-A succeed!
+    let admin_ping = engine.run_ping(&mut topo, pc_a, "10.1.0.1".parse().unwrap(), 1);
+    assert_eq!(admin_ping.received, 1, "PC-A must be permitted by junos-host policy");
+    let admin_ssh = engine.probe_service(
+        &mut topo,
+        pc_a,
+        "10.1.0.1".parse().unwrap(),
+        ServiceProto::Ssh,
+        22,
+        "SSH connect",
+    );
+    assert!(
+        admin_ssh.is_ok(),
+        "PC-A SSH to SRX-A must be permitted by junos-host policy: {:?}",
+        admin_ssh
+    );
+
+    // PC-GUEST (10.1.0.20) is allowed by zone host-inbound-traffic, BUT denied by `junos-host` implicit deny!
+    let guest_ping = engine.run_ping(&mut topo, pc_guest, "10.1.0.1".parse().unwrap(), 1);
+    assert_eq!(
+        guest_ping.received, 0,
+        "PC-GUEST ping to SRX-A must be denied by junos-host policy"
+    );
+    let guest_ssh = engine.probe_service(
+        &mut topo,
+        pc_guest,
+        "10.1.0.1".parse().unwrap(),
+        ServiceProto::Ssh,
+        22,
+        "SSH connect",
+    );
+    assert!(
+        guest_ssh.is_err(),
+        "PC-GUEST SSH to SRX-A must be denied by junos-host policy: {:?}",
+        guest_ssh
+    );
+    assert!(
+        topo.devices[&srx_a]
+            .security
+            .policies
+            .iter()
+            .find(|p| p.name == "allow-admin-v4")
+            .is_some_and(|p| p.hit_count >= 2),
+        "allow-admin-v4 junos-host policy hit_count must increment"
+    );
+
+    // IPv6 junos-host policy: PC-A (2001:db8:1::10) permitted, PC-GUEST (2001:db8:1::20) denied
+    let admin_v6 = engine.run_ping_v6(&mut topo, pc_a, "2001:db8:1::1".parse().unwrap(), 1);
+    assert_eq!(admin_v6.received, 1, "PC-A IPv6 ping must be permitted by junos-host policy");
+    let guest_v6 = engine.run_ping_v6(&mut topo, pc_guest, "2001:db8:1::1".parse().unwrap(), 1);
+    assert_eq!(
+        guest_v6.received, 0,
+        "PC-GUEST IPv6 ping must be denied by junos-host policy"
+    );
+}
+
+#[test]
+fn test_r3_glue_show_ospf_alg_applications_and_packet_mode_single_source() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+    topo.connect(srx, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+
+    // SRX in explicit `family inet mode packet-based` forms OSPF without security zones (Glue #6)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set routing-options router-id 1.1.1.1",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+            "set security forwarding-options family inet mode packet-based",
+            "set security alg all disable",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 200",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set routing-options router-id 2.2.2.2",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+            "set interfaces lo0 unit 0 family inet address 2.2.2.2/32",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 50",
+            "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+        ],
+    );
+
+    // Glue #6: packet-mode single source agrees across security.rs, engine.rs, and show security flow status
+    assert!(junos_core::protocols::security::is_explicit_packet_mode_v4(
+        &topo.devices[&srx]
+    ));
+    assert!(!junos_core::protocols::security::is_explicit_packet_mode_v6(
+        &topo.devices[&srx]
+    ));
+    let flow_st = op(&mut topo, &mut engine, srx, "show security flow status");
+    assert!(
+        flow_st.contains("Inet forwarding mode: Packet based")
+            && flow_st.contains("Inet6 forwarding mode: Flow based"),
+        "show security flow status must agree with security::is_explicit_packet_mode_v4/_v6:\n{flow_st}"
+    );
+
+    // Glue #5: `show security alg status` backed by SecurityState::alg_enabled & STANDARD_JUNOS_ALGS
+    assert!(!topo.devices[&srx].security.alg_enabled("dns"));
+    assert!(!topo.devices[&srx].security.alg_enabled("ike-esp-nat"));
+    let alg_st = op(&mut topo, &mut engine, srx, "show security alg status");
+    assert!(
+        alg_st.contains("DNS        : Disabled")
+            && alg_st.contains("IKE-ESP    : Disabled")
+            && !alg_st.contains(": Enabled"),
+        "show security alg status must reflect `security alg all disable` via SecurityState::alg_enabled:\n{alg_st}"
+    );
+
+    // Glue #5: `show applications` backed by BUILTIN_JUNOS_APPLICATIONS
+    let apps_out = op(&mut topo, &mut engine, srx, "show applications");
+    for &(name, _) in junos_core::protocols::security::BUILTIN_JUNOS_APPLICATIONS {
+        assert!(
+            apps_out.contains(name),
+            "show applications missing built-in app '{name}':\n{apps_out}"
+        );
+    }
+
+    // Glue #5: `show ospf neighbor|interface|database|route` backed by OspfNeighbor & compute_ospf_*
+    assert_eq!(topo.devices[&srx].ospf_neighbors.len(), 1);
+    assert_eq!(topo.devices[&srx].ospf_neighbors[0].priority, Some(50));
+    let ospf_nbr = op(&mut topo, &mut engine, srx, "show ospf neighbor");
+    let ospf_if = op(&mut topo, &mut engine, srx, "show ospf interface");
+    let ospf_db = op(&mut topo, &mut engine, srx, "show ospf database");
+    let ospf_rt = op(&mut topo, &mut engine, srx, "show ospf route");
+    assert!(ospf_nbr.contains("2.2.2.2") && ospf_nbr.contains(" 50 "), "{ospf_nbr}");
+    assert!(ospf_if.contains("ge-0/0/0.0") && ospf_if.contains("DR"), "{ospf_if}");
+    assert!(ospf_db.contains("Router") && ospf_db.contains("Network"), "{ospf_db}");
+    assert!(ospf_rt.contains("2.2.2.2/32") && ospf_rt.contains("Intra"), "{ospf_rt}");
+}
+
+#[test]
+fn test_r3_audit_srx_transit_custom_icmp_type_code_v4_v6_dscp_except_and_lo0_mtu_filter() {
+    // Part A (Finding #2): Transit SRX IPv4 & IPv6 policies enforce custom `icmp-type` / `icmp-code`
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let pc_t = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+        let srx = topo.add_device(DeviceKind::Srx, [150.0, 0.0]);
+        let pc_u = topo.add_device(DeviceKind::Pc, [300.0, 0.0]);
+        topo.connect(pc_t, "eth0", srx, "ge-0/0/0").unwrap();
+        topo.connect(srx, "ge-0/0/1", pc_u, "eth0").unwrap();
+
+        setup_pc_v4(&mut topo, pc_t, "PC-T", "10.1.0.10/24", Some("10.1.0.1"));
+        setup_pc_v4(&mut topo, pc_u, "PC-U", "10.2.0.10/24", Some("10.2.0.1"));
+        setup_pc_v6(&mut topo, pc_t, "PC-T", "2001:db8:1::10/64", Some("2001:db8:1::1"));
+        setup_pc_v6(&mut topo, pc_u, "PC-U", "2001:db8:2::10/64", Some("2001:db8:2::1"));
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/24",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.2.0.1/24",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+                "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services all",
+                "set security zones security-zone untrust interfaces ge-0/0/1.0 host-inbound-traffic system-services all",
+                "set applications application ICMP4-WRONG protocol icmp",
+                "set applications application ICMP4-WRONG icmp-type 8",
+                "set applications application ICMP4-WRONG icmp-code 1",
+                "set applications application ICMP4-OK protocol icmp",
+                "set applications application ICMP4-OK icmp-type 8",
+                "set applications application ICMP4-OK icmp-code 0",
+                "set applications application ICMP6-WRONG protocol 58",
+                "set applications application ICMP6-WRONG icmp-type 128",
+                "set applications application ICMP6-WRONG icmp-code 1",
+                "set applications application ICMP6-OK protocol 58",
+                "set applications application ICMP6-OK icmp-type 128",
+                "set applications application ICMP6-OK icmp-code 0",
+                "set security policies from-zone trust to-zone untrust policy p-icmp match source-address any destination-address any application [ ICMP4-WRONG ICMP6-WRONG ]",
+                "set security policies from-zone trust to-zone untrust policy p-icmp then permit",
+            ],
+        );
+
+        // Wrong icmp-code (1 != 0) MUST deny both IPv4 and IPv6 transit Echo Requests!
+        let v4_deny = engine.run_ping(&mut topo, pc_t, "10.2.0.10".parse().unwrap(), 1);
+        assert_eq!(
+            v4_deny.received, 0,
+            "Transit SRX policy with icmp-code 1 must NOT permit IPv4 Echo Request (code 0)"
+        );
+        let v6_deny = engine.run_ping_v6(&mut topo, pc_t, "2001:db8:2::10".parse().unwrap(), 1);
+        assert_eq!(
+            v6_deny.received, 0,
+            "Transit SRX policy with icmp-code 1 must NOT permit IPv6 Echo Request (code 0)"
+        );
+
+        // Matching icmp-type & icmp-code (8/0 and 128/0) MUST permit both IPv4 and IPv6 transit Echo Requests!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "delete security policies from-zone trust to-zone untrust policy p-icmp match application",
+                "set security policies from-zone trust to-zone untrust policy p-icmp match application [ ICMP4-OK ICMP6-OK ]",
+            ],
+        );
+        let v4_ok = engine.run_ping(&mut topo, pc_t, "10.2.0.10".parse().unwrap(), 1);
+        assert_eq!(
+            v4_ok.received, 1,
+            "Transit SRX policy with custom icmp-type 8 icmp-code 0 must permit IPv4 Echo Request: {:?}",
+            v4_ok.lines
+        );
+        let v6_ok = engine.run_ping_v6(&mut topo, pc_t, "2001:db8:2::10".parse().unwrap(), 1);
+        assert_eq!(
+            v6_ok.received, 1,
+            "Transit SRX policy with custom icmp-type 128 icmp-code 0 must permit IPv6 Echo Request: {:?}",
+            v6_ok.lines
+        );
+    }
+
+    // Part B & C (Finding #3 E2E `except` + Finding #6a `lo0` output filter on ICMP Type 3 Code 4 MTU errors)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+        let r3 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+        topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+        topo.connect(r2, "ge-0/0/1", r3, "ge-0/0/0").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+                "set routing-options static route 10.0.23.0/30 next-hop 10.0.12.2",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+                "set interfaces ge-0/0/1 mtu 1400",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.1/30",
+                "set firewall family inet filter ONLY-EF term drop-non-ef from dscp ef except",
+                "set firewall family inet filter ONLY-EF term drop-non-ef then discard",
+                "set firewall family inet filter ONLY-EF term allow-ef then accept",
+                "set interfaces ge-0/0/0 unit 0 family inet filter input ONLY-EF",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r3,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.23.2/30",
+                "set routing-options static route 10.0.12.0/30 next-hop 10.0.23.1",
+            ],
+        );
+
+        // 1. Finding #3 E2E: `from dscp ef except then discard` drops BE (tos 0) and permits EF (tos 184)
+        let be_drop = op(&mut topo, &mut engine, r1, "ping 10.0.23.2 count 1");
+        assert!(
+            be_drop.contains("0 packets received"),
+            "BE (DSCP 0) must be dropped by `from dscp ef except then discard`:\n{be_drop}"
+        );
+        let ef_pass = op(&mut topo, &mut engine, r1, "ping 10.0.23.2 count 1 tos 184");
+        assert!(
+            ef_pass.contains("1 packets received"),
+            "EF (DSCP 46, tos 184) must pass `from dscp ef except then discard`:\n{ef_pass}"
+        );
+
+        // 2. Finding #3 E2E: `from icmp-code fragmentation-needed except then discard` on R1 input
+        //    drops normal Echo Reply (code 0) while permitting ICMP Type 3 Code 4 ("Message too long")!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &["delete interfaces ge-0/0/0 unit 0 family inet filter input"],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set firewall family inet filter ONLY-FRAG term drop-others from protocol icmp",
+                "set firewall family inet filter ONLY-FRAG term drop-others from icmp-code fragmentation-needed except",
+                "set firewall family inet filter ONLY-FRAG term drop-others then discard",
+                "set firewall family inet filter ONLY-FRAG term allow-rest then accept",
+                "set interfaces ge-0/0/0 unit 0 family inet filter input ONLY-FRAG",
+            ],
+        );
+        let reply_dropped = op(&mut topo, &mut engine, r1, "ping 10.0.23.2 count 1");
+        assert!(
+            reply_dropped.contains("0 packets received"),
+            "Normal Echo Reply (code 0) must be dropped by `from icmp-code fragmentation-needed except`:\n{reply_dropped}"
+        );
+        let frag_passed = op(
+            &mut topo,
+            &mut engine,
+            r1,
+            "ping 10.0.23.2 count 1 size 1450 do-not-fragment",
+        );
+        assert!(
+            frag_passed.contains("Frag needed and DF set"),
+            "ICMP Type 3 Code 4 must pass `from icmp-code fragmentation-needed except`:\n{frag_passed}"
+        );
+
+        // 3. Finding #6a: `lo0` output filter with `from icmp-code fragmentation-needed then discard`
+        //    suppresses R2's locally-originated ICMP Type 3 Code 4 MTU error!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &["delete interfaces ge-0/0/0 unit 0 family inet filter input"],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set interfaces lo0 unit 0 family inet address 2.2.2.2/32",
+                "set firewall family inet filter LO0-OUT term drop-mtu from protocol icmp",
+                "set firewall family inet filter LO0-OUT term drop-mtu from icmp-code fragmentation-needed",
+                "set firewall family inet filter LO0-OUT term drop-mtu then count LO0-MTU-DROP",
+                "set firewall family inet filter LO0-OUT term drop-mtu then discard",
+                "set firewall family inet filter LO0-OUT term accept-all then accept",
+                "set interfaces lo0 unit 0 family inet filter output LO0-OUT",
+            ],
+        );
+        let suppressed = op(
+            &mut topo,
+            &mut engine,
+            r1,
+            "ping 10.0.23.2 count 1 size 1450 do-not-fragment",
+        );
+        assert!(
+            !suppressed.contains("Frag needed and DF set")
+                && suppressed.contains("0 packets received"),
+            "R2 lo0 output filter `from icmp-code fragmentation-needed then discard` must suppress MTU ICMP error:\n{suppressed}"
+        );
+        let lo0_cnt = topo.devices[&r2]
+            .firewall_counters
+            .get("LO0-OUT:LO0-MTU-DROP")
+            .or_else(|| topo.devices[&r2].firewall_counters.get("LO0-MTU-DROP"))
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            lo0_cnt, 1,
+            "R2 LO0-MTU-DROP counter must equal 1, counters={:?}",
+            topo.devices[&r2].firewall_counters
+        );
+        // Normal ICMP Echo Reply from R2 (code 0) is NOT suppressed by `from icmp-code fragmentation-needed`
+        let r2_ping = op(&mut topo, &mut engine, r1, "ping 10.0.12.2 count 1");
+        assert!(
+            r2_ping.contains("1 packets received"),
+            "Normal Echo Reply from R2 must still pass lo0 output filter:\n{r2_ping}"
+        );
+    }
+}

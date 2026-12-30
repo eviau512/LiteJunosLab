@@ -4,12 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::SimEngine;
 use crate::junos::cli_help::{
-    configuration_candidates, matches_prefix, operational_candidates, pipe_candidates_for_mode,
-    resolve_config_path, resolve_wildcard_delete_path, validate_edit_path, ConfigPathMode,
+    apropos_search, configuration_candidates, matches_prefix, operational_candidates,
+    pipe_candidates_for_mode, resolve_config_path, resolve_wildcard_delete_path,
+    validate_edit_path, ConfigPathMode,
 };
 use crate::junos::cli_show::execute_show;
-use crate::junos::config_tree::{apply_junos_config, diff_configs, ConfigNode, JunosConfigState};
-use crate::model::{Device, DeviceId, Ipv4Cidr, Topology};
+use crate::junos::config_tree::{
+    apply_junos_config, diff_configs, effective_active_config, ConfigNode, JunosConfigState,
+};
+use crate::model::{Device, DeviceId, DeviceKind, Ipv4Cidr, Topology};
+use crate::packet::ServiceProto;
 use crate::protocols::firewall_policy::evaluate_export_policy;
 use crate::protocols::recompute_control_plane;
 use crate::protocols::types::{NatKind, RoutingProtocol};
@@ -1207,7 +1211,7 @@ pub(super) enum PipeStage {
     DisplayDetail,
     DisplayOmit,
     DisplayJson,
-    DisplayInheritance,
+    DisplayInheritance { no_comments: bool },
     DisplayXml,
     Compare(Option<usize>),
     Match(String),
@@ -1217,6 +1221,7 @@ pub(super) enum PipeStage {
     Last(usize),
     Trim(usize),
     NoMore,
+    Refresh(u16),
     Save(String),
 }
 
@@ -1230,12 +1235,37 @@ pub(super) fn has_config_only_pipe_stage(stages: Option<&[PipeStage]>) -> bool {
                     | PipeStage::DisplayDetail
                     | PipeStage::DisplayOmit
                     | PipeStage::DisplayJson
-                    | PipeStage::DisplayInheritance
+                    | PipeStage::DisplayInheritance { .. }
                     | PipeStage::DisplayXml
                     | PipeStage::Compare(_)
             )
         })
     })
+}
+
+/// Formats the current wall-clock UTC time as `YYYY-MM-DD HH:MM:SS UTC` using zero external crates.
+pub(super) fn current_utc_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
 }
 
 pub(super) fn split_outside_quotes_once(input: &str, delim: char) -> Option<(&str, &str)> {
@@ -1355,8 +1385,8 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
         let rest = stage[first_end..].trim();
         let first = first_raw.to_ascii_lowercase();
         const PIPE_CMDS: &[&str] = &[
-            "compare", "count", "display", "except", "find", "last", "match", "no-more", "save",
-            "trim",
+            "compare", "count", "display", "except", "find", "last", "match", "no-more", "refresh",
+            "save", "trim",
         ];
         let matched = resolve_command_name(&first, PIPE_CMDS)?;
         match matched {
@@ -1420,10 +1450,15 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
                         stages.push(PipeStage::DisplayJson);
                     }
                     "inheritance" => {
-                        if toks.len() > 2 {
+                        if toks.len() == 2 {
+                            stages.push(PipeStage::DisplayInheritance { no_comments: false });
+                        } else if toks.len() == 3
+                            && matches_prefix(&toks[2].to_ascii_lowercase(), "no-comments")
+                        {
+                            stages.push(PipeStage::DisplayInheritance { no_comments: true });
+                        } else {
                             return Err(syntax_caret(&toks, 2, "unexpected argument"));
                         }
-                        stages.push(PipeStage::DisplayInheritance);
                     }
                     "xml" => {
                         if toks.len() > 2 {
@@ -1472,6 +1507,25 @@ pub(super) fn parse_pipe_stages(pipe: &str) -> Result<Vec<PipeStage>, String> {
                     return Err(syntax_caret(&toks, 1, "unexpected argument"));
                 }
                 stages.push(PipeStage::NoMore);
+            }
+            "refresh" => {
+                if toks.len() > 2 {
+                    return Err(syntax_caret(&toks, 2, "unexpected argument"));
+                }
+                let secs = if let Some(s) = toks.get(1) {
+                    let n = s
+                        .parse::<u16>()
+                        .map_err(|_| format!("syntax error: invalid refresh interval '{s}'"))?;
+                    if n == 0 || n > 3600 {
+                        return Err(format!(
+                            "syntax error: refresh interval '{s}' out of range (1..3600)"
+                        ));
+                    }
+                    n
+                } else {
+                    1
+                };
+                stages.push(PipeStage::Refresh(secs));
             }
             "last" => {
                 if toks.len() > 2 {
@@ -1684,7 +1738,7 @@ fn execute_single_cli_line(
         }
         // Apply CLI timestamp header when `set cli timestamp on` is active
         if was_timestamp_on && was_op_mode && !out.text.is_empty() {
-            out.text = format!("2026-12-04 00:00:00 UTC\n{}", out.text);
+            out.text = format!("{}\n{}", current_utc_timestamp(), out.text);
         }
         // Apply CLI screen-length pagination when explicitly configured and not bypassed by `| no-more`
         if session.screen_length_explicit && session.screen_length > 0 && !no_more {
@@ -1861,6 +1915,8 @@ fn execute_operational(
             "restart",
             "set",
             "show",
+            "ssh",
+            "telnet",
             "test",
             "traceroute",
         ]
@@ -1879,6 +1935,8 @@ fn execute_operational(
             "restart",
             "set",
             "show",
+            "ssh",
+            "telnet",
             "test",
             "traceroute",
         ]
@@ -2063,9 +2121,12 @@ fn execute_operational(
                 "  show chassis [hardware|environment|alarms|mac-addresses|fpc]",
                 "  show system [uptime|users|storage|commit|alarms|rollback]",
                 "  show arp / show route / show ipv6       Display ARP / routing / IPv6 tables",
-                "  show security [zones|policies|flow|nat|screen|ike|ipsec|log]",
-                "  ping <ip> [count <n> rapid size <n> source <ip> ttl <n> routing-instance <name>]",
-                "  traceroute <ip> [ttl <n> source <ip> no-resolve routing-instance <name>]",
+                "  show security [address-book|alg|zones|policies|flow|nat|screen|ike|ipsec|log]",
+                "  show applications [<name>]              Display built-in and custom applications",
+                "  ping <ip> [count <n> rapid size <n> do-not-fragment interface <if> source <ip> ttl <n> tos <n> wait <n> bypass-routing routing-instance <name>]",
+                "  traceroute <ip> [ttl <n> source <ip> interface <if> tos <n> wait <n> no-resolve as-number-lookup bypass-routing routing-instance <name>]",
+                "  ssh <host|user@host> [\"<op-cmd>\"]       Start SSH session or execute remote command",
+                "  telnet <host> [port <n>]                Start Telnet session to remote host",
                 "  clear arp / clear lldp neighbors / clear interfaces statistics",
                 "  clear ethernet-switching table [vlan <name>|interface <if>]",
                 "  clear firewall [all|<name>] / clear bgp / clear ospf / clear security",
@@ -2106,17 +2167,18 @@ fn execute_operational(
                     if tokens.len() > 3 {
                         return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
                     }
-                    let needle = kw.to_ascii_lowercase();
-                    let matches: Vec<&str> = OP_HELP_LINES
-                        .iter()
-                        .skip(1)
-                        .copied()
-                        .filter(|l| l.to_ascii_lowercase().contains(&needle))
-                        .collect();
-                    if matches.is_empty() {
+                    let Some(dev) = topo.devices.get(&dev_id) else {
+                        return CliOutput::err("error: device not found");
+                    };
+                    let hits = apropos_search(dev, kw);
+                    if hits.is_empty() {
                         CliOutput::ok(format!("No help entries matching '{kw}'."))
                     } else {
-                        CliOutput::ok(matches.join("\n"))
+                        let lines: Vec<String> = hits
+                            .into_iter()
+                            .map(|(cmd, desc)| format!("  {cmd:<40} {desc}"))
+                            .collect();
+                        CliOutput::ok(lines.join("\n"))
                     }
                 }
                 "reference" | "syslog" | "topic" => {
@@ -2138,6 +2200,8 @@ fn execute_operational(
         }
         "ping" => execute_ping(topo, engine, dev_id, tokens),
         "traceroute" => execute_traceroute(topo, engine, dev_id, tokens),
+        "ssh" => execute_ssh(topo, engine, dev_id, session, tokens),
+        "telnet" => execute_telnet(topo, engine, dev_id, tokens),
         "clear" => execute_clear(topo, dev_id, tokens),
         "file" => execute_file(topo, dev_id, tokens),
         "test" => execute_test(topo, dev_id, session, tokens),
@@ -2259,6 +2323,28 @@ fn execute_operational(
     }
 }
 
+fn resolve_if_source_ip(dev: &Device, if_spec: &str, want_v6: bool) -> Result<std::net::IpAddr, String> {
+    let base = if_spec.strip_suffix(".0").unwrap_or(if_spec);
+    let iface = dev
+        .interfaces
+        .get(if_spec)
+        .or_else(|| dev.interfaces.get(base))
+        .ok_or_else(|| format!("error: interface '{if_spec}' not found on {}", dev.name))?;
+    if want_v6 {
+        iface
+            .ipv6
+            .first()
+            .map(|c| std::net::IpAddr::V6(c.addr))
+            .ok_or_else(|| format!("error: interface '{if_spec}' has no IPv6 address"))
+    } else {
+        iface
+            .ipv4
+            .first()
+            .map(|c| std::net::IpAddr::V4(c.addr))
+            .ok_or_else(|| format!("error: interface '{if_spec}' has no IPv4 address"))
+    }
+}
+
 fn execute_ping(
     topo: &mut Topology,
     engine: &mut SimEngine,
@@ -2267,7 +2353,7 @@ fn execute_ping(
 ) -> CliOutput {
     let Some(ip_s) = tokens.get(1) else {
         return CliOutput::err(
-            "error: missing target IP address\nUsage: ping <ip> [count <n> rapid size <n> source <ip> ttl <n> routing-instance <name>]",
+            "error: missing target IP address\nUsage: ping <ip> [count <n> rapid size <n> do-not-fragment interface <if> source <ip> ttl <n> tos <n> wait <n> bypass-routing routing-instance <name>]",
         );
     };
     let Ok(dst_ip) = ip_s.parse::<std::net::IpAddr>() else {
@@ -2276,12 +2362,29 @@ fn execute_ping(
 
     let mut count: Option<u16> = None;
     let mut rapid = false;
+    let mut do_not_fragment = false;
+    let mut bypass_routing = false;
     let mut size: u16 = 56;
     let mut ttl: u8 = 64;
+    let mut tos: Option<u8> = None;
+    let mut _wait_secs: Option<u16> = None;
     let mut vrf: Option<String> = None;
     let mut source_ip: Option<std::net::IpAddr> = None;
+    let mut explicit_if: Option<String> = None;
 
-    const PING_FLAGS: &[&str] = &["count", "rapid", "routing-instance", "size", "source", "ttl"];
+    const PING_FLAGS: &[&str] = &[
+        "bypass-routing",
+        "count",
+        "do-not-fragment",
+        "interface",
+        "rapid",
+        "routing-instance",
+        "size",
+        "source",
+        "tos",
+        "ttl",
+        "wait",
+    ];
     let mut i = 2usize;
     while i < tokens.len() {
         let flag = tokens[i].to_ascii_lowercase();
@@ -2294,6 +2397,8 @@ fn execute_ping(
         };
         match resolved_flag {
             "rapid" => rapid = true,
+            "do-not-fragment" => do_not_fragment = true,
+            "bypass-routing" => bypass_routing = true,
             "count" => {
                 let Some(val_s) = tokens.get(i + 1) else {
                     return CliOutput::err(syntax_caret(tokens, i, "missing numeric count"));
@@ -2311,6 +2416,13 @@ fn execute_ping(
                     }
                 }
             }
+            "interface" => {
+                let Some(if_tok) = tokens.get(i + 1) else {
+                    return CliOutput::err(syntax_caret(tokens, i, "missing interface name"));
+                };
+                explicit_if = Some(if_tok.clone());
+                i += 1;
+            }
             "size" => {
                 let Some(val_s) = tokens.get(i + 1) else {
                     return CliOutput::err(syntax_caret(tokens, i, "missing numeric size"));
@@ -2322,6 +2434,34 @@ fn execute_ping(
                     }
                     Err(_) => {
                         return CliOutput::err(syntax_caret(tokens, i + 1, "invalid numeric size"));
+                    }
+                }
+            }
+            "tos" => {
+                let Some(val_s) = tokens.get(i + 1) else {
+                    return CliOutput::err(syntax_caret(tokens, i, "missing numeric tos"));
+                };
+                match val_s.parse::<u8>() {
+                    Ok(n) => {
+                        tos = Some(n);
+                        i += 1;
+                    }
+                    Err(_) => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "invalid tos (expected 0..255)"));
+                    }
+                }
+            }
+            "wait" => {
+                let Some(val_s) = tokens.get(i + 1) else {
+                    return CliOutput::err(syntax_caret(tokens, i, "missing numeric wait seconds"));
+                };
+                match val_s.parse::<u16>() {
+                    Ok(n) if n >= 1 => {
+                        _wait_secs = Some(n);
+                        i += 1;
+                    }
+                    _ => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "invalid wait seconds (expected >= 1)"));
                     }
                 }
             }
@@ -2363,6 +2503,20 @@ fn execute_ping(
             _ => unreachable!(),
         }
         i += 1;
+    }
+
+    if let Some(ref ifn) = explicit_if {
+        let Some(dev) = topo.devices.get(&dev_id) else {
+            return CliOutput::err("error: device not found");
+        };
+        let want_v6 = matches!(dst_ip, std::net::IpAddr::V6(_));
+        let resolved_if_ip = match resolve_if_source_ip(dev, ifn, want_v6) {
+            Ok(ip) => ip,
+            Err(e) => return CliOutput::err(e),
+        };
+        if source_ip.is_none() {
+            source_ip = Some(resolved_if_ip);
+        }
     }
 
     let final_count = count.unwrap_or(if rapid { 5 } else { 4 });
@@ -2446,16 +2600,18 @@ fn execute_ping(
                 }
                 None => None,
             };
-            let res = engine.run_ping_in_vrf_with_options(
-                topo,
-                dev_id,
-                v4,
-                final_count,
+            let opts = crate::engine::PingOptions {
+                count: final_count,
                 ttl,
-                vrf.as_deref(),
-                v4_src,
-                Some(size),
-            );
+                vrf,
+                source_ip: v4_src,
+                data_bytes: Some(size),
+                do_not_fragment,
+                egress_interface: explicit_if,
+                tos,
+                bypass_routing,
+            };
+            let res = engine.run_ping_with_options(topo, dev_id, v4, &opts);
 
             if rapid {
                 if res.lines.first().is_some_and(|l| l.starts_with("ping:")) {
@@ -2469,6 +2625,9 @@ fn execute_ping(
                     } else if l.contains("timeout")
                         || l.contains("Unreachable")
                         || l.contains("exceeded")
+                        || l.contains("Frag needed")
+                        || l.contains("Message too long")
+                        || l.starts_with("ping: sendto:")
                     {
                         dots.push('.');
                     }
@@ -2487,24 +2646,47 @@ fn execute_ping(
                 return CliOutput::ok(out.join("\n"));
             }
 
-            if size != 56 {
-                let mut lines = res.lines;
-                if let Some(first) = lines.first_mut() {
-                    if first.starts_with("PING ") {
-                        *first = format!("PING {v4}: {size} data bytes");
-                    }
-                }
-                for line in &mut lines {
-                    if line.starts_with("64 bytes from") {
-                        *line = line.replacen("64 bytes from", &format!("{wire_bytes} bytes from"), 1);
-                    }
-                }
-                return CliOutput::ok(lines.join("\n"));
-            }
-
             CliOutput::ok(res.lines.join("\n"))
         }
     }
+}
+
+fn lookup_hop_asn_v4(topo: &Topology, ip: std::net::Ipv4Addr) -> Option<u32> {
+    for dev in topo.devices.values() {
+        if dev.primary_l3_ips().iter().any(|(_, c)| c.addr == ip) {
+            let active = effective_active_config(dev);
+            if let Some(asn) = active
+                .get_path(&["routing-options".into(), "autonomous-system".into()])
+                .filter(|n| n.active)
+                .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+                .and_then(|(k, _)| k.parse::<u32>().ok())
+            {
+                return Some(asn);
+            }
+        }
+    }
+    None
+}
+
+fn lookup_hop_asn_v6(topo: &Topology, ip: std::net::Ipv6Addr) -> Option<u32> {
+    for dev in topo.devices.values() {
+        if dev
+            .interfaces
+            .values()
+            .any(|i| i.ipv6.iter().any(|c| c.addr == ip))
+        {
+            let active = effective_active_config(dev);
+            if let Some(asn) = active
+                .get_path(&["routing-options".into(), "autonomous-system".into()])
+                .filter(|n| n.active)
+                .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+                .and_then(|(k, _)| k.parse::<u32>().ok())
+            {
+                return Some(asn);
+            }
+        }
+    }
+    None
 }
 
 fn execute_traceroute(
@@ -2522,10 +2704,25 @@ fn execute_traceroute(
 
     let mut max_ttl = 15u8;
     let mut _no_resolve = false;
+    let mut as_lookup = false;
+    let mut bypass_routing = false;
+    let mut tos: Option<u8> = None;
+    let mut _wait_secs: Option<u16> = None;
     let mut vrf: Option<String> = None;
     let mut source_ip: Option<std::net::IpAddr> = None;
+    let mut explicit_if: Option<String> = None;
 
-    const TRACE_FLAGS: &[&str] = &["no-resolve", "routing-instance", "source", "ttl"];
+    const TRACE_FLAGS: &[&str] = &[
+        "as-number-lookup",
+        "bypass-routing",
+        "interface",
+        "no-resolve",
+        "routing-instance",
+        "source",
+        "tos",
+        "ttl",
+        "wait",
+    ];
     let mut i = 2usize;
     while i < tokens.len() {
         let flag = tokens[i].to_ascii_lowercase();
@@ -2538,6 +2735,43 @@ fn execute_traceroute(
         };
         match resolved_flag {
             "no-resolve" => _no_resolve = true,
+            "as-number-lookup" => as_lookup = true,
+            "bypass-routing" => bypass_routing = true,
+            "interface" => {
+                let Some(if_tok) = tokens.get(i + 1) else {
+                    return CliOutput::err(syntax_caret(tokens, i, "missing interface name"));
+                };
+                explicit_if = Some(if_tok.clone());
+                i += 1;
+            }
+            "tos" => {
+                let Some(val_s) = tokens.get(i + 1) else {
+                    return CliOutput::err(syntax_caret(tokens, i, "missing numeric tos"));
+                };
+                match val_s.parse::<u8>() {
+                    Ok(n) => {
+                        tos = Some(n);
+                        i += 1;
+                    }
+                    Err(_) => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "invalid tos (expected 0..255)"));
+                    }
+                }
+            }
+            "wait" => {
+                let Some(val_s) = tokens.get(i + 1) else {
+                    return CliOutput::err(syntax_caret(tokens, i, "missing numeric wait seconds"));
+                };
+                match val_s.parse::<u16>() {
+                    Ok(n) if n >= 1 => {
+                        _wait_secs = Some(n);
+                        i += 1;
+                    }
+                    _ => {
+                        return CliOutput::err(syntax_caret(tokens, i + 1, "invalid wait seconds (expected >= 1)"));
+                    }
+                }
+            }
             "routing-instance" => {
                 if let Some(inst) = tokens.get(i + 1) {
                     vrf = Some(inst.clone());
@@ -2578,6 +2812,20 @@ fn execute_traceroute(
         i += 1;
     }
 
+    if let Some(ref ifn) = explicit_if {
+        let Some(dev) = topo.devices.get(&dev_id) else {
+            return CliOutput::err("error: device not found");
+        };
+        let want_v6 = matches!(dst_ip, std::net::IpAddr::V6(_));
+        let resolved_if_ip = match resolve_if_source_ip(dev, ifn, want_v6) {
+            Ok(ip) => ip,
+            Err(e) => return CliOutput::err(e),
+        };
+        if source_ip.is_none() {
+            source_ip = Some(resolved_if_ip);
+        }
+    }
+
     match dst_ip {
         std::net::IpAddr::V6(v6) => {
             if vrf.is_some() {
@@ -2602,7 +2850,17 @@ fn execute_traceroute(
             for hop in res.hops {
                 match hop.responder {
                     Some(ip) => {
-                        out.push_str(&format!(" {:>2}  {ip}  {:.3} ms\n", hop.ttl, hop.rtt_ms))
+                        let as_tag = if as_lookup {
+                            lookup_hop_asn_v6(topo, ip)
+                                .map(|a| format!(" [AS {a}]"))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        out.push_str(&format!(
+                            " {:>2}  {ip}{as_tag}  {:.3} ms\n",
+                            hop.ttl, hop.rtt_ms
+                        ))
                     }
                     None => out.push_str(&format!(" {:>2}  * * *\n", hop.ttl)),
                 }
@@ -2619,13 +2877,16 @@ fn execute_traceroute(
                 }
                 None => None,
             };
-            let res = engine.run_traceroute_in_vrf_with_source(
+            let res = engine.run_traceroute_in_vrf_with_options(
                 topo,
                 dev_id,
                 v4,
                 max_ttl,
                 vrf.as_deref(),
                 v4_src,
+                tos,
+                explicit_if.as_deref(),
+                bypass_routing,
             );
             let mut out = format!("traceroute to {v4}, {max_ttl} hops max, 40 byte packets\n");
             if res.hops.is_empty() && engine.has_pending_events() {
@@ -2634,7 +2895,17 @@ fn execute_traceroute(
             for hop in res.hops {
                 match hop.responder {
                     Some(ip) => {
-                        out.push_str(&format!(" {:>2}  {ip}  {:.3} ms\n", hop.ttl, hop.rtt_ms))
+                        let as_tag = if as_lookup {
+                            lookup_hop_asn_v4(topo, ip)
+                                .map(|a| format!(" [AS {a}]"))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        out.push_str(&format!(
+                            " {:>2}  {ip}{as_tag}  {:.3} ms\n",
+                            hop.ttl, hop.rtt_ms
+                        ))
                     }
                     None => out.push_str(&format!(" {:>2}  * * *\n", hop.ttl)),
                 }
@@ -2642,6 +2913,199 @@ fn execute_traceroute(
             CliOutput::ok(out)
         }
     }
+}
+
+fn execute_ssh(
+    topo: &mut Topology,
+    engine: &mut SimEngine,
+    dev_id: DeviceId,
+    session: &CliSession,
+    tokens: &[String],
+) -> CliOutput {
+    let Some(target_raw) = tokens.get(1) else {
+        return CliOutput::err(
+            "error: missing destination host\nUsage: ssh <host|user@host> [source <ip>] [routing-instance <name>] [\"<command>\"]",
+        );
+    };
+    let (mut user, host_s) = if let Some((u, h)) = target_raw.split_once('@') {
+        if u.is_empty() || h.is_empty() {
+            return CliOutput::err(syntax_caret(tokens, 1, "invalid user@host specification"));
+        }
+        (u.to_string(), h)
+    } else {
+        (session.user.clone(), target_raw.as_str())
+    };
+    let Ok(dst_ip) = host_s.parse::<std::net::Ipv4Addr>() else {
+        return CliOutput::err(syntax_caret(tokens, 1, "invalid IPv4 host address"));
+    };
+
+    let mut i = 2usize;
+    let mut remote_cmd_parts: Vec<String> = Vec::new();
+    while i < tokens.len() {
+        let low = tokens[i].to_ascii_lowercase();
+        if low == "-l" {
+            let Some(u) = tokens.get(i + 1) else {
+                return CliOutput::err(syntax_caret(tokens, i, "missing username after '-l'"));
+            };
+            user = u.clone();
+            i += 2;
+        } else if (matches_prefix(&low, "source")
+            && i + 1 < tokens.len()
+            && tokens[i + 1].parse::<std::net::Ipv4Addr>().is_ok())
+            || (matches_prefix(&low, "routing-instance") && i + 1 < tokens.len())
+        {
+            i += 2;
+        } else {
+            remote_cmd_parts.extend(tokens[i..].iter().cloned());
+            break;
+        }
+    }
+
+    // Real data-plane SSH probe validates L3 reachability, target `system services ssh`,
+    // SRX `host-inbound-traffic system-services ssh`, intermediate SRX policies/NAT, and `lo0` filter!
+    let (responder_id, probe_msg) = match engine.probe_service(
+        topo,
+        dev_id,
+        dst_ip,
+        ServiceProto::Ssh,
+        22,
+        &format!("ssh {user}@{dst_ip}"),
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            return CliOutput::err(format!("ssh: connect to host {dst_ip} port 22: {e}"));
+        }
+    };
+
+    let (target_name, banner) = {
+        let Some(tdev) = topo.devices.get(&responder_id) else {
+            return CliOutput::err(format!("ssh: remote host {dst_ip} unreachable"));
+        };
+        match crate::host::validate_junos_remote_access(tdev, ServiceProto::Ssh, Some(&user)) {
+            Ok(b) => (tdev.name.clone(), b),
+            Err(e) => {
+                return CliOutput::err(format!("ssh: {user}@{dst_ip}: {e}"));
+            }
+        }
+    };
+
+    if !remote_cmd_parts.is_empty() {
+        let remote_cmd = remote_cmd_parts.join(" ");
+        let mut remote_sess = CliSession {
+            user: user.clone(),
+            ..CliSession::default()
+        };
+        let remote_out = execute_cli_line(topo, engine, responder_id, &mut remote_sess, &remote_cmd);
+        return remote_out;
+    }
+
+    let mut out = String::new();
+    if let Some(b) = banner {
+        out.push_str(&b);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "Connected to {target_name} ({dst_ip}) via SSH (port 22) as '{user}'.\n\
+         {probe_msg}\n\
+         Use 'ssh {user}@{dst_ip} \"<op-command>\"' for non-interactive remote execution."
+    ));
+    CliOutput::ok(out)
+}
+
+fn execute_telnet(
+    topo: &mut Topology,
+    engine: &mut SimEngine,
+    dev_id: DeviceId,
+    tokens: &[String],
+) -> CliOutput {
+    let Some(host_s) = tokens.get(1) else {
+        return CliOutput::err(
+            "error: missing destination host\nUsage: telnet <host> [port <n> | <n>] [source <ip>] [routing-instance <name>]",
+        );
+    };
+    let Ok(dst_ip) = host_s.parse::<std::net::Ipv4Addr>() else {
+        return CliOutput::err(syntax_caret(tokens, 1, "invalid IPv4 host address"));
+    };
+
+    let mut port: u16 = 23;
+    let mut i = 2usize;
+    while i < tokens.len() {
+        let low = tokens[i].to_ascii_lowercase();
+        if let Ok(p) = tokens[i].parse::<u16>() {
+            if p == 0 {
+                return CliOutput::err(syntax_caret(tokens, i, "port must be 1..65535"));
+            }
+            port = p;
+            i += 1;
+        } else if matches_prefix(&low, "port") {
+            let Some(ps) = tokens.get(i + 1) else {
+                return CliOutput::err(syntax_caret(tokens, i, "missing port number"));
+            };
+            match ps.parse::<u16>() {
+                Ok(p) if p >= 1 => {
+                    port = p;
+                    i += 2;
+                }
+                _ => return CliOutput::err(syntax_caret(tokens, i + 1, "invalid port (1..65535)")),
+            }
+        } else if matches_prefix(&low, "source") {
+            let Some(s) = tokens.get(i + 1) else {
+                return CliOutput::err(syntax_caret(tokens, i, "missing source IP address"));
+            };
+            if s.parse::<std::net::Ipv4Addr>().is_err() {
+                return CliOutput::err(syntax_caret(tokens, i + 1, "invalid source IPv4 address"));
+            }
+            i += 2;
+        } else if matches_prefix(&low, "routing-instance") {
+            if tokens.get(i + 1).is_none() {
+                return CliOutput::err(syntax_caret(tokens, i, "missing routing-instance name"));
+            }
+            i += 2;
+        } else {
+            return CliOutput::err(syntax_caret(tokens, i, "unknown telnet option"));
+        }
+    }
+
+    let (responder_id, probe_msg) = match engine.probe_service(
+        topo,
+        dev_id,
+        dst_ip,
+        ServiceProto::Telnet,
+        port,
+        &format!("telnet {dst_ip}:{port}"),
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            return CliOutput::err(format!(
+                "Trying {dst_ip}...\ntelnet: Unable to connect to remote host ({dst_ip}:{port}): {e}"
+            ));
+        }
+    };
+
+    let (target_name, banner) = {
+        let Some(tdev) = topo.devices.get(&responder_id) else {
+            return CliOutput::err(format!("telnet: remote host {dst_ip} unreachable"));
+        };
+        match crate::host::validate_junos_remote_access(tdev, ServiceProto::Telnet, None) {
+            Ok(b) => (tdev.name.clone(), b),
+            Err(e) => {
+                return CliOutput::err(format!(
+                    "Trying {dst_ip}...\ntelnet: Connection refused by {dst_ip}:{port}: {e}"
+                ));
+            }
+        }
+    };
+
+    let mut out = format!(
+        "Trying {dst_ip}...\nConnected to {target_name} ({dst_ip}) on port {port}.\nEscape character is '^]'."
+    );
+    if let Some(b) = banner {
+        out.push('\n');
+        out.push_str(&b);
+    }
+    out.push('\n');
+    out.push_str(&probe_msg);
+    CliOutput::ok(out)
 }
 
 fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> CliOutput {
@@ -2682,7 +3146,8 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
     let allowed = match resolved_clear {
         "arp" | "interfaces" | "ipv6" | "lldp" | "system" => true,
         "dot1x" | "ethernet-switching" => has_switching,
-        "bgp" | "dhcp" | "firewall" | "ospf" | "security" => is_l3,
+        "bgp" | "dhcp" | "firewall" | "ospf" => is_l3,
+        "security" => dev.kind == DeviceKind::Srx,
         _ => false,
     };
     if !allowed {
@@ -4032,7 +4497,7 @@ fn execute_request(
     if !topo
         .devices
         .get(&dev_id)
-        .is_some_and(|d| d.kind.is_l3_capable())
+        .is_some_and(|d| d.kind == DeviceKind::Srx)
     {
         return CliOutput::err(
             "error: 'request security' is not supported on this device platform",
@@ -4471,17 +4936,18 @@ fn execute_configuration(
                     if tokens.len() > 3 {
                         return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
                     }
-                    let needle = kw.to_ascii_lowercase();
-                    let matches: Vec<&str> = CFG_HELP_LINES
-                        .iter()
-                        .skip(1)
-                        .copied()
-                        .filter(|l| l.to_ascii_lowercase().contains(&needle))
-                        .collect();
-                    if matches.is_empty() {
+                    let Some(dev) = topo.devices.get(&dev_id) else {
+                        return CliOutput::err("error: device not found");
+                    };
+                    let hits = apropos_search(dev, kw);
+                    if hits.is_empty() {
                         CliOutput::ok(format!("No help entries matching '{kw}'."))
                     } else {
-                        CliOutput::ok(matches.join("\n"))
+                        let lines: Vec<String> = hits
+                            .into_iter()
+                            .map(|(cmd, desc)| format!("  {cmd:<40} {desc}"))
+                            .collect();
+                        CliOutput::ok(lines.join("\n"))
                     }
                 }
                 "reference" | "syslog" | "topic" => {
@@ -5243,23 +5709,32 @@ fn execute_configuration(
                 edit_path.clone()
             };
             if let Some(stages) = pipe_stages {
-                let config_only_count = stages
+                let has_cmp = stages.iter().any(|s| matches!(s, PipeStage::Compare(_)));
+                let has_set = stages.iter().any(|s| matches!(s, PipeStage::DisplaySet));
+                let has_set_rel = stages
                     .iter()
-                    .filter(|s| {
-                        matches!(
-                            s,
-                            PipeStage::DisplaySet
-                                | PipeStage::DisplaySetRelative
-                                | PipeStage::DisplayDetail
-                                | PipeStage::DisplayOmit
-                                | PipeStage::DisplayJson
-                                | PipeStage::DisplayInheritance
-                                | PipeStage::DisplayXml
-                                | PipeStage::Compare(_)
-                        )
-                    })
-                    .count();
-                if config_only_count > 1 {
+                    .any(|s| matches!(s, PipeStage::DisplaySetRelative));
+                let has_detail = stages.iter().any(|s| matches!(s, PipeStage::DisplayDetail));
+                let has_omit = stages.iter().any(|s| matches!(s, PipeStage::DisplayOmit));
+                let has_json = stages.iter().any(|s| matches!(s, PipeStage::DisplayJson));
+                let has_xml = stages.iter().any(|s| matches!(s, PipeStage::DisplayXml));
+                let inh_stage = stages.iter().find_map(|s| match s {
+                    PipeStage::DisplayInheritance { no_comments } => Some(*no_comments),
+                    _ => None,
+                });
+                let non_inh_fmt_count = usize::from(has_cmp)
+                    + usize::from(has_set)
+                    + usize::from(has_set_rel)
+                    + usize::from(has_detail)
+                    + usize::from(has_omit)
+                    + usize::from(has_json)
+                    + usize::from(has_xml);
+                let invalid_combo = if inh_stage.is_some() {
+                    non_inh_fmt_count > 1 || (non_inh_fmt_count == 1 && !has_set && !has_set_rel)
+                } else {
+                    non_inh_fmt_count > 1
+                };
+                if invalid_combo {
                     return CliOutput::err(
                         "error: cannot combine multiple '| display ...' or '| compare' pipe stages",
                     );
@@ -5297,7 +5772,37 @@ fn execute_configuration(
                         diff
                     });
                 }
-                if stages.iter().any(|s| matches!(s, PipeStage::DisplaySetRelative)) {
+                if let Some(no_comments) = inh_stage {
+                    if has_set || has_set_rel {
+                        let expanded = cand.expanded_with_groups();
+                        let lines = if has_set_rel {
+                            let rel_prefix = &path[edit_path.len()..];
+                            if let Some(sub) = expanded.get_path(&path) {
+                                if rel_prefix.is_empty() {
+                                    sub.render_set_relative()
+                                } else {
+                                    sub.render_set(rel_prefix)
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        } else if path.is_empty() {
+                            expanded.render_set(&[])
+                        } else if let Some(sub) = expanded.get_path(&path) {
+                            sub.render_set(&path)
+                        } else {
+                            Vec::new()
+                        };
+                        return CliOutput::ok(lines.join("\n"));
+                    }
+                    let text = cand.render_with_inheritance_opts(&path, no_comments);
+                    return CliOutput::ok(if text.is_empty() {
+                        "## Empty".into()
+                    } else {
+                        text
+                    });
+                }
+                if has_set_rel {
                     let rel_prefix = &path[edit_path.len()..];
                     let lines = if let Some(sub) = cand.get_path(&path) {
                         if rel_prefix.is_empty() {
@@ -5310,7 +5815,7 @@ fn execute_configuration(
                     };
                     return CliOutput::ok(lines.join("\n"));
                 }
-                if stages.iter().any(|s| matches!(s, PipeStage::DisplaySet)) {
+                if has_set {
                     let lines = if path.is_empty() {
                         cand.render_set(&[])
                     } else if let Some(sub) = cand.get_path(&path) {
@@ -5320,31 +5825,23 @@ fn execute_configuration(
                     };
                     return CliOutput::ok(lines.join("\n"));
                 }
-                if stages.iter().any(|s| matches!(s, PipeStage::DisplayDetail)) {
+                if has_detail {
                     let text = cand.render_detail(&path);
                     return CliOutput::ok(if text.is_empty() { "## Empty".into() } else { text });
                 }
-                if stages.iter().any(|s| matches!(s, PipeStage::DisplayOmit)) {
+                if has_omit {
                     let text = cand.render_omit(&path);
                     return CliOutput::ok(if text.is_empty() { "## Empty".into() } else { text });
                 }
-                if stages.iter().any(|s| matches!(s, PipeStage::DisplayJson)) {
+                if has_json {
                     return CliOutput::ok(cand.render_json(&path));
                 }
-                if stages.iter().any(|s| matches!(s, PipeStage::DisplayXml)) {
+                if has_xml {
                     let xml = cand.render_xml(&path);
                     return CliOutput::ok(if xml.is_empty() {
                         "<configuration/>".into()
                     } else {
                         xml
-                    });
-                }
-                if stages.iter().any(|s| matches!(s, PipeStage::DisplayInheritance)) {
-                    let text = cand.render_with_inheritance(&path);
-                    return CliOutput::ok(if text.is_empty() {
-                        "## Empty".into()
-                    } else {
-                        text
                     });
                 }
             }
@@ -6273,11 +6770,15 @@ pub(super) fn apply_pipe_stages(text: &str, stages: &[PipeStage]) -> String {
             | PipeStage::DisplayDetail
             | PipeStage::DisplayOmit
             | PipeStage::DisplayJson
-            | PipeStage::DisplayInheritance
+            | PipeStage::DisplayInheritance { .. }
             | PipeStage::DisplayXml
             | PipeStage::Compare(_)
             | PipeStage::NoMore
             | PipeStage::Save(_) => {}
+            PipeStage::Refresh(secs) => {
+                let ts = current_utc_timestamp();
+                out = format!("---(refreshed at {ts}, interval {secs}s)---\n{out}");
+            }
             PipeStage::Match(pat) => {
                 let re = compile_regex(pat).ok();
                 out = out

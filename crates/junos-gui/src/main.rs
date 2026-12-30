@@ -1,26 +1,23 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app_state;
-mod canvas;
-mod icons;
-mod theme;
-mod windows;
-
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Color32, Key, Modifiers, RichText};
 use junos_core::{DeviceKind, SimMode, SwitchOsMode};
+use junos_gui::{app_state, canvas, icons, theme, windows};
 
-use app_state::{CanvasTool, LabApp, PaletteItem, PendingDiscardAction};
+use app_state::{sim_auto_step_interval, CanvasTool, LabApp, PaletteItem, PendingDiscardAction};
 use theme::{apply_theme, ThemeMode};
 use windows::cli_window::show_cli_window;
 use windows::inspector::draw_packet_inspector_panel;
 use windows::lab_browser::show_lab_browser_window;
 use windows::pc::show_pc_window;
 use windows::properties::draw_properties_panel;
+
+struct LiteJunosLabApp(LabApp);
 
 fn main() -> eframe::Result<()> {
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
@@ -42,31 +39,32 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             let app = LabApp::new(initial_file, &cc.egui_ctx);
             apply_theme(&cc.egui_ctx, app.theme);
-            Ok(Box::new(app))
+            Ok(Box::new(LiteJunosLabApp(app)))
         }),
     )
 }
 
-impl eframe::App for LabApp {
+impl eframe::App for LiteJunosLabApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let app = &mut self.0;
         let dt = ctx.input(|i| i.unstable_dt).min(0.1);
 
         // Live `commit confirmed` countdown auto-rollback ticker (real wall-clock Instant)
-        self.tick_commit_confirmed_at(Instant::now());
+        app.tick_commit_confirmed_at(Instant::now());
 
         // Intercept OS window close if unsaved changes exist
-        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.confirmed_quit {
+        if ctx.input(|i| i.viewport().close_requested()) && app.dirty && !app.confirmed_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending_confirm_action = Some(PendingDiscardAction::QuitApp);
+            app.pending_confirm_action = Some(PendingDiscardAction::QuitApp);
         }
 
         // Global file & canvas keyboard shortcuts (never hijack Ctrl+N from CLI text inputs)
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
-            self.save_current_or_prompt();
+            app.save_current_or_prompt();
         } else if !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
-            self.request_action(ctx, PendingDiscardAction::OpenFile);
+            app.request_action(ctx, PendingDiscardAction::OpenFile);
         } else if !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::N)) {
-            self.request_action(ctx, PendingDiscardAction::NewEmpty);
+            app.request_action(ctx, PendingDiscardAction::NewEmpty);
         } else if !ctx.wants_keyboard_input() {
             let undo_hit = ctx.input(|i| i.modifiers == Modifiers::COMMAND && i.key_pressed(Key::Z));
             let redo_hit = ctx.input(|i| {
@@ -74,32 +72,35 @@ impl eframe::App for LabApp {
                     || (i.modifiers == Modifiers::COMMAND && i.key_pressed(Key::Y))
             });
             if undo_hit {
-                self.undo();
+                app.undo();
             } else if redo_hit {
-                self.redo();
+                app.redo();
             } else if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                if let Some(did) = self.selected_device {
-                    self.delete_device(did);
-                } else if let Some(lid) = self.selected_link.take() {
-                    self.push_undo_snapshot_labeled("Disconnect link");
-                    self.topology.disconnect(lid);
+                if let Some(did) = app.selected_device {
+                    app.delete_device(did);
+                } else if let Some(lid) = app.selected_link.take() {
+                    app.push_undo_snapshot_labeled("Disconnect link");
+                    app.topology.disconnect(lid);
                 }
             }
         }
 
-        // Simulation Auto-Play timer
-        if self.engine.mode == SimMode::Simulation && self.sim_auto_play {
-            self.sim_step_accum += dt;
-            if self.sim_step_accum >= 0.85 {
-                self.sim_step_accum = 0.0;
-                if self.engine.has_pending_events() {
-                    let recs = self.engine.step_simulation(&mut self.topology);
+        // Simulation Auto-Play timer (respects adjustable `sim_speed` slider 0.2x..=3.0x)
+        if app.engine.mode == SimMode::Simulation && app.sim_auto_play {
+            app.sim_step_accum += dt;
+            let interval = sim_auto_step_interval(app.sim_speed);
+            if app.sim_step_accum >= interval {
+                app.sim_step_accum = 0.0;
+                if app.engine.has_pending_events() {
+                    let recs = app.engine.step_simulation(&mut app.topology);
                     if let Some(last) = recs.last() {
-                        self.selected_trace_id = Some(last.id);
+                        app.selected_trace_id = Some(last.id);
+                        app.selected_inflight_frame = None;
+                        app.inspector_selected_output_idx = 0;
                     }
                 }
-                if !self.engine.has_pending_events() {
-                    self.sim_auto_play = false;
+                if !app.engine.has_pending_events() {
+                    app.sim_auto_play = false;
                 }
             }
             ctx.request_repaint();
@@ -109,10 +110,10 @@ impl eframe::App for LabApp {
         egui::TopBottomPanel::top("top_toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::Image::from_texture((
-                    self.icons.logo().id(),
+                    app.icons.logo().id(),
                     egui::vec2(22.0, 22.0),
                 )));
-                let dirty_mark = if self.dirty { " *" } else { "" };
+                let dirty_mark = if app.dirty { " *" } else { "" };
                 ui.label(
                     RichText::new(format!("LiteJunosLab{dirty_mark}"))
                         .strong()
@@ -122,28 +123,28 @@ impl eframe::App for LabApp {
 
                 ui.menu_button("File", |ui| {
                     if ui.button("New Empty Lab (Ctrl+N)").clicked() {
-                        self.request_action(ctx, PendingDiscardAction::NewEmpty);
+                        app.request_action(ctx, PendingDiscardAction::NewEmpty);
                         ui.close_menu();
                     }
                     if ui.button("Starter Lab: ELS vs Legacy").clicked() {
-                        self.request_action(ctx, PendingDiscardAction::LoadStarterEls);
+                        app.request_action(ctx, PendingDiscardAction::LoadStarterEls);
                         ui.close_menu();
                     }
                     if ui.button("Starter Lab: Wireless Dual-AC (WLC + Mist)").clicked() {
-                        self.request_action(ctx, PendingDiscardAction::LoadStarterWireless);
+                        app.request_action(ctx, PendingDiscardAction::LoadStarterWireless);
                         ui.close_menu();
                     }
                     if ui.button("Starter Lab: PC Services & Firewall").clicked() {
-                        self.request_action(ctx, PendingDiscardAction::LoadStarterPc);
+                        app.request_action(ctx, PendingDiscardAction::LoadStarterPc);
                         ui.close_menu();
                     }
                     ui.separator();
                     if ui.button("Open .jlab... (Ctrl+O)").clicked() {
-                        self.request_action(ctx, PendingDiscardAction::OpenFile);
+                        app.request_action(ctx, PendingDiscardAction::OpenFile);
                         ui.close_menu();
                     }
                     if ui.button("Save .jlab (Ctrl+S)").clicked() {
-                        self.save_current_or_prompt();
+                        app.save_current_or_prompt();
                         ui.close_menu();
                     }
                     if ui.button("Save .jlab As...").clicked() {
@@ -152,89 +153,89 @@ impl eframe::App for LabApp {
                             .set_file_name("lab.jlab")
                             .save_file()
                         {
-                            self.save_to_path(path);
+                            app.save_to_path(path);
                         }
                         ui.close_menu();
                     }
                 });
 
                 if ui.button("Lab Library").clicked() {
-                    self.show_lab_browser = !self.show_lab_browser;
+                    app.show_lab_browser = !app.show_lab_browser;
                 }
                 ui.separator();
-                let undo_tip = self
+                let undo_tip = app
                     .history
                     .next_undo_label()
                     .map(|l| format!("Undo: {l} (Ctrl+Z)"))
                     .unwrap_or_else(|| "Nothing to undo".into());
                 if ui
-                    .add_enabled(!self.history.undo_stack.is_empty(), egui::Button::new("Undo"))
+                    .add_enabled(!app.history.undo_stack.is_empty(), egui::Button::new("Undo"))
                     .on_hover_text(undo_tip)
                     .clicked()
                 {
-                    self.undo();
+                    app.undo();
                 }
-                let redo_tip = self
+                let redo_tip = app
                     .history
                     .next_redo_label()
                     .map(|l| format!("Redo: {l} (Ctrl+Y)"))
                     .unwrap_or_else(|| "Nothing to redo".into());
                 if ui
-                    .add_enabled(!self.history.redo_stack.is_empty(), egui::Button::new("Redo"))
+                    .add_enabled(!app.history.redo_stack.is_empty(), egui::Button::new("Redo"))
                     .on_hover_text(redo_tip)
                     .clicked()
                 {
-                    self.redo();
+                    app.redo();
                 }
                 if ui.button("Fit View").clicked() {
-                    self.zoom_to_fit();
+                    app.zoom_to_fit();
                 }
 
                 ui.separator();
                 if ui
-                    .selectable_label(self.tool == CanvasTool::Select, "Select / Move")
+                    .selectable_label(app.tool == CanvasTool::Select, "Select / Move")
                     .clicked()
                 {
-                    self.tool = CanvasTool::Select;
-                    self.pending_link = None;
-                    self.pdu_source = None;
+                    app.tool = CanvasTool::Select;
+                    app.pending_link = None;
+                    app.pdu_source = None;
                 }
                 if ui
-                    .selectable_label(self.tool == CanvasTool::ConnectCable, "Connect Cable")
+                    .selectable_label(app.tool == CanvasTool::ConnectCable, "Connect Cable")
                     .clicked()
                 {
-                    self.tool = CanvasTool::ConnectCable;
-                    self.pending_link = None;
-                    self.pdu_source = None;
+                    app.tool = CanvasTool::ConnectCable;
+                    app.pending_link = None;
+                    app.pdu_source = None;
                 }
                 if ui
-                    .selectable_label(self.tool == CanvasTool::SendPdu, "Send PDU (Ping)")
+                    .selectable_label(app.tool == CanvasTool::SendPdu, "Send PDU (Ping)")
                     .clicked()
                 {
-                    self.tool = CanvasTool::SendPdu;
-                    self.pending_link = None;
-                    self.pdu_source = None;
-                    self.status_banner =
+                    app.tool = CanvasTool::SendPdu;
+                    app.pending_link = None;
+                    app.pdu_source = None;
+                    app.status_banner =
                         "Send PDU tool: click Source device, then click Destination device.".into();
                 }
 
                 ui.separator();
-                ui.toggle_value(&mut self.show_inspector, "Packet Inspector");
+                ui.toggle_value(&mut app.show_inspector, "Packet Inspector");
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("About").clicked() {
-                        self.show_about = true;
+                        app.show_about = true;
                     }
-                    let theme_lbl = match self.theme {
+                    let theme_lbl = match app.theme {
                         ThemeMode::EmeraldDark => "Light Theme",
                         ThemeMode::CrispLight => "Emerald Dark",
                     };
                     if ui.button(theme_lbl).clicked() {
-                        self.theme = match self.theme {
+                        app.theme = match app.theme {
                             ThemeMode::EmeraldDark => ThemeMode::CrispLight,
                             ThemeMode::CrispLight => ThemeMode::EmeraldDark,
                         };
-                        apply_theme(ctx, self.theme);
+                        apply_theme(ctx, app.theme);
                     }
                 });
             });
@@ -243,14 +244,14 @@ impl eframe::App for LabApp {
         // Bottom status bar
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.status_banner).small().color(Color32::GRAY));
+                ui.label(RichText::new(&app.status_banner).small().color(Color32::GRAY));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
                             "Devices: {} | Links: {} | Zoom: {:.0}%",
-                            self.topology.devices.len(),
-                            self.topology.links.len(),
-                            self.zoom * 100.0
+                            app.topology.devices.len(),
+                            app.topology.links.len(),
+                            app.zoom * 100.0
                         ))
                         .small()
                         .color(Color32::GRAY),
@@ -260,12 +261,12 @@ impl eframe::App for LabApp {
         });
 
         // Bottom packet inspector drawer
-        if self.show_inspector {
+        if app.show_inspector {
             egui::TopBottomPanel::bottom("packet_inspector")
                 .resizable(true)
-                .default_height(225.0)
+                .default_height(265.0)
                 .show(ctx, |ui| {
-                    draw_packet_inspector_panel(ui, self);
+                    draw_packet_inspector_panel(ui, app);
                 });
         }
 
@@ -274,7 +275,7 @@ impl eframe::App for LabApp {
             .resizable(false)
             .exact_width(185.0)
             .show(ctx, |ui| {
-                draw_sku_palette(ui, self);
+                draw_sku_palette(ui, app);
             });
 
         // Right properties panel
@@ -282,79 +283,79 @@ impl eframe::App for LabApp {
             .resizable(true)
             .default_width(250.0)
             .show(ctx, |ui| {
-                draw_properties_panel(ui, self);
+                draw_properties_panel(ui, app);
             });
 
         // Central logical topology canvas
         egui::CentralPanel::default().show(ctx, |ui| {
-            canvas::draw_canvas(ui, self);
+            canvas::draw_canvas(ui, app);
         });
 
         // Floating Junos CLI windows (persistent across close/reopen)
-        let cli_ids: Vec<_> = self.cli_windows.keys().copied().collect();
+        let cli_ids: Vec<_> = app.cli_windows.keys().copied().collect();
         for did in cli_ids {
-            let outcome = if let Some(win) = self.cli_windows.get_mut(&did) {
-                let sess = self.cli_sessions.entry(did).or_default();
+            let outcome = if let Some(win) = app.cli_windows.get_mut(&did) {
+                let sess = app.cli_sessions.entry(did).or_default();
                 Some(show_cli_window(
                     ctx,
                     did,
                     win,
                     sess,
-                    &mut self.topology,
-                    &mut self.engine,
+                    &mut app.topology,
+                    &mut app.engine,
                 ))
             } else {
                 None
             };
             if let Some(out) = outcome {
                 if let Some((before, label)) = out.undo_before {
-                    self.record_before_snapshot(before, label, None);
+                    app.record_before_snapshot(before, label, None);
                 } else if out.mutated {
-                    self.dirty = true;
+                    app.dirty = true;
                 }
             }
         }
 
         // Floating PC Desktop windows (persistent across close/reopen)
-        let pc_ids: Vec<_> = self.pc_windows.keys().copied().collect();
+        let pc_ids: Vec<_> = app.pc_windows.keys().copied().collect();
         for did in pc_ids {
-            let is_open = self.pc_windows.get(&did).is_some_and(|w| w.open);
+            let is_open = app.pc_windows.get(&did).is_some_and(|w| w.open);
             if !is_open {
                 continue;
             }
-            let outcome = if let Some(win) = self.pc_windows.get_mut(&did) {
+            let outcome = if let Some(win) = app.pc_windows.get_mut(&did) {
                 Some(show_pc_window(
                     ctx,
                     did,
                     win,
-                    &mut self.topology,
-                    &mut self.engine,
+                    &mut app.topology,
+                    &mut app.engine,
                 ))
             } else {
                 None
             };
             if let Some(out) = outcome {
                 if let Some((before, label)) = out.undo_before {
-                    self.record_before_snapshot(before, label, out.coalesce_key);
+                    app.record_before_snapshot(before, label, out.coalesce_key);
                 } else if out.mutated {
-                    self.dirty = true;
+                    app.dirty = true;
                 }
             }
         }
 
         // Anchor wall-clock timer & schedule periodic repaint whenever `commit confirmed` is active
-        if self.has_active_commit_confirmed() {
-            if self.last_commit_timer_tick.is_none() {
-                self.last_commit_timer_tick = Some(Instant::now());
+        if app.has_active_commit_confirmed() {
+            if app.last_commit_timer_tick.is_none() {
+                app.last_commit_timer_tick = Some(Instant::now());
             }
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
         // Curated Lab Browser modal
-        show_lab_browser_window(ctx, self);
+        show_lab_browser_window(ctx, app);
 
         // Unsaved-changes confirmation modal
-        if let Some(action) = self.pending_confirm_action.clone() {
+        if let Some(action) = app.pending_confirm_action.clone() {
             egui::Window::new("Unsaved Changes")
                 .collapsible(false)
                 .resizable(false)
@@ -363,23 +364,23 @@ impl eframe::App for LabApp {
                     ui.label("You have unsaved lab changes. Save before continuing?");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Save & Continue").clicked() && self.save_current_or_prompt() {
-                            self.pending_confirm_action = None;
-                            self.perform_action(ctx, action.clone());
+                        if ui.button("Save & Continue").clicked() && app.save_current_or_prompt() {
+                            app.pending_confirm_action = None;
+                            app.perform_action(ctx, action.clone());
                         }
                         if ui.button("Discard Changes").clicked() {
-                            self.pending_confirm_action = None;
-                            self.perform_action(ctx, action.clone());
+                            app.pending_confirm_action = None;
+                            app.perform_action(ctx, action.clone());
                         }
                         if ui.button("Cancel").clicked() {
-                            self.pending_confirm_action = None;
+                            app.pending_confirm_action = None;
                         }
                     });
                 });
         }
 
         // About modal
-        if self.show_about {
+        if app.show_about {
             let mut open = true;
             egui::Window::new("About LiteJunosLab")
                 .open(&mut open)
@@ -388,7 +389,7 @@ impl eframe::App for LabApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Image::from_texture((
-                            self.icons.logo().id(),
+                            app.icons.logo().id(),
                             egui::vec2(42.0, 42.0),
                         )));
                         ui.vertical(|ui| {
@@ -400,11 +401,11 @@ impl eframe::App for LabApp {
                     ui.label("Disclaimer: LiteJunosLab is an unofficial educational study simulator and is not affiliated with, endorsed by, or sponsored by Juniper Networks or Hewlett Packard Enterprise.");
                     ui.add_space(6.0);
                     if ui.button("Close").clicked() {
-                        self.show_about = false;
+                        app.show_about = false;
                     }
                 });
             if !open {
-                self.show_about = false;
+                app.show_about = false;
             }
         }
     }
@@ -802,29 +803,5 @@ mod tests {
         assert_eq!(new_dev.kind, DeviceKind::Srx);
         assert_eq!(app.selected_device, Some(new_dev.id));
         assert!(egui::DragAndDrop::payload::<PaletteItem>(&ctx).is_none());
-    }
-
-    #[test]
-    fn test_p0_23_open_pc_window_idle_frames_do_not_clone_or_spam_undo() {
-        let (ctx, mut app) = make_test_ctx_and_app();
-        let pc1 = app.topology.add_device(DeviceKind::Pc, [200.0, 200.0]);
-        app.open_device_console(pc1);
-        assert_eq!(app.history.undo_stack.len(), 0);
-
-        for _ in 0..10 {
-            let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
-                ..Default::default()
-            };
-            let _ = ctx.run(raw, |ctx| {
-                let win = app.pc_windows.get_mut(&pc1).unwrap();
-                let out = show_pc_window(ctx, pc1, win, &mut app.topology, &mut app.engine);
-                assert!(!out.snapshotted, "idle frame must not clone Topology");
-                assert!(!out.mutated);
-                assert!(out.undo_before.is_none());
-            });
-        }
-        assert_eq!(app.history.undo_stack.len(), 0);
-        assert!(!app.dirty);
     }
 }

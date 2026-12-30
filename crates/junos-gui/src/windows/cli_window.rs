@@ -147,6 +147,25 @@ pub(crate) fn consume_pager_action(ui: &mut egui::Ui) -> Option<PagerAction> {
     })
 }
 
+/// Swallows non-control printable/text/paste input events while `---(more)---` pagination
+/// is active so stray keystrokes (e.g. `'x'`) never leak into `win.input`.
+pub(crate) fn swallow_non_pager_text_events(ui: &mut egui::Ui) {
+    ui.input_mut(|i| {
+        i.events.retain(|ev| match ev {
+            egui::Event::Text(_) | egui::Event::Paste(_) => false,
+            egui::Event::Key {
+                pressed: true,
+                modifiers,
+                key,
+                ..
+            } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                matches!(key, Key::Escape)
+            }
+            _ => true,
+        });
+    });
+}
+
 fn apply_pager_output(win: &mut CliWindowState, session: &CliSession, out: junos_core::CliOutput) {
     if win
         .scrollback
@@ -440,6 +459,7 @@ pub fn show_cli_window(
                                 );
 
                                 let prev_before_sc = win.input.clone();
+                                let paging_at_start = win.pager_active || session.is_paging();
                                 let sc = handle_terminal_shortcuts_with_draft(
                                     ctx,
                                     ui,
@@ -449,7 +469,7 @@ pub fn show_cli_window(
                                     &win.history,
                                     &mut win.history_idx,
                                     &mut win.history_draft,
-                                    session.loading_set,
+                                    session.loading_set || paging_at_start,
                                 );
                                 let shortcut_modified_input = win.input != prev_before_sc;
                                 if sc.clear_screen {
@@ -496,12 +516,11 @@ pub fn show_cli_window(
                                 }
 
                                 let had_focus = ctx.memory(|m| m.has_focus(input_id));
-                                // When `---(more` pagination is active and input is empty, handle
-                                // Space (next page), Enter (next line), and q/Q (quit) immediately.
-                                if (win.pager_active || session.is_paging())
-                                    && had_focus
-                                    && win.input.is_empty()
-                                {
+                                // When `---(more` pagination is active, handle Space/f/F (next page),
+                                // Enter (next line), and q/Q (quit), and swallow all other printable
+                                // keystrokes so non-control keys never leak into `win.input`.
+                                if (win.pager_active || session.is_paging()) && had_focus {
+                                    win.input.clear();
                                     if let Some(pager_act) = consume_pager_action(ui) {
                                         let pager_cmd = match pager_act {
                                             PagerAction::NextPage => " ",
@@ -530,6 +549,9 @@ pub fn show_cli_window(
                                         }
                                         ctx.request_repaint();
                                     }
+                                    if win.pager_active || session.is_paging() {
+                                        swallow_non_pager_text_events(ui);
+                                    }
                                 }
 
                                 let prev_input = win.input.clone();
@@ -547,6 +569,9 @@ pub fn show_cli_window(
                                     .lock_focus(true)
                                     .show(ui);
                                 let resp = output.response;
+                                if win.pager_active || session.is_paging() {
+                                    win.input.clear();
+                                }
                                 let cursor_at_end = {
                                     let end = win.input.chars().count();
                                     output
@@ -1065,5 +1090,126 @@ mod tests {
             !win.pager_active && !sess.is_paging(),
             "Ctrl+C must clear active pager state on both GUI window and CliSession"
         );
+    }
+
+    #[test]
+    fn test_cli_window_pager_swallows_non_control_keys_without_polluting_input() {
+        let ctx = egui::Context::default();
+        let mut topo = Topology::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let mut engine = SimEngine::new();
+        let mut sess = CliSession::default();
+        let sl_out =
+            execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set cli screen-length 3");
+        assert!(!sl_out.is_error, "{}", sl_out.text);
+
+        let mut win = CliWindowState::new("R1".into());
+        // Focus input
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+        });
+
+        // Trigger pager via `show interfaces`
+        win.input = "show interfaces".into();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(win.pager_active && sess.is_paging());
+        let offset_before_x = sess.pager_offset;
+
+        // Typing 'x' (printable non-control key) must NOT leak into win.input or exit/advance pager
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Key {
+                        key: Key::X,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::Text("x".into()),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(
+            win.input.is_empty(),
+            "typing 'x' during active pager must not leak into win.input, got {:?}",
+            win.input
+        );
+        assert!(win.pager_active && sess.is_paging());
+        assert_eq!(sess.pager_offset, offset_before_x);
+
+        // Pasting arbitrary text during paging must also be swallowed
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Paste("leaked-paste".into())],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(win.input.is_empty());
+        assert!(win.pager_active && sess.is_paging());
+
+        // Subsequent Space & 'q' still work cleanly right after stray keys
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Key {
+                        key: Key::Space,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::Text(" ".into()),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert_eq!(sess.pager_offset, offset_before_x + 3);
+        assert!(win.input.is_empty());
+
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Key {
+                        key: Key::Q,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    egui::Event::Text("q".into()),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                show_cli_window(ctx, r1, &mut win, &mut sess, &mut topo, &mut engine);
+            },
+        );
+        assert!(!win.pager_active && !sess.is_paging());
+        assert!(win.input.is_empty());
     }
 }

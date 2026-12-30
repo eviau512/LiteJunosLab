@@ -233,9 +233,11 @@ pub fn recompute_vrrp(topo: &mut Topology) {
     let mut down_groups: Vec<(DeviceId, String, u8)> = Vec::new();
     for (&did, dev) in &topo.devices {
         for v in &dev.vrrp_groups {
-            let vrrp_allowed = dev
-                .security
-                .allows_host_inbound_protocol_for_kind(dev.kind, &v.interface, "vrrp");
+            let vrrp_allowed = crate::protocols::security::allows_host_inbound_protocol_for_dev(
+                dev,
+                &v.interface,
+                "vrrp",
+            );
             let local_ip = if vrrp_allowed {
                 dev.interfaces
                     .get(&v.interface)
@@ -319,10 +321,9 @@ pub fn recompute_vrrp(topo: &mut Topology) {
         let peers = discover_l2_peers_v4(topo, did, ifn);
         for (pid, pif, _) in peers {
             let pdev = &topo.devices[&pid];
-            if !pdev
-                .security
-                .allows_host_inbound_protocol_for_kind(pdev.kind, &pif, "vrrp")
-            {
+            if !crate::protocols::security::allows_host_inbound_protocol_for_dev(
+                pdev, &pif, "vrrp",
+            ) {
                 continue;
             }
             let Some(peer_owning_ip) = pdev
@@ -750,10 +751,11 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             {
                 continue;
             }
-            if !dev
-                .security
-                .allows_host_inbound_protocol_for_kind(dev.kind, &iface.name, "ldp")
-            {
+            if !crate::protocols::security::allows_host_inbound_protocol_for_dev(
+                dev,
+                &iface.name,
+                "ldp",
+            ) {
                 continue;
             }
             let metric = igp_link_metric(dev, &iface.name);
@@ -765,9 +767,9 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                         .is_some_and(|a| interface_has_family(&a, &v_if, "mpls"));
                     if (*v_all || v_ifs.contains(&v_norm))
                         && v_mpls_ok
-                        && vdev
-                            .security
-                            .allows_host_inbound_protocol_for_kind(vdev.kind, &v_if, "ldp")
+                        && crate::protocols::security::allows_host_inbound_protocol_for_dev(
+                            vdev, &v_if, "ldp",
+                        )
                     {
                         adj.entry(uid)
                             .or_default()

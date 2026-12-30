@@ -147,7 +147,7 @@ fn test_p0_5_source_nat_interface_and_show_security_no_debug_fmt() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let fw = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let fw = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let srv = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
     let _ = topo.connect(pc, "eth0", fw, "ge-0/0/0");
     let _ = topo.connect(fw, "ge-0/0/1", srv, "eth0");
@@ -654,7 +654,7 @@ fn test_audit_static_one_to_one_nat_bidirectional() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_in = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let fw = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let fw = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc_out = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(pc_in, "eth0", fw, "ge-0/0/0");

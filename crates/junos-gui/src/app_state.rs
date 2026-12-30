@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use junos_core::{
-    advance_commit_confirmed_timers, CliSession, ConfigNode, DeviceId, DeviceKind,
+    advance_commit_confirmed_timers, CliSession, ConfigNode, DeviceId, DeviceKind, InFlightPacket,
     JunosConfigState, LinkId, SimEngine, SwitchOsMode, Topology,
 };
 
@@ -12,11 +12,18 @@ use crate::theme::ThemeMode;
 use crate::windows::cli_window::{
     append_history_resync_notice, append_rollback_notice, CliWindowState,
 };
+use crate::windows::inspector::TraceFilterState;
 use crate::windows::pc::terminal_apps::reset_cli_session_ephemeral_state;
 use crate::windows::pc::PcWindowState;
 
 const UNDO_COALESCE_WINDOW: Duration = Duration::from_secs(2);
 const MAX_UNDO_ENTRIES: usize = 60;
+pub const BASE_SIM_STEP_INTERVAL_SECS: f32 = 0.85;
+
+/// Computes the simulation auto-play step interval (seconds) for the given playback speed (`0.2x..=3.0x`).
+pub fn sim_auto_step_interval(sim_speed: f32) -> f32 {
+    BASE_SIM_STEP_INTERVAL_SECS / sim_speed.clamp(0.2, 3.0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaletteItem {
@@ -76,7 +83,6 @@ pub struct UndoHistory {
 }
 
 impl UndoHistory {
-    #[cfg(test)]
     pub fn push_snapshot(&mut self, topo: &Topology) {
         self.push_snapshot_labeled(topo, "Topology change", None);
     }
@@ -130,7 +136,6 @@ impl UndoHistory {
         self.redo_stack.last().map(|e| e.label.as_str())
     }
 
-    #[cfg(test)]
     pub fn undo(&mut self, current: &mut Topology) -> bool {
         self.undo_with_label(current).is_some()
     }
@@ -149,7 +154,6 @@ impl UndoHistory {
         Some(label)
     }
 
-    #[cfg(test)]
     pub fn redo(&mut self, current: &mut Topology) -> bool {
         self.redo_with_label(current).is_some()
     }
@@ -246,6 +250,7 @@ pub struct LabApp {
 
     // Simulation & timers
     pub sim_auto_play: bool,
+    pub sim_speed: f32,
     pub sim_step_accum: f32,
     pub commit_timer_accum: f32,
     pub last_commit_timer_tick: Option<Instant>,
@@ -271,6 +276,10 @@ pub struct LabApp {
     pub inspector_ap_ctrl: String,
     pub inspector_msg: Option<(String, bool)>,
     pub selected_trace_id: Option<u64>,
+    pub selected_inflight_frame: Option<InFlightPacket>,
+    pub inspector_filter: TraceFilterState,
+    pub inspector_show_decisions: bool,
+    pub inspector_selected_output_idx: usize,
     pub show_about: bool,
     pub show_lab_browser: bool,
     pub selected_lab_id: String,
@@ -298,6 +307,7 @@ impl LabApp {
             port_picker: None,
             pdu_source: None,
             sim_auto_play: false,
+            sim_speed: 1.0,
             sim_step_accum: 0.0,
             commit_timer_accum: 0.0,
             last_commit_timer_tick: None,
@@ -317,6 +327,10 @@ impl LabApp {
             inspector_ap_ctrl: String::new(),
             inspector_msg: None,
             selected_trace_id: None,
+            selected_inflight_frame: None,
+            inspector_filter: TraceFilterState::default(),
+            inspector_show_decisions: true,
+            inspector_selected_output_idx: 0,
             show_about: false,
             show_lab_browser: false,
             selected_lab_id: "jncia-vlan-svi".to_string(),
@@ -329,7 +343,6 @@ impl LabApp {
         app
     }
 
-    #[cfg(test)]
     pub fn push_undo_snapshot(&mut self) {
         self.push_undo_snapshot_labeled("Topology change");
     }
@@ -513,6 +526,8 @@ impl LabApp {
         self.sim_auto_play = false;
         self.sim_step_accum = 0.0;
         self.selected_trace_id = None;
+        self.selected_inflight_frame = None;
+        self.inspector_selected_output_idx = 0;
         self.lab_report = None;
         self.last_commit_timer_tick = None;
         self.commit_timer_accum = 0.0;
@@ -637,6 +652,8 @@ impl LabApp {
         self.commit_timer_accum = 0.0;
         self.last_commit_timer_tick = None;
         self.selected_trace_id = None;
+        self.selected_inflight_frame = None;
+        self.inspector_selected_output_idx = 0;
         self.inspector_dev_id = None;
         self.inspector_msg = None;
         self.lab_report = None;
@@ -1273,5 +1290,41 @@ mod tests {
         assert!(rb_set.contains("vlan.10"), "rollback 1 l3-interface not migrated: {rb_set}");
         assert!(rescue_set.contains("port-mode access"), "rescue not migrated: {rescue_set}");
         assert!(rescue_set.contains("vlan.10"), "rescue l3-interface not migrated: {rescue_set}");
+    }
+
+    #[test]
+    fn test_p0_23_open_pc_window_idle_frames_do_not_clone_or_spam_undo() {
+        let ctx = egui::Context::default();
+        let mut app = super::LabApp::new(None, &ctx);
+        crate::theme::apply_theme(&ctx, app.theme);
+        app.reset_topology("Test".into(), Topology::new(), "Test".into());
+        let pc1 = app.topology.add_device(DeviceKind::Pc, [200.0, 200.0]);
+        app.open_device_console(pc1);
+        assert_eq!(app.history.undo_stack.len(), 0);
+
+        for _ in 0..10 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let win = app.pc_windows.get_mut(&pc1).unwrap();
+                let out = crate::windows::pc::show_pc_window(
+                    ctx,
+                    pc1,
+                    win,
+                    &mut app.topology,
+                    &mut app.engine,
+                );
+                assert!(!out.snapshotted, "idle frame must not clone Topology");
+                assert!(!out.mutated);
+                assert!(out.undo_before.is_none());
+            });
+        }
+        assert_eq!(app.history.undo_stack.len(), 0);
+        assert!(!app.dirty);
     }
 }

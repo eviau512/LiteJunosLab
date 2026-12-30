@@ -189,6 +189,23 @@ fn snapshot_control_plane(topo: &Topology) -> Vec<DeviceControlFingerprint> {
 /// (`inet.3` transport LSP label attachment) converge cleanly.
 /// Must NEVER call `Topology::recompute_link_states` (no recursion).
 pub fn recompute_control_plane(topo: &mut Topology) {
+    let prev_stp: std::collections::BTreeMap<
+        DeviceId,
+        std::collections::BTreeMap<String, (types::StpRole, types::StpState)>,
+    > = topo
+        .devices
+        .iter()
+        .map(|(&id, dev)| {
+            (
+                id,
+                dev.stp_ports
+                    .iter()
+                    .map(|(k, v)| (k.clone(), (v.role, v.state)))
+                    .collect(),
+            )
+        })
+        .collect();
+
     for dev in topo.devices.values_mut() {
         dev.dynamic_routes.clear();
         dev.ospf_neighbors.clear();
@@ -202,6 +219,23 @@ pub fn recompute_control_plane(topo: &mut Topology) {
     // Layer-2 and first-hop redundancy pass
     stp_lag::recompute_lags(topo);
     stp_lag::recompute_stp(topo);
+    // IEEE 802.1w TCN: when STP/VSTP port roles or states change, flush dynamic MAC entries on switches
+    // so unicast traffic immediately re-learns the converged topology instead of blackholing.
+    let stp_changed = topo.devices.iter().any(|(&id, dev)| {
+        let cur: std::collections::BTreeMap<String, (types::StpRole, types::StpState)> = dev
+            .stp_ports
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.role, v.state)))
+            .collect();
+        prev_stp.get(&id).is_some_and(|old| !old.is_empty() && *old != cur)
+    });
+    if stp_changed {
+        for dev in topo.devices.values_mut() {
+            if dev.kind.supports_ethernet_switching() {
+                dev.mac_table.retain(|_, entry| !entry.dynamic);
+            }
+        }
+    }
     stp_lag::sync_lldp_tables(topo);
     mpls_vrf::recompute_vrrp(topo);
 

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::engine::{HttpProbeResult, PacketTraceRecord, SimEngine};
+use crate::engine::{HttpProbeResult, PacketTraceRecord, SimEngine, SimMode};
 use crate::host::state::{
     evaluate_ipv6_firewall, EmailMessage, FirewallAction, FirewallProto,
 };
@@ -10,12 +10,12 @@ use crate::model::{
     Device, DeviceId, DeviceKind, Ipv4Cidr, MacAddr, SwitchPortMode, Topology,
 };
 use crate::packet::{
-    DnsOp, DnsPacket, Dot1QTag, EthernetFrame, Ipv6Packet, L2Payload, L3Payload, ServiceProto,
-    ETHERTYPE_IPV6,
+    default_tcp_flags_for, DnsOp, DnsPacket, Dot1QTag, EthernetFrame, Ipv6Packet, L2Payload,
+    L3Payload, ServiceProto, TcpFlags, ETHERTYPE_IPV6,
 };
-use crate::protocols::firewall_policy::evaluate_junos_firewall_v6;
+use crate::protocols::firewall_policy::FirewallEvalResult;
 use crate::protocols::security::SecurityPolicyAction;
-use crate::protocols::types::{FirewallActionKind, FirewallMatchProto, RouteNextHopV6};
+use crate::protocols::types::{FirewallActionKind, RouteNextHopV6};
 
 #[derive(Debug, Clone)]
 pub enum BrowserFetchResult {
@@ -549,36 +549,25 @@ fn find_l2_peer_v6(
 #[allow(clippy::too_many_arguments)]
 fn eval_junos_v6_filter(
     topo: &mut Topology,
+    engine: &mut SimEngine,
     dev_id: DeviceId,
     filter_name: &str,
     src_ip: Ipv6Addr,
     dst_ip: Ipv6Addr,
-    proto: FirewallMatchProto,
-    src_port: u16,
-    dst_port: u16,
-) -> FirewallActionKind {
-    let filter_opt = topo.devices.get(&dev_id).and_then(|d| {
-        d.firewall_filters_v6
-            .get(filter_name)
-            .or_else(|| d.firewall_filters.get(filter_name).filter(|f| f.is_v6))
-            .cloned()
-    });
-    let Some(filter) = filter_opt else {
-        return FirewallActionKind::Accept;
-    };
-    if let Some(mdev) = topo.devices.get_mut(&dev_id) {
-        evaluate_junos_firewall_v6(
-            &filter,
-            &mut mdev.firewall_counters,
-            src_ip,
-            dst_ip,
-            proto,
-            Some(src_port),
-            Some(dst_port),
-        )
-    } else {
-        FirewallActionKind::Accept
-    }
+    payload: &L3Payload,
+    tcp_flags: Option<TcpFlags>,
+    pkt_bytes: u64,
+) -> FirewallEvalResult {
+    engine.eval_junos_v6_filter_for_host(
+        topo,
+        dev_id,
+        filter_name,
+        src_ip,
+        dst_ip,
+        payload,
+        tcp_flags,
+        pkt_bytes,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -592,17 +581,12 @@ fn push_v6_trace(
     vlan: Option<u16>,
     pkt: Ipv6Packet,
     decisions: Vec<String>,
+    outputs: Vec<(String, EthernetFrame)>,
     dropped_reason: Option<String>,
 ) {
     engine.tick += 1;
-    let next_id = engine.trace_log.last().map(|r| r.id + 1).unwrap_or(1);
-    let next_fid = engine
-        .trace_log
-        .iter()
-        .map(|r| r.frame_id)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let next_id = engine.alloc_trace_id();
+    let next_fid = engine.alloc_frame_id();
     let frame = EthernetFrame::new(
         next_fid,
         src_mac,
@@ -611,7 +595,7 @@ fn push_v6_trace(
         ETHERTYPE_IPV6,
         L2Payload::Ipv6(pkt),
     );
-    engine.trace_log.push(PacketTraceRecord {
+    engine.push_trace_record(PacketTraceRecord {
         id: next_id,
         tick: engine.tick,
         frame_id: next_fid,
@@ -620,7 +604,7 @@ fn push_v6_trace(
         ingress_if,
         inbound_frame: frame,
         decisions,
-        outputs: Vec::new(),
+        outputs,
         dropped_reason,
     });
 }
@@ -629,18 +613,15 @@ fn push_v6_trace(
 struct Ipv6L4Spec<'a> {
     next_header: u8,
     fw_proto: FirewallProto,
-    junos_proto: FirewallMatchProto,
     src_port: u16,
     dst_port: u16,
     host_inbound_svc: &'a str,
 }
 
 /// Probes an IPv6 L4 service (TCP 80/443 or UDP 53) hop-by-hop across L2/L3 links,
-/// evaluating real Junos `family inet6` filters, SRX IPv6 security policies, SRX
+/// evaluating real Junos `family inet6` filters (with full prefix-list, tcp-flags, policer,
+/// log/syslog, FBF, and packet-mode context), SRX IPv6 security policies, SRX
 /// `host-inbound-traffic`, and target PC IPv6 firewalls — WITHOUT emitting ICMPv6 probes.
-///
-/// Integrator glue note: when `SimEngine` gains native `probe_http_v6` / `run_dns_query_v6`
-/// methods in `engine.rs`, `query_dns_v6` and `browser_fetch` can delegate directly to them.
 fn probe_ipv6_l4(
     topo: &mut Topology,
     engine: &mut SimEngine,
@@ -661,6 +642,24 @@ fn probe_ipv6_l4(
         return Ok(src_dev);
     }
 
+    // Respect `SimMode::Simulation`: queue the initial real IPv6 L4 frame into SimEngine
+    // rather than bypassing Simulation Mode synchronously.
+    if engine.mode == SimMode::Simulation {
+        let sim_pkt = Ipv6Packet::new(
+            Ipv6Addr::UNSPECIFIED,
+            dst_ip6,
+            64,
+            spec.next_header,
+            req_payload,
+        );
+        engine.originate_ipv6_packet_for_host(topo, src_dev, sim_pkt)?;
+        return Err(format!(
+            "[Simulation Mode] Queued IPv6 {} probe to [{dst_ip6}]:{} — click 'Step Hop' or 'Play' in Packet Inspector to trace, or switch back to Realtime mode.",
+            spec.fw_proto.label(),
+            spec.dst_port
+        ));
+    }
+
     let first_route = {
         let sdev = topo
             .devices
@@ -677,6 +676,9 @@ fn probe_ipv6_l4(
         }
     };
     let src_ip6 = first_route.src_ip;
+    let req_tcp_flags = default_tcp_flags_for(spec.next_header, &req_payload);
+    let reply_tcp_flags = default_tcp_flags_for(spec.next_header, &reply_payload);
+    let probe_pkt_bytes: u64 = 104;
 
     let mut cur_dev_id = src_dev;
     let mut cur_route = first_route;
@@ -718,7 +720,7 @@ fn probe_ipv6_l4(
             payload: req_payload.clone(),
         };
 
-        let (next_name, is_local, in_filter_name, can_forward) = {
+        let (next_name, is_local, in_filter_name, can_forward, ingress_vrf) = {
             let ndev = topo
                 .devices
                 .get(&next_dev_id)
@@ -735,32 +737,40 @@ fn probe_ipv6_l4(
                     })
                 })
             });
+            let ivrf = ndev
+                .interfaces
+                .get(&in_if)
+                .and_then(|i| i.routing_instance.clone());
             (
                 ndev.name.clone(),
                 is_local,
                 in_filter,
                 ndev.kind.can_forward_ip(),
+                ivrf,
             )
         };
 
         let mut decisions = Vec::new();
+        let mut fbf_vrf: Option<String> = None;
+        let mut filter_packet_mode = false;
 
-        // 1. Ingress interface Junos `family inet6` filter
+        // 1. Ingress interface Junos `family inet6` filter (full context: prefix-lists, tcp-flags, policer, log, FBF, packet-mode)
         if let Some(fname) = in_filter_name {
-            let act = eval_junos_v6_filter(
+            let eval = eval_junos_v6_filter(
                 topo,
+                engine,
                 next_dev_id,
                 &fname,
                 src_ip6,
                 dst_ip6,
-                spec.junos_proto,
-                spec.src_port,
-                spec.dst_port,
+                &pkt.payload,
+                req_tcp_flags,
+                probe_pkt_bytes,
             );
-            if act != FirewallActionKind::Accept {
+            if eval.action != FirewallActionKind::Accept {
                 let msg = format!(
                     "Junos IPv6 firewall '{fname}' {:?} {} -> [{dst_ip6}]:{}",
-                    act, src_ip6, spec.dst_port
+                    eval.action, src_ip6, spec.dst_port
                 );
                 decisions.push(msg.clone());
                 push_v6_trace(
@@ -773,23 +783,37 @@ fn probe_ipv6_l4(
                     cur_route.egress_vlan,
                     pkt,
                     decisions,
+                    Vec::new(),
                     Some(msg.clone()),
                 );
                 return Err(msg);
+            }
+            if let Some(ri) = eval.routing_instance {
+                decisions.push(format!(
+                    "Junos IPv6 FBF filter '{fname}' redirected to routing-instance '{ri}'"
+                ));
+                fbf_vrf = Some(ri);
+            }
+            if eval.packet_mode {
+                decisions.push(format!(
+                    "Junos IPv6 firewall '{fname}' set packet-mode bypass"
+                ));
+                filter_packet_mode = true;
             }
             decisions.push(format!("Junos IPv6 ingress filter '{fname}' accepted"));
         }
 
         if is_local {
             // 2a. Destination SRX zone host-inbound-traffic (honoring 0-zone SRX Default Deny & inet6 packet-mode)
-            let host_inbound_ok = topo.devices.get(&next_dev_id).is_none_or(|d| {
-                crate::engine::is_explicit_packet_mode(d, true)
-                    || d.security.allows_host_inbound_service_for_kind(
-                        d.kind,
-                        &in_if,
-                        spec.host_inbound_svc,
-                    )
-            });
+            let host_inbound_ok = filter_packet_mode
+                || topo.devices.get(&next_dev_id).is_none_or(|d| {
+                    crate::engine::is_explicit_packet_mode(d, true)
+                        || d.security.allows_host_inbound_service_for_kind(
+                            d.kind,
+                            &in_if,
+                            spec.host_inbound_svc,
+                        )
+                });
             if !host_inbound_ok {
                 let msg = format!(
                     "Security zone host-inbound-traffic denied '{}' on {in_if} ({src_ip6} -> {dst_ip6})",
@@ -806,6 +830,7 @@ fn probe_ipv6_l4(
                     cur_route.egress_vlan,
                     pkt,
                     decisions,
+                    Vec::new(),
                     Some(msg.clone()),
                 );
                 return Err(msg);
@@ -823,20 +848,21 @@ fn probe_ipv6_l4(
                 })
             });
             if let Some(fname) = lo0_filter {
-                let act = eval_junos_v6_filter(
+                let eval = eval_junos_v6_filter(
                     topo,
+                    engine,
                     next_dev_id,
                     &fname,
                     src_ip6,
                     dst_ip6,
-                    spec.junos_proto,
-                    spec.src_port,
-                    spec.dst_port,
+                    &pkt.payload,
+                    req_tcp_flags,
+                    probe_pkt_bytes,
                 );
-                if act != FirewallActionKind::Accept {
+                if eval.action != FirewallActionKind::Accept {
                     let msg = format!(
                         "Junos lo0 IPv6 firewall '{fname}' {:?} {src_ip6} -> [{dst_ip6}]:{}",
-                        act, spec.dst_port
+                        eval.action, spec.dst_port
                     );
                     decisions.push(msg.clone());
                     push_v6_trace(
@@ -849,6 +875,7 @@ fn probe_ipv6_l4(
                         cur_route.egress_vlan,
                         pkt,
                         decisions,
+                        Vec::new(),
                         Some(msg.clone()),
                     );
                     return Err(msg);
@@ -881,6 +908,7 @@ fn probe_ipv6_l4(
                             cur_route.egress_vlan,
                             pkt,
                             decisions,
+                            Vec::new(),
                             Some(msg.clone()),
                         );
                         return Err(msg);
@@ -903,6 +931,7 @@ fn probe_ipv6_l4(
                 cur_route.egress_vlan,
                 pkt,
                 decisions,
+                Vec::new(),
                 None,
             );
             reached_target = Some(next_dev_id);
@@ -923,6 +952,7 @@ fn probe_ipv6_l4(
                 cur_route.egress_vlan,
                 pkt,
                 decisions,
+                Vec::new(),
                 Some(msg.clone()),
             );
             return Err(msg);
@@ -940,18 +970,39 @@ fn probe_ipv6_l4(
                 cur_route.egress_vlan,
                 pkt,
                 decisions,
+                Vec::new(),
                 Some(msg.clone()),
             );
             return Err(msg);
         }
         hop_limit -= 1;
 
+        let lookup_vrf = match fbf_vrf.as_deref() {
+            Some("master" | "default" | "inet6.0") => None,
+            Some(ri) => Some(ri),
+            None => ingress_vrf.as_deref(),
+        };
         let next_route = {
             let ndev = topo
                 .devices
                 .get(&next_dev_id)
                 .ok_or_else(|| "Transit device missing".to_string())?;
-            match resolve_v6_route_for_probe(ndev, dst_ip6) {
+            let resolved = if lookup_vrf.is_some() {
+                match SimEngine::resolve_v6_route_for_host_in_vrf(ndev, lookup_vrf, dst_ip6) {
+                    Some(Ok(r)) => Some(V6RouteResolution::Forward(V6RouteMatch {
+                        egress_if: r.egress_if,
+                        next_hop_ip: r.next_hop_ip,
+                        egress_vlan: r.egress_vlan,
+                        src_ip: r.src_ip,
+                    })),
+                    Some(Err("discard")) => Some(V6RouteResolution::Discard),
+                    Some(Err(_)) => Some(V6RouteResolution::Reject),
+                    None => None,
+                }
+            } else {
+                resolve_v6_route_for_probe(ndev, dst_ip6)
+            };
+            match resolved {
                 Some(V6RouteResolution::Forward(r)) => r,
                 Some(V6RouteResolution::Discard | V6RouteResolution::Reject) => {
                     let msg = format!("IPv6 static discard/reject route matched on {next_name}");
@@ -966,6 +1017,7 @@ fn probe_ipv6_l4(
                         cur_route.egress_vlan,
                         pkt,
                         decisions,
+                        Vec::new(),
                         Some(msg.clone()),
                     );
                     return Err(msg);
@@ -983,6 +1035,7 @@ fn probe_ipv6_l4(
                         cur_route.egress_vlan,
                         pkt,
                         decisions,
+                        Vec::new(),
                         Some(msg.clone()),
                     );
                     return Err(msg);
@@ -990,11 +1043,11 @@ fn probe_ipv6_l4(
             }
         };
 
-        // 4. Transit SRX IPv6 security policy check (real L4 proto + ports, 0-zone SRX Default Deny, inet6 packet-mode)
+        // 4. Transit SRX IPv6 security policy check (real L4 proto + ports, 0-zone SRX Default Deny, inet6/filter packet-mode)
         let (enforce_srx, has_policies, in_zone, out_zone, default_permit) = {
             let ndev = &topo.devices[&next_dev_id];
-            let enforce = (ndev.kind == DeviceKind::Srx
-                || ndev.security.has_security_enforcement())
+            let enforce = !filter_packet_mode
+                && (ndev.kind == DeviceKind::Srx || ndev.security.has_security_enforcement())
                 && !crate::engine::is_explicit_packet_mode(ndev, true);
             let iz = ndev
                 .security
@@ -1033,6 +1086,7 @@ fn probe_ipv6_l4(
                         cur_route.egress_vlan,
                         pkt,
                         decisions,
+                        Vec::new(),
                         Some(msg.clone()),
                     );
                     return Err(msg);
@@ -1094,6 +1148,7 @@ fn probe_ipv6_l4(
                     cur_route.egress_vlan,
                     pkt,
                     decisions,
+                    Vec::new(),
                     Some(msg.clone()),
                 );
                 return Err(msg);
@@ -1128,20 +1183,21 @@ fn probe_ipv6_l4(
             })
         });
         if let Some(fname) = out_filter_name {
-            let act = eval_junos_v6_filter(
+            let eval = eval_junos_v6_filter(
                 topo,
+                engine,
                 next_dev_id,
                 &fname,
                 src_ip6,
                 dst_ip6,
-                spec.junos_proto,
-                spec.src_port,
-                spec.dst_port,
+                &pkt.payload,
+                req_tcp_flags,
+                probe_pkt_bytes,
             );
-            if act != FirewallActionKind::Accept {
+            if eval.action != FirewallActionKind::Accept {
                 let msg = format!(
                     "Junos IPv6 egress firewall '{fname}' {:?} {src_ip6} -> [{dst_ip6}]:{}",
-                    act, spec.dst_port
+                    eval.action, spec.dst_port
                 );
                 decisions.push(msg.clone());
                 push_v6_trace(
@@ -1154,6 +1210,7 @@ fn probe_ipv6_l4(
                     cur_route.egress_vlan,
                     pkt,
                     decisions,
+                    Vec::new(),
                     Some(msg.clone()),
                 );
                 return Err(msg);
@@ -1161,6 +1218,40 @@ fn probe_ipv6_l4(
             decisions.push(format!("Junos IPv6 egress filter '{fname}' accepted"));
         }
 
+        let out_src_mac = topo
+            .devices
+            .get(&next_dev_id)
+            .and_then(|d| {
+                d.interfaces
+                    .get(&next_route.egress_if)
+                    .or_else(|| d.interfaces.get(physical_base_if(&next_route.egress_if)))
+                    .map(|i| i.mac)
+            })
+            .unwrap_or(MacAddr::ZERO);
+        let out_dst_mac = find_l2_peer_v6(
+            topo,
+            next_dev_id,
+            &next_route.egress_if,
+            next_route.egress_vlan,
+            next_route.next_hop_ip,
+        )
+        .map(|(_, _, m)| m)
+        .unwrap_or(MacAddr::BROADCAST);
+        let out_pkt = Ipv6Packet {
+            src_ip: src_ip6,
+            dst_ip: dst_ip6,
+            hop_limit,
+            next_header: spec.next_header,
+            payload: req_payload.clone(),
+        };
+        let out_frame = EthernetFrame::new(
+            engine.alloc_frame_id(),
+            out_src_mac,
+            out_dst_mac,
+            next_route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+            ETHERTYPE_IPV6,
+            L2Payload::Ipv6(out_pkt),
+        );
         decisions.push(format!(
             "Forwarded IPv6 {} via {} toward {}",
             spec.fw_proto.label(),
@@ -1177,6 +1268,7 @@ fn probe_ipv6_l4(
             cur_route.egress_vlan,
             pkt,
             decisions,
+            vec![(next_route.egress_if.clone(), out_frame)],
             None,
         );
 
@@ -1210,6 +1302,7 @@ fn probe_ipv6_l4(
             }
         }
     };
+    let mut ret_hop_limit = 64u8;
     let mut ret_reached = false;
     for _hop in 0..32 {
         let r_src_mac = topo
@@ -1234,7 +1327,7 @@ fn probe_ipv6_l4(
         let rep_pkt = Ipv6Packet {
             src_ip: dst_ip6,
             dst_ip: src_ip6,
-            hop_limit: 64,
+            hop_limit: ret_hop_limit,
             next_header: spec.next_header,
             payload: reply_payload.clone(),
         };
@@ -1259,12 +1352,15 @@ fn probe_ipv6_l4(
                     spec.fw_proto.label(),
                     spec.dst_port
                 )],
+                Vec::new(),
                 None,
             );
             ret_reached = true;
             break;
         }
-        // Check return ingress filter on transit routers
+        // Check return ingress filter on transit routers (full context)
+        let mut ret_decisions = Vec::new();
+        let mut ret_fbf_vrf: Option<String> = None;
         let ret_in_filter = topo.devices.get(&next_dev_id).and_then(|d| {
             d.interfaces.get(&in_if).and_then(|i| {
                 i.filter_input_v6.clone().or_else(|| {
@@ -1276,18 +1372,20 @@ fn probe_ipv6_l4(
             })
         });
         if let Some(fname) = ret_in_filter {
-            let act = eval_junos_v6_filter(
+            let eval = eval_junos_v6_filter(
                 topo,
+                engine,
                 next_dev_id,
                 &fname,
                 dst_ip6,
                 src_ip6,
-                spec.junos_proto,
-                spec.dst_port,
-                spec.src_port,
+                &rep_pkt.payload,
+                reply_tcp_flags,
+                probe_pkt_bytes,
             );
-            if act != FirewallActionKind::Accept {
+            if eval.action != FirewallActionKind::Accept {
                 let msg = format!("Return traffic blocked by Junos IPv6 firewall '{fname}'");
+                ret_decisions.push(msg.clone());
                 push_v6_trace(
                     engine,
                     next_dev_id,
@@ -1297,25 +1395,111 @@ fn probe_ipv6_l4(
                     dst_mac,
                     ret_route.egress_vlan,
                     rep_pkt,
-                    vec![msg.clone()],
+                    ret_decisions,
+                    Vec::new(),
                     Some(msg.clone()),
                 );
                 return Err(msg);
             }
+            if let Some(ri) = eval.routing_instance {
+                ret_fbf_vrf = Some(ri);
+            }
+            ret_decisions.push(format!("Junos IPv6 return ingress filter '{fname}' accepted"));
         }
-        let Some(ndev) = topo.devices.get(&next_dev_id) else {
+        if ret_hop_limit <= 1 {
+            break;
+        }
+        ret_hop_limit -= 1;
+        let next_ret = {
+            let Some(ndev) = topo.devices.get(&next_dev_id) else {
+                break;
+            };
+            if !ndev.kind.can_forward_ip() {
+                break;
+            }
+            let r_vrf = match ret_fbf_vrf.as_deref() {
+                Some("master" | "default" | "inet6.0") => None,
+                Some(ri) => Some(ri),
+                None => ndev
+                    .interfaces
+                    .get(&in_if)
+                    .and_then(|i| i.routing_instance.as_deref()),
+            };
+            if r_vrf.is_some() {
+                match SimEngine::resolve_v6_route_for_host_in_vrf(ndev, r_vrf, src_ip6) {
+                    Some(Ok(r)) => Some(V6RouteMatch {
+                        egress_if: r.egress_if,
+                        next_hop_ip: r.next_hop_ip,
+                        egress_vlan: r.egress_vlan,
+                        src_ip: r.src_ip,
+                    }),
+                    _ => None,
+                }
+            } else {
+                match resolve_v6_route_for_probe(ndev, src_ip6) {
+                    Some(V6RouteResolution::Forward(r)) => Some(r),
+                    _ => None,
+                }
+            }
+        };
+        let Some(r) = next_ret else {
             break;
         };
-        if !ndev.kind.can_forward_ip() {
-            break;
-        }
-        match resolve_v6_route_for_probe(ndev, src_ip6) {
-            Some(V6RouteResolution::Forward(r)) => {
-                ret_dev_id = next_dev_id;
-                ret_route = r;
-            }
-            _ => break,
-        }
+        let r_out_src_mac = topo
+            .devices
+            .get(&next_dev_id)
+            .and_then(|d| {
+                d.interfaces
+                    .get(&r.egress_if)
+                    .or_else(|| d.interfaces.get(physical_base_if(&r.egress_if)))
+                    .map(|i| i.mac)
+            })
+            .unwrap_or(MacAddr::ZERO);
+        let r_out_dst_mac = find_l2_peer_v6(
+            topo,
+            next_dev_id,
+            &r.egress_if,
+            r.egress_vlan,
+            r.next_hop_ip,
+        )
+        .map(|(_, _, m)| m)
+        .unwrap_or(MacAddr::BROADCAST);
+        let r_out_pkt = Ipv6Packet {
+            src_ip: dst_ip6,
+            dst_ip: src_ip6,
+            hop_limit: ret_hop_limit,
+            next_header: spec.next_header,
+            payload: reply_payload.clone(),
+        };
+        let r_out_frame = EthernetFrame::new(
+            engine.alloc_frame_id(),
+            r_out_src_mac,
+            r_out_dst_mac,
+            r.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+            ETHERTYPE_IPV6,
+            L2Payload::Ipv6(r_out_pkt),
+        );
+        ret_decisions.push(format!(
+            "Forwarded IPv6 {} reply via {} toward {}",
+            spec.fw_proto.label(),
+            r.egress_if,
+            r.next_hop_ip
+        ));
+        push_v6_trace(
+            engine,
+            next_dev_id,
+            next_name,
+            in_if,
+            r_src_mac,
+            dst_mac,
+            ret_route.egress_vlan,
+            rep_pkt,
+            ret_decisions,
+            vec![(r.egress_if.clone(), r_out_frame)],
+            None,
+        );
+        ret_dev_id = next_dev_id;
+        ret_route = r;
     }
 
     if !ret_reached {
@@ -1346,7 +1530,6 @@ pub(crate) fn query_dns_v6(
         Ipv6L4Spec {
             next_header: 17,
             fw_proto: FirewallProto::Udp,
-            junos_proto: FirewallMatchProto::Udp,
             src_port: 53053,
             dst_port: 53,
             host_inbound_svc: "dns",
@@ -1519,7 +1702,6 @@ fn fetch_http_over_ipv6(
         Ipv6L4Spec {
             next_header: 6,
             fw_proto: FirewallProto::Tcp,
-            junos_proto: FirewallMatchProto::Tcp,
             src_port: 54321,
             dst_port: port,
             host_inbound_svc: svc_name,

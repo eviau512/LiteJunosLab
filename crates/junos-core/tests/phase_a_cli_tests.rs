@@ -994,10 +994,17 @@ fn test_phase_c_jncia_cli_commands_and_pipes() {
     let mon_ls = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "monitor list");
     assert!(!mon_ls.is_error && mon_ls.text.contains("messages"), "{}", mon_ls.text);
 
-    // `set cli timestamp on` & `set cli screen-length 3` vs `| no-more`
+    // `set cli timestamp on` emits real wall-clock UTC timestamp (not hardcoded 2026-12-04 00:00:00 UTC)
     assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set cli timestamp on").is_error);
     let ts_out = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "show version");
-    assert!(ts_out.text.starts_with("2026-12-04 00:00:00 UTC\n"), "{}", ts_out.text);
+    let first_line = ts_out.text.lines().next().unwrap_or("");
+    assert!(
+        first_line.ends_with(" UTC")
+            && first_line.len() == "YYYY-MM-DD HH:MM:SS UTC".len()
+            && first_line != "2026-12-04 00:00:00 UTC",
+        "expected real wall-clock UTC timestamp line, got: {}",
+        ts_out.text
+    );
     assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set cli timestamp off").is_error);
 
     assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "set cli screen-length 3").is_error);
@@ -1792,5 +1799,942 @@ fn test_r2_phase_c_top_restore_interactive_pager_and_ldp_isis_lacp_show() {
     assert!(
         lacp_up.contains("Collecting distributing"),
         "active-passive LACP must report Collecting distributing:\n{lacp_up}"
+    );
+}
+
+// =========================================================================
+// 17. Round 3 — P0/P1 Prefix Expansion Regression Guard (cli_help.rs)
+// =========================================================================
+
+#[test]
+fn test_r3_p0_prefix_expansion_never_rewrites_short_user_names() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let sw = topo.add_device(DeviceKind::L3Switch, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+
+    // 1. Existing VLAN `sales` (id 10): `set vlans s vlan-id 20` MUST create distinct VLAN `s`
+    //    and leave `sales` untouched at id 10! And `vlan members a` MUST stay `a` (NOT `all`)!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw,
+        &[
+            "set vlans sales vlan-id 10",
+            "set vlans a vlan-id 30",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw,
+        &[
+            "set vlans s vlan-id 20",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode access",
+            "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members a",
+            // Genuine schema keyword abbreviations still expand cleanly
+            "set int ge-0/0/1 desc UPLINK-ABBREV",
+        ],
+    );
+    let sw_dev = &topo.devices[&sw];
+    assert_eq!(
+        sw_dev.vlans.get(&10).map(|v| v.name.as_str()),
+        Some("sales"),
+        "existing VLAN 'sales' at id 10 must remain untouched: {:?}",
+        sw_dev.vlans
+    );
+    assert_eq!(
+        sw_dev.vlans.get(&20).map(|v| v.name.as_str()),
+        Some("s"),
+        "short VLAN name 's' must be created distinctly at id 20: {:?}",
+        sw_dev.vlans
+    );
+    let (_, cfg_set) = op(&mut topo, &mut engine, sw, "show configuration | display set");
+    assert!(
+        cfg_set.contains("set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members a"),
+        "vlan members 'a' must NOT be rewritten to 'all':\n{cfg_set}"
+    );
+    assert!(
+        !cfg_set.contains("vlan members all"),
+        "must not silently rewrite 'a' to 'all':\n{cfg_set}"
+    );
+    assert!(
+        cfg_set.contains("set interfaces ge-0/0/1 description UPLINK-ABBREV"),
+        "genuine keyword abbreviation 'int ... desc' must still expand:\n{cfg_set}"
+    );
+
+    // 2. SRX: short application/address/address-set names MUST NOT rewrite to `any` or existing entities!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
+            "set security address-book global address a 10.0.0.10/32",
+            "set security address-book global address-set servers address a",
+            "set security address-book global address-set s address a",
+            "set applications application a protocol tcp destination-port 8080",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0",
+            "set security policies from-zone trust to-zone untrust policy p1 match source-address a destination-address any application a",
+            "set security policies from-zone trust to-zone untrust policy p1 then permit",
+            // Genuine abbreviated OSPF path still expands cleanly
+            "set prot os ar 0 int ge-0/0/0.0",
+        ],
+    );
+    let (_, srx_set) = op(&mut topo, &mut engine, srx, "show configuration | display set");
+    assert!(
+        srx_set.contains("policy p1 match application a"),
+        "short application 'a' must stay 'a' (NOT 'any'):\n{srx_set}"
+    );
+    assert!(
+        srx_set.contains("policy p1 match source-address a"),
+        "short source-address 'a' must stay 'a' (NOT 'any'):\n{srx_set}"
+    );
+    assert!(
+        srx_set.contains("address-set s address a") && srx_set.contains("address-set servers address a"),
+        "short address-set 's' must stay distinct from 'servers':\n{srx_set}"
+    );
+    assert!(
+        srx_set.contains("set protocols ospf area 0 interface ge-0/0/0.0"),
+        "genuine abbreviated 'prot os ar 0 int' must still expand:\n{srx_set}"
+    );
+}
+
+// =========================================================================
+// 18. Round 3 — live_14b Schema Gaps, Stage 2 SRX Schema & ConfigTree Polish
+// =========================================================================
+
+#[test]
+fn test_r3_live14b_schema_and_config_tree_polish() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let sw = topo.add_device(DeviceKind::L3Switch, [0.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [200.0, 0.0]);
+
+    // 1. PoE maximum-power / priority / telemetries + irb unit apply-groups skip
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw,
+        &[
+            "set groups IRB-DESC interfaces irb unit <*> description GROUP-SVI",
+            "set vlans V10 vlan-id 10 l3-interface irb.10",
+            "set interfaces irb unit apply-groups IRB-DESC",
+            "set interfaces irb unit 10 family inet address 10.10.10.1/24",
+            "set poe interface ge-0/0/0 maximum-power 30.0",
+            "set poe interface ge-0/0/0 priority high",
+            "set poe interface ge-0/0/0 telemetries",
+        ],
+    );
+    assert!(
+        !topo.devices[&sw].interfaces.contains_key("irb.apply-groups"),
+        "irb unit parser must skip apply-groups metadata key: {:?}",
+        topo.devices[&sw].interfaces.keys().collect::<Vec<_>>()
+    );
+    assert!(topo.devices[&sw].interfaces.contains_key("irb.10"));
+
+    // 2. Single-line compound OSPF stub in BOTH orders + render_omit inactive + display json @inactive
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/24",
+            "set interfaces ge-0/0/2 description SECRET-INACTIVE-DESC",
+            "set protocols ospf area 1 stub no-summaries default-metric 5",
+            "set protocols ospf area 1 interface ge-0/0/0.0",
+            "set protocols ospf area 2 stub default-metric 7 no-summaries",
+            "set protocols ospf area 2 interface ge-0/0/1.0",
+            "deactivate interfaces ge-0/0/2",
+        ],
+    );
+    let (_, r1_set) = op(&mut topo, &mut engine, r1, "show configuration | display set");
+    assert!(
+        r1_set.contains("set protocols ospf area 1 stub no-summaries")
+            && r1_set.contains("set protocols ospf area 1 stub default-metric 5")
+            && r1_set.contains("set protocols ospf area 2 stub no-summaries")
+            && r1_set.contains("set protocols ospf area 2 stub default-metric 7"),
+        "both orders of compound ospf stub must split cleanly:\n{r1_set}"
+    );
+    let (_, r1_omit) = op(&mut topo, &mut engine, r1, "show configuration | display omit");
+    assert!(
+        r1_omit.contains("inactive: ge-0/0/2 { /* OMITTED */ }")
+            && !r1_omit.contains("SECRET-INACTIVE-DESC"),
+        "display omit must omit inactive: subtree body:\n{r1_omit}"
+    );
+    let (_, r1_json) = op(&mut topo, &mut engine, r1, "show configuration | display json");
+    assert!(
+        r1_json.contains("\"@inactive\": true") && r1_json.contains("\"ge-0/0/2\""),
+        "display json must preserve container @inactive:\n{r1_json}"
+    );
+
+    // 3. Stage 2 SRX schema: alg, functional-zone management, junos-host, permit tunnel, range/wildcard address-book
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/30",
+            "set interfaces ge-0/0/7 unit 0 family inet address 192.168.100.1/24",
+            "set security alg ftp disable",
+            "set security zones functional-zone management interfaces ge-0/0/7.0 host-inbound-traffic system-services ssh",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0",
+            "set security address-book global address RNG1 range-address 10.1.0.10 to 10.1.0.20",
+            "set security address-book global address WC1 wildcard-address 10.1.0.0/255.255.0.255",
+            "set security policies from-zone trust to-zone junos-host policy P-HOST match source-address any destination-address any application junos-ssh",
+            "set security policies from-zone trust to-zone junos-host policy P-HOST then permit",
+            "set security policies from-zone trust to-zone untrust policy P-VPN-OUT match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone untrust policy P-VPN-OUT then permit tunnel ipsec-vpn VPN1 pair-policy P-VPN-IN",
+        ],
+    );
+    let (_, srx_set) = op(&mut topo, &mut engine, srx, "show configuration | display set");
+    assert!(srx_set.contains("set security alg ftp disable"), "{srx_set}");
+    assert!(
+        srx_set.contains("set security zones functional-zone management interfaces ge-0/0/7.0"),
+        "{srx_set}"
+    );
+    assert!(
+        srx_set.contains("to-zone junos-host policy P-HOST"),
+        "{srx_set}"
+    );
+    assert!(
+        srx_set.contains("then permit tunnel ipsec-vpn VPN1")
+            && srx_set.contains("then permit tunnel pair-policy P-VPN-IN"),
+        "{srx_set}"
+    );
+    assert!(
+        srx_set.contains("range-address 10.1.0.10 to 10.1.0.20")
+            && srx_set.contains("wildcard-address 10.1.0.0/255.255.0.255"),
+        "{srx_set}"
+    );
+}
+
+// =========================================================================
+// 19. Round 3 — Restrict [edit security] to SRX & Stop Router SRX300 Masquerade
+// =========================================================================
+
+#[test]
+fn test_r3_restrict_security_to_srx_only_and_stop_router_masquerade() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let rtr = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let l2 = topo.add_device(DeviceKind::L2Switch, [100.0, 0.0]);
+    let l3 = topo.add_device(DeviceKind::L3Switch, [200.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [300.0, 0.0]);
+
+    for (label, dev_id) in [("Router", rtr), ("L2Switch", l2), ("L3Switch", l3)] {
+        let mut sess = CliSession::default();
+        assert!(!execute_cli_line(&mut topo, &mut engine, dev_id, &mut sess, "configure").is_error);
+        let edit_err = execute_cli_line(&mut topo, &mut engine, dev_id, &mut sess, "edit security");
+        assert!(
+            edit_err.is_error,
+            "{label} must reject 'edit security': {}",
+            edit_err.text
+        );
+        let _ = execute_cli_line(
+            &mut topo,
+            &mut engine,
+            dev_id,
+            &mut sess,
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+        );
+        let commit_err = execute_cli_line(&mut topo, &mut engine, dev_id, &mut sess, "commit");
+        assert!(
+            commit_err.is_error && commit_err.text.contains("not supported"),
+            "{label} must reject committing [edit security]: {}",
+            commit_err.text
+        );
+        let _ = execute_cli_line(&mut topo, &mut engine, dev_id, &mut sess, "rollback 0");
+        let _ = execute_cli_line(&mut topo, &mut engine, dev_id, &mut sess, "exit");
+
+        assert!(op(&mut topo, &mut engine, dev_id, "show security zones").0, "{label} must reject show security");
+        assert!(op(&mut topo, &mut engine, dev_id, "clear security flow session").0, "{label} must reject clear security");
+        assert!(op(&mut topo, &mut engine, dev_id, "request security ike re-initiate").0, "{label} must reject request security");
+    }
+
+    // Router never masquerades as SRX300 in show version / hardware
+    let (_, rtr_ver) = op(&mut topo, &mut engine, rtr, "show version");
+    assert!(
+        rtr_ver.contains("vMX-Lite") && !rtr_ver.contains("SRX300"),
+        "Router must never masquerade as SRX300:\n{rtr_ver}"
+    );
+    // SRX allows [edit security] and reports SRX300
+    let (_, srx_ver) = op(&mut topo, &mut engine, srx, "show version");
+    assert!(srx_ver.contains("SRX300"), "{srx_ver}");
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &["set security zones security-zone trust interfaces ge-0/0/0.0"],
+    );
+    assert!(!op(&mut topo, &mut engine, srx, "show security zones").0);
+}
+
+// =========================================================================
+// 20. Round 3 — Fixed show Outputs: flow status, mpls lsp, ipsec sa, nat, firewall log
+// =========================================================================
+
+#[test]
+fn test_r3_show_security_flow_nat_ipsec_firewall_log_and_mpls_lsp() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+
+    // A. `show security flow status` & `show security policies` on 0-zone & explicit packet-mode SRX
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let (_, fs0) = op(&mut topo, &mut engine, srx, "show security flow status");
+    assert!(
+        fs0.contains("Inet forwarding mode: Flow based")
+            && fs0.contains("Inet6 forwarding mode: Flow based"),
+        "0-zone SRX must report Flow based for both Inet and Inet6:\n{fs0}"
+    );
+    let (_, sp0) = op(&mut topo, &mut engine, srx, "show security policies");
+    assert!(
+        sp0.contains("Flow based") && !sp0.contains("packet-mode"),
+        "0-zone SRX show security policies must not claim packet-mode:\n{sp0}"
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &["set security forwarding-options family inet mode packet-based"],
+    );
+    let (_, fs_v4pkt) = op(&mut topo, &mut engine, srx, "show security flow status");
+    assert!(
+        fs_v4pkt.contains("Inet forwarding mode: Packet based")
+            && fs_v4pkt.contains("Inet6 forwarding mode: Flow based"),
+        "explicit inet packet-based must report Packet based for Inet and Flow based for Inet6:\n{fs_v4pkt}"
+    );
+
+    // B. `show mpls lsp` NEVER fakes Up when no active RSVP-TE LSP exists
+    let r1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set routing-options router-id 10.255.0.1",
+            "set protocols mpls label-switched-path R1-TO-R2 to 10.255.0.2",
+        ],
+    );
+    let (_, mpls_lsp) = op(&mut topo, &mut engine, r1, "show mpls lsp");
+    assert!(
+        mpls_lsp.contains("Dn")
+            && mpls_lsp.contains("0 Up, 1 Down")
+            && !mpls_lsp.contains("Up        R1-TO-R2"),
+        "show mpls lsp must show Dn and 0 Up, 1 Down without RSVP signaling:\n{mpls_lsp}"
+    );
+
+    // C. `show security ipsec security-associations`: real proposal-set algorithms & deterministic FNV-1a SPI
+    let srx_a = topo.add_device(DeviceKind::Srx, [200.0, 0.0]);
+    let srx_b = topo.add_device(DeviceKind::Srx, [300.0, 0.0]);
+    let _ = topo.connect(srx_a, "ge-0/0/0", srx_b, "ge-0/0/0");
+    for (dev_id, my_ip, peer_ip, vpn_name) in [
+        (srx_a, "203.0.113.1/30", "203.0.113.2", "VPN-STD"),
+        (srx_b, "203.0.113.2/30", "203.0.113.1", "VPN-STD"),
+    ] {
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            dev_id,
+            &[
+                &format!("set interfaces ge-0/0/0 unit 0 family inet address {my_ip}"),
+                "set interfaces st0 unit 0 family inet address 169.254.1.1/30",
+                "set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services ike",
+                "set security zones security-zone vpn interfaces st0.0",
+                "set security ike policy P1-POL mode main",
+                "set security ike policy P1-POL proposal-set standard",
+                "set security ike policy P1-POL pre-shared-key ascii-text secret",
+                "set security ike gateway GW1 ike-policy P1-POL",
+                &format!("set security ike gateway GW1 address {peer_ip}"),
+                "set security ike gateway GW1 external-interface ge-0/0/0.0",
+                "set security ipsec policy P2-POL proposal-set standard",
+                &format!("set security ipsec vpn {vpn_name} bind-interface st0.0"),
+                &format!("set security ipsec vpn {vpn_name} ike gateway GW1"),
+                &format!("set security ipsec vpn {vpn_name} ike ipsec-policy P2-POL"),
+            ],
+        );
+    }
+    let (_, sa_out) = op(
+        &mut topo,
+        &mut engine,
+        srx_a,
+        "show security ipsec security-associations",
+    );
+    // Compute expected FNV-1a SPI for "VPN-STD"
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in b"VPN-STD" {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let exp_out_spi = format!("0x{:08x}", 0x8000_0000 | (h & 0x7fff_ffff));
+    let exp_in_spi = format!("0x{:08x}", 0x4000_0000 | (h & 0x3fff_ffff));
+    assert!(
+        sa_out.contains("ESP:aes-256/sha256")
+            && !sa_out.contains("ESP:aes-128/sha256")
+            && sa_out.contains(&exp_out_spi)
+            && sa_out.contains(&exp_in_spi),
+        "IPsec SA must show negotiated standard aes-256/sha256 and deterministic FNV-1a out/in SPIs:\n{sa_out}"
+    );
+
+    // D. `show security nat` pool usage + `show firewall log` real entries
+    let pc_in = topo.add_device(DeviceKind::Pc, [0.0, 200.0]);
+    let srx_nat = topo.add_device(DeviceKind::Srx, [100.0, 200.0]);
+    let pc_out = topo.add_device(DeviceKind::Pc, [200.0, 200.0]);
+    let _ = topo.connect(pc_in, "eth0", srx_nat, "ge-0/0/0");
+    let _ = topo.connect(srx_nat, "ge-0/0/1", pc_out, "eth0");
+    if let Some(h) = topo.devices.get_mut(&pc_in).and_then(|d| d.host.as_mut()) {
+        h.eth0_ip = "10.0.1.10/24".parse().ok();
+        h.gateway = "10.0.1.1".parse().ok();
+    }
+    junos_core::HostState::apply_to_device_interfaces(topo.devices.get_mut(&pc_in).unwrap());
+    if let Some(h) = topo.devices.get_mut(&pc_out).and_then(|d| d.host.as_mut()) {
+        h.eth0_ip = "203.0.113.50/24".parse().ok();
+        h.gateway = "203.0.113.1".parse().ok();
+    }
+    junos_core::HostState::apply_to_device_interfaces(topo.devices.get_mut(&pc_out).unwrap());
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_nat,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+            "set interfaces ge-0/0/0 unit 0 family inet filter input LOG-IN",
+            "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
+            "set firewall family inet filter LOG-IN term t1 then log",
+            "set firewall family inet filter LOG-IN term t1 then accept",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0",
+            "set security policies from-zone trust to-zone untrust policy allow-all match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone untrust policy allow-all then permit",
+            // Range pool: 203.0.113.200/32 to 203.0.113.205/32 + explicit proxy-arp for pool IPs
+            "set security nat proxy-arp interface ge-0/0/1.0 address 203.0.113.200/32 to 203.0.113.205/32",
+            "set security nat source pool RANGE-POOL address 203.0.113.200/32 to 203.0.113.205/32",
+            "set security nat source rule-set rs1 from zone trust",
+            "set security nat source rule-set rs1 to zone untrust",
+            "set security nat source rule-set rs1 rule r1 match source-address 10.0.1.0/24",
+            "set security nat source rule-set rs1 rule r1 then source-nat pool RANGE-POOL",
+        ],
+    );
+    let ping_res = engine.run_ping(&mut topo, pc_in, "203.0.113.50".parse().unwrap(), 1);
+    assert_eq!(ping_res.received, 1, "NAT ping must succeed: {:?}", ping_res.lines);
+
+    let (_, ru) = op(
+        &mut topo,
+        &mut engine,
+        srx_nat,
+        "show security nat resource-usage source-pool RANGE-POOL",
+    );
+    assert!(
+        ru.contains("Active NAT sessions: 1") && ru.contains("203.0.113.200/32 to 203.0.113.205"),
+        "source-pool resource-usage must report 1 active session in range pool:\n{ru}"
+    );
+    let (_, sum) = op(&mut topo, &mut engine, srx_nat, "show security nat source summary");
+    assert!(
+        sum.contains("Total port number usage for port translation pool: 1"),
+        "source summary must report non-zero pool usage:\n{sum}"
+    );
+    let (_, if_ports) = op(
+        &mut topo,
+        &mut engine,
+        srx_nat,
+        "show security nat interface-nat-ports",
+    );
+    assert!(
+        if_ports.contains("Active translated sessions: 0"),
+        "pool-translated session must NOT be miscounted as interface PAT:\n{if_ports}"
+    );
+    let (_, fw_log) = op(&mut topo, &mut engine, srx_nat, "show firewall log");
+    assert!(
+        fw_log.contains("LOG-IN") && fw_log.contains("10.0.1.10"),
+        "show firewall log must display real logged filter entries:\n{fw_log}"
+    );
+}
+
+// =========================================================================
+// 21. Round 3 — Fixed show Outputs: arp/ndp multi-VRF, ospf DR/BDR/LSA/route, poe, bgp, vstp
+// =========================================================================
+
+#[test]
+fn test_r3_show_arp_ndp_ospf_poe_bgp_and_vstp_fidelity() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+
+    // A. `show arp` / `show arp no-resolve` & `show ipv6 neighbors` read per-interface caches
+    let r_vrf = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    {
+        let d = topo.devices.get_mut(&r_vrf).unwrap();
+        let ip_overlap: std::net::Ipv4Addr = "10.99.0.10".parse().unwrap();
+        d.arp_cache_by_if.insert(
+            ("ge-0/0/0.10".into(), ip_overlap),
+            junos_core::MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x10]),
+        );
+        d.arp_cache_by_if.insert(
+            ("ge-0/0/0.20".into(), ip_overlap),
+            junos_core::MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x20]),
+        );
+        let ip6_overlap: std::net::Ipv6Addr = "fe80::10".parse().unwrap();
+        d.ndp_cache_by_if.insert(
+            ("ge-0/0/0.10".into(), ip6_overlap),
+            junos_core::MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x10]),
+        );
+        d.ndp_cache_by_if.insert(
+            ("ge-0/0/0.20".into(), ip6_overlap),
+            junos_core::MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x20]),
+        );
+    }
+    let (arp_err, arp_out) = op(&mut topo, &mut engine, r_vrf, "show arp no-resolve");
+    assert!(!arp_err, "{arp_out}");
+    assert!(
+        arp_out.contains("ge-0/0/0.10")
+            && arp_out.contains("ge-0/0/0.20")
+            && arp_out.contains("02:00:00:00:00:10")
+            && arp_out.contains("02:00:00:00:00:20"),
+        "show arp no-resolve must render overlapping multi-VRF IPs from arp_cache_by_if:\n{arp_out}"
+    );
+    let (_, ndp_out) = op(&mut topo, &mut engine, r_vrf, "show ipv6 neighbors");
+    assert!(
+        ndp_out.contains("ge-0/0/0.10") && ndp_out.contains("ge-0/0/0.20"),
+        "show ipv6 neighbors must render per-interface entries from ndp_cache_by_if:\n{ndp_out}"
+    );
+
+    // B. OSPF real DR/BDR/PtToPt, real neighbor priority, Intra/Inter/Ext1/Ext2 routes & Summary/Extern LSAs
+    let r1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+    let r3 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+    let _ = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0"); // Area 0 broadcast: R1 prio 200 (DR) vs R2 prio 50 (BDR)
+    let _ = topo.connect(r2, "ge-0/0/1", r3, "ge-0/0/0"); // Area 1 P2P
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set routing-options router-id 1.1.1.1",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/24",
+            "set interfaces lo0 unit 0 family inet address 1.1.1.1/32",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 200",
+            "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set routing-options router-id 2.2.2.2",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.1/30",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 50",
+            "set protocols ospf area 0.0.0.1 interface ge-0/0/1.0 interface-type p2p",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r3,
+        &[
+            "set routing-options router-id 3.3.3.3",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.23.2/30",
+            "set interfaces lo0 unit 0 family inet address 3.3.3.3/32",
+            "set routing-options static route 172.16.1.0/24 discard",
+            "set routing-options static route 172.16.2.0/24 discard",
+            "set policy-options policy-statement EXP-EXT term t1 from route-filter 172.16.1.0/24 exact",
+            "set policy-options policy-statement EXP-EXT term t1 then external type 1",
+            "set policy-options policy-statement EXP-EXT term t1 then accept",
+            "set policy-options policy-statement EXP-EXT term t2 from route-filter 172.16.2.0/24 exact",
+            "set policy-options policy-statement EXP-EXT term t2 then external type 2",
+            "set policy-options policy-statement EXP-EXT term t2 then accept",
+            "set protocols ospf export EXP-EXT",
+            "set protocols ospf area 0.0.0.1 interface ge-0/0/0.0 interface-type p2p",
+            "set protocols ospf area 0.0.0.1 interface lo0.0 passive",
+        ],
+    );
+    let (_, r1_oif) = op(&mut topo, &mut engine, r1, "show ospf interface");
+    let (_, r2_oif) = op(&mut topo, &mut engine, r2, "show ospf interface");
+    assert!(r1_oif.contains("ge-0/0/0.0") && r1_oif.contains("DR"), "{r1_oif}");
+    assert!(
+        r2_oif.contains("ge-0/0/0.0") && r2_oif.contains("BDR") && r2_oif.contains("PtToPt"),
+        "R2 (prio 50) must be BDR on broadcast link and PtToPt on p2p link:\n{r2_oif}"
+    );
+    let (_, r1_onbr) = op(&mut topo, &mut engine, r1, "show ospf neighbor");
+    assert!(
+        r1_onbr.contains("2.2.2.2") && r1_onbr.contains(" 50 "),
+        "R1 show ospf neighbor must report R2's actual priority 50 (not local 200):\n{r1_onbr}"
+    );
+    let (_, r1_ort) = op(&mut topo, &mut engine, r1, "show ospf route");
+    assert!(
+        r1_ort.contains("3.3.3.3/32")
+            && r1_ort.contains("Inter")
+            && r1_ort.contains("172.16.1.0/24")
+            && r1_ort.contains("Ext1")
+            && r1_ort.contains("172.16.2.0/24")
+            && r1_ort.contains("Ext2"),
+        "show ospf route must accurately show Inter, Ext1, and Ext2:\n{r1_ort}"
+    );
+    let (_, r1_odb) = op(&mut topo, &mut engine, r1, "show ospf database");
+    assert!(
+        r1_odb.contains("Router")
+            && r1_odb.contains("Network")
+            && r1_odb.contains("Summary")
+            && r1_odb.contains("Extern"),
+        "show ospf database must include Router, Network, Summary, and Extern LSAs:\n{r1_odb}"
+    );
+
+    // C. `show poe interface` & `show poe controller` reflect real connected AP + disabled + searching
+    let sw_poe = topo.add_device(DeviceKind::L2Switch, [0.0, 200.0]);
+    let ap = topo.add_device(DeviceKind::WirelessAp, [100.0, 200.0]);
+    topo.connect(sw_poe, "ge-0/0/0", ap, "ge-0/0/0").unwrap();
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        sw_poe,
+        &[
+            "set poe interface ge-0/0/0 maximum-power 30.0",
+            "set poe interface ge-0/0/0 priority high",
+            "set poe interface ge-0/0/1 disable",
+        ],
+    );
+    let (_, poe_if) = op(&mut topo, &mut engine, sw_poe, "show poe interface");
+    assert!(
+        poe_if.contains("ge-0/0/0")
+            && poe_if.contains("ON")
+            && poe_if.contains("30.0W")
+            && poe_if.contains("High")
+            && poe_if.contains("15.4W")
+            && poe_if.contains("Disabled")
+            && poe_if.contains("Searching"),
+        "show poe interface must show ON/15.4W for connected AP, Disabled, and Searching:\n{poe_if}"
+    );
+    let (_, poe_ctl) = op(&mut topo, &mut engine, sw_poe, "show poe controller");
+    assert!(
+        poe_ctl.contains("15.40W"),
+        "show poe controller must sum real power draw:\n{poe_ctl}"
+    );
+
+    // D. `show bgp summary`: real received/active counts, no hardcoded `00:05:00` or dummy `10/10`
+    let b1 = topo.add_device(DeviceKind::Router, [200.0, 200.0]);
+    let b2 = topo.add_device(DeviceKind::Router, [300.0, 200.0]);
+    let _ = topo.connect(b1, "ge-0/0/0", b2, "ge-0/0/0");
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        b1,
+        &[
+            "set routing-options autonomous-system 65001",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.1.1.1/30",
+            "set protocols bgp group EBGP type external",
+            "set protocols bgp group EBGP peer-as 65002",
+            "set protocols bgp group EBGP neighbor 10.1.1.2",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        b2,
+        &[
+            "set routing-options autonomous-system 65002",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.1.1.2/30",
+            "set routing-options static route 198.18.1.0/24 discard",
+            "set policy-options policy-statement ADV term 1 from protocol static",
+            "set policy-options policy-statement ADV term 1 then accept",
+            "set protocols bgp group EBGP type external",
+            "set protocols bgp group EBGP export ADV",
+            "set protocols bgp group EBGP peer-as 65001",
+            "set protocols bgp group EBGP neighbor 10.1.1.1",
+        ],
+    );
+    let (_, bgp_sum) = op(&mut topo, &mut engine, b1, "show bgp summary");
+    assert!(
+        bgp_sum.contains("Establ (1 pfx)")
+            && bgp_sum.contains("act:1/rcv:1")
+            && !bgp_sum.contains("00:05:00")
+            && !bgp_sum.contains("10      10"),
+        "show bgp summary must show real active/received prefixes without dummy 10/10 or 00:05:00:\n{bgp_sum}"
+    );
+
+    // E. `show spanning-tree bridge` & `statistics` for per-VLAN VSTP
+    let v1 = topo.add_device(DeviceKind::L2Switch, [0.0, 350.0]);
+    let v2 = topo.add_device(DeviceKind::L2Switch, [100.0, 350.0]);
+    let _ = topo.connect(v1, "ge-0/0/0", v2, "ge-0/0/0");
+    for (sw_id, p10, p20) in [(v1, "4k", "32k"), (v2, "32k", "4k")] {
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            sw_id,
+            &[
+                "set vlans V10 vlan-id 10",
+                "set vlans V20 vlan-id 20",
+                "set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk",
+                "set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ V10 V20 ]",
+                "set protocols rstp disable",
+                &format!("set protocols vstp vlan 10 bridge-priority {p10}"),
+                &format!("set protocols vstp vlan 20 bridge-priority {p20}"),
+            ],
+        );
+    }
+    let (_, stp_br) = op(&mut topo, &mut engine, v1, "show spanning-tree bridge");
+    assert!(
+        stp_br.contains("STP bridge parameters for VLAN 10")
+            && stp_br.contains("STP bridge parameters for VLAN 20"),
+        "VSTP show spanning-tree bridge must show per-VLAN bridge sections:\n{stp_br}"
+    );
+    let (_, stp_st) = op(&mut topo, &mut engine, v1, "show spanning-tree statistics");
+    assert!(
+        stp_st.contains("ge-0/0/0.0") && !stp_st.contains(" 12 "),
+        "show spanning-tree statistics must reflect real BPDU role counts, not hardcoded 12:\n{stp_st}"
+    );
+}
+
+// =========================================================================
+// 22. Round 3 — Stage 2 CLI: ssh/telnet, ping/traceroute options, chained pipes, apropos, 4 new shows
+// =========================================================================
+
+#[test]
+fn test_r3_stage2_ssh_telnet_ping_traceroute_pipes_apropos_and_4_show_commands() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [200.0, 0.0]);
+    let _ = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0");
+    let _ = topo.connect(r2, "ge-0/0/1", srx, "ge-0/0/0");
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set system host-name R1-CLI",
+            "set routing-options autonomous-system 65001",
+            "set groups COMMON interfaces <*> description GROUP-INHERITED",
+            "set interfaces apply-groups COMMON",
+            "set interfaces ge-0/0/0 mtu 1400",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+            "set routing-options static route 10.0.23.0/30 next-hop 10.0.12.2",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set system host-name R2-REMOTE",
+            "set routing-options autonomous-system 65002",
+            "set system services ssh root-login deny",
+            "set system services telnet",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.1/30",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set system host-name SRX-STAGE2",
+            "set system services ssh",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.23.2/30",
+            "set routing-options static route 10.0.12.0/30 next-hop 10.0.23.1",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services ping",
+            "set security address-book global address WEB-SRV 10.10.10.10/32",
+            "set security address-book global address RNG-SRV range-address 10.10.20.1 to 10.10.20.5",
+            "set security address-book global address-set ALL-WEB address WEB-SRV",
+            "set security alg ftp disable",
+            "set security nat proxy-arp interface ge-0/0/0.0 address 203.0.113.10/32 to 203.0.113.15/32",
+            "set applications application CUSTOM-8443 protocol tcp destination-port 8443",
+            "set applications application-set WEB-APPS application CUSTOM-8443",
+        ],
+    );
+
+    // 1. Operational `ssh` & `telnet`: connect check, remote one-shot cmd, root-login deny, SRX host-inbound denial
+    let (ssh_err, ssh_ok) = op(&mut topo, &mut engine, r1, "ssh admin@10.0.12.2");
+    assert!(!ssh_err && ssh_ok.contains("R2-REMOTE"), "ssh must connect:\n{ssh_ok}");
+    let (ssh_cmd_err, ssh_cmd_out) = op(&mut topo, &mut engine, r1, "ssh admin@10.0.12.2 \"show version\"");
+    assert!(
+        !ssh_cmd_err && ssh_cmd_out.contains("Hostname: R2-REMOTE"),
+        "one-shot remote ssh command must execute on target:\n{ssh_cmd_out}"
+    );
+    let (ssh_root_err, ssh_root_out) = op(&mut topo, &mut engine, r1, "ssh root@10.0.12.2");
+    assert!(
+        ssh_root_err && ssh_root_out.contains("root-login"),
+        "ssh root@ must fail when root-login deny is configured:\n{ssh_root_out}"
+    );
+    let (tel_err, tel_ok) = op(&mut topo, &mut engine, r1, "telnet 10.0.12.2");
+    assert!(!tel_err && tel_ok.contains("Connected to R2-REMOTE"), "{tel_ok}");
+    // SRX untrust zone only allows `ping`, NOT `ssh` -> SSH to SRX must be refused/timed out
+    let (srx_ssh_err, srx_ssh_out) = op(&mut topo, &mut engine, r1, "ssh admin@10.0.23.2");
+    assert!(
+        srx_ssh_err,
+        "SRX without host-inbound-traffic ssh must block ssh:\n{srx_ssh_out}"
+    );
+
+    // 2. Advanced `ping` & `traceroute` options
+    let (df_err, df_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ping 10.0.12.2 count 1 size 1400 do-not-fragment",
+    );
+    assert!(
+        !df_err && df_out.contains("Message too long") && df_out.contains("100% packet loss"),
+        "ping do-not-fragment exceeding ge-0/0/0 MTU 1400 must fail:\n{df_out}"
+    );
+    let (p_opts_err, p_opts_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ping 10.0.12.2 count 1 size 100 do-not-fragment interface ge-0/0/0 tos 46 wait 2 bypass-routing",
+    );
+    assert!(
+        !p_opts_err && p_opts_out.contains("1 packets received"),
+        "ping with valid advanced options must succeed:\n{p_opts_out}"
+    );
+    let (tr_err, tr_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "traceroute 10.0.23.2 as-number-lookup interface ge-0/0/0 tos 16 wait 2",
+    );
+    assert!(
+        !tr_err && tr_out.contains("[AS 65002]"),
+        "traceroute as-number-lookup must annotate AS 65002:\n{tr_out}"
+    );
+    let (tr_byp_ok_err, tr_byp_ok_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "traceroute 10.0.12.2 interface ge-0/0/0 bypass-routing",
+    );
+    assert!(
+        !tr_byp_ok_err && tr_byp_ok_out.contains("10.0.12.2"),
+        "traceroute bypass-routing to directly connected neighbor must succeed:\n{tr_byp_ok_out}"
+    );
+    let (tr_byp_fail_err, tr_byp_fail_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "traceroute 10.0.23.2 interface ge-0/0/0 bypass-routing",
+    );
+    assert!(
+        !tr_byp_fail_err
+            && !tr_byp_fail_out.contains("10.0.12.2")
+            && tr_byp_fail_out
+                .lines()
+                .skip(1)
+                .filter(|l| !l.trim().is_empty())
+                .all(|l| l.contains("* * *")),
+        "traceroute bypass-routing to non-direct 2-hop target must NOT follow routing table:\n{tr_byp_fail_out}"
+    );
+
+    // 3. Chained pipes (`| display inheritance | display set`, `| display inheritance no-comments`, `| refresh`) & `help apropos`
+    let (inh_set_err, inh_set_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "show configuration | display inheritance | display set",
+    );
+    assert!(
+        !inh_set_err
+            && inh_set_out.contains("set interfaces ge-0/0/0 description GROUP-INHERITED"),
+        "chained | display inheritance | display set must emit inherited set lines:\n{inh_set_out}"
+    );
+    let (inh_nc_err, inh_nc_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "show configuration | display inheritance no-comments",
+    );
+    assert!(
+        !inh_nc_err
+            && inh_nc_out.contains("GROUP-INHERITED")
+            && !inh_nc_out.contains("## inherited from group"),
+        "| display inheritance no-comments must expand without inheritance comments:\n{inh_nc_out}"
+    );
+    let (ref_err, ref_out) = op(&mut topo, &mut engine, r1, "show interfaces terse | refresh 5");
+    assert!(
+        !ref_err && ref_out.contains("refreshed at") && ref_out.contains("interval 5s") && ref_out.contains("ge-0/0/0"),
+        "| refresh 5 must render snapshot refresh header + output:\n{ref_out}"
+    );
+    let (ap_err, ap_out) = op(&mut topo, &mut engine, srx, "help apropos proxy-arp");
+    assert!(
+        !ap_err && ap_out.contains("show security nat proxy-arp"),
+        "help apropos must scan live CLI help tables:\n{ap_out}"
+    );
+    let (_, ap_alg) = op(&mut topo, &mut engine, srx, "help apropos alg");
+    assert!(ap_alg.contains("show security alg"), "{ap_alg}");
+
+    // 4. 4 new `show security` / `show applications` commands
+    let (ab_err, ab_out) = op(&mut topo, &mut engine, srx, "show security address-book");
+    assert!(
+        !ab_err
+            && ab_out.contains("WEB-SRV")
+            && ab_out.contains("10.10.10.10/32")
+            && ab_out.contains("RNG-SRV")
+            && ab_out.contains("ALL-WEB"),
+        "show security address-book output:\n{ab_out}"
+    );
+    let (alg_err, alg_out) = op(&mut topo, &mut engine, srx, "show security alg status");
+    assert!(
+        !alg_err && alg_out.contains("FTP") && alg_out.contains("Disabled") && alg_out.contains("DNS") && alg_out.contains("Enabled"),
+        "show security alg status output:\n{alg_out}"
+    );
+    let (pa_err, pa_out) = op(&mut topo, &mut engine, srx, "show security nat proxy-arp");
+    assert!(
+        !pa_err && pa_out.contains("ge-0/0/0.0") && pa_out.contains("203.0.113.10/32 to 203.0.113.15/32"),
+        "show security nat proxy-arp output:\n{pa_out}"
+    );
+    let (app_err, app_out) = op(&mut topo, &mut engine, srx, "show applications");
+    assert!(
+        !app_err
+            && app_out.contains("junos-bgp")
+            && app_out.contains("junos-ike")
+            && app_out.contains("junos-http")
+            && app_out.contains("CUSTOM-8443")
+            && app_out.contains("WEB-APPS"),
+        "show applications output:\n{app_out}"
+    );
+}
+
+#[test]
+fn test_r3_audit_cli_firewall_from_dscp_and_icmp_code_except() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set firewall family inet filter F-EXC term t1 from dscp ef except",
+            "set firewall family inet filter F-EXC term t1 then discard",
+            "set firewall family inet filter F-EXC term t2 from icmp-code fragmentation-needed except",
+            "set firewall family inet filter F-EXC term t2 then accept",
+        ],
+    );
+    let (err, cfg) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "show configuration firewall | display set",
+    );
+    assert!(
+        !err
+            && cfg.contains("from dscp ef except")
+            && cfg.contains("from icmp-code fragmentation-needed except"),
+        "CLI must accept and persist `from dscp <v> except` and `from icmp-code <v> except`:\n{cfg}"
+    );
+    let f = topo.devices[&r1]
+        .firewall_filters
+        .get("F-EXC")
+        .expect("F-EXC filter must be compiled");
+    assert!(f.terms[0].dscp_except, "term t1 must set dscp_except");
+    assert!(
+        f.terms[1].icmp_code_except,
+        "term t2 must set icmp_code_except"
     );
 }

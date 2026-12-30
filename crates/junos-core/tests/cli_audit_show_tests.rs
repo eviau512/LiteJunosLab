@@ -202,24 +202,26 @@ fn test_show_firewall_security_log_poe_and_alarms() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let r = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [50.0, 0.0]);
     let sw = topo.add_device_with_mode(DeviceKind::L2Switch, SwitchOsMode::Legacy, [100.0, 0.0]);
 
     // Missing firewall counter errors instead of fabricating 0
     let (err, _) = op(&mut topo, &mut engine, r, "show firewall counter nonexistent");
     assert!(err);
 
-    // Flow status reflects packet-mode when no security policies exist
-    let (_, fs) = op(&mut topo, &mut engine, r, "show security flow status");
-    assert!(fs.contains("packet-based"), "{fs}");
+    // Router rejects `show security`; SRX defaults to Flow based even with 0 zones
+    assert!(op(&mut topo, &mut engine, r, "show security flow status").0);
+    let (_, fs) = op(&mut topo, &mut engine, srx, "show security flow status");
+    assert!(fs.contains("Flow based"), "{fs}");
 
     // show security zones unknown returns error; terse includes junos-host
-    assert!(op(&mut topo, &mut engine, r, "show security zones does-not-exist").0);
-    let (_, zt) = op(&mut topo, &mut engine, r, "show security zones terse");
+    assert!(op(&mut topo, &mut engine, srx, "show security zones does-not-exist").0);
+    let (_, zt) = op(&mut topo, &mut engine, srx, "show security zones terse");
     assert!(zt.contains("junos-host"), "{zt}");
 
     // show security nat missing named pool/rule errors
-    assert!(op(&mut topo, &mut engine, r, "show security nat source pool missing-pool").0);
-    assert!(op(&mut topo, &mut engine, r, "show security nat static rule missing-rule").0);
+    assert!(op(&mut topo, &mut engine, srx, "show security nat source pool missing-pool").0);
+    assert!(op(&mut topo, &mut engine, srx, "show security nat static rule missing-rule").0);
 
     // show log <file> produces distinct file-specific output
     let (_, l_msg) = op(&mut topo, &mut engine, r, "show log messages");

@@ -270,6 +270,11 @@ impl ConfigNode {
             | "periodic"
             | "system-priority"
             | "maximum-lease-time"
+            | "maximum-power"
+            | "default-metric"
+            | "ipsec-vpn"
+            | "pair-policy"
+            | "wildcard-address"
             | "threshold" => true,
             _ => false,
         }
@@ -673,6 +678,72 @@ impl ConfigNode {
                         return Some(parts);
                     }
                 }
+            }
+        }
+        // OSPF stub compound:
+        // `protocols ospf area <id> stub no-summaries default-metric <n>` (both orders)
+        // `routing-instances <ri> protocols ospf area <id> stub ...`
+        let ospf_stub_prefix_end = if tokens.len() > 5
+            && tokens[0] == "protocols"
+            && tokens[1] == "ospf"
+            && tokens[2] == "area"
+            && tokens[4] == "stub"
+        {
+            Some(5)
+        } else if tokens.len() > 7
+            && tokens[0] == "routing-instances"
+            && tokens[2] == "protocols"
+            && tokens[3] == "ospf"
+            && tokens[4] == "area"
+            && tokens[6] == "stub"
+        {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(prefix_end) = ospf_stub_prefix_end {
+            if let Some(parts) = Self::split_attr_tail(
+                &tokens[..prefix_end],
+                &tokens[prefix_end..],
+                &[("no-summaries", 0), ("default-metric", 1)],
+            ) {
+                return Some(parts);
+            }
+        }
+        // Security policy tunnel compound:
+        // `security policies ... then permit tunnel ipsec-vpn <vpn> pair-policy <p>` (both orders)
+        if tokens.first().map(String::as_str) == Some("security")
+            && tokens.get(1).map(String::as_str) == Some("policies")
+        {
+            if let Some(t_idx) = tokens.windows(3).position(|w| {
+                w[0] == "then" && w[1] == "permit" && w[2] == "tunnel"
+            }) {
+                let prefix_end = t_idx + 3;
+                if tokens.len() > prefix_end + 2 {
+                    if let Some(parts) = Self::split_attr_tail(
+                        &tokens[..prefix_end],
+                        &tokens[prefix_end..],
+                        &[("ipsec-vpn", 1), ("pair-policy", 1)],
+                    ) {
+                        return Some(parts);
+                    }
+                }
+            }
+        }
+        // PoE interface compound:
+        // `poe interface <if> maximum-power <w> priority <p> ...`
+        if tokens.len() > 4 && tokens[0] == "poe" && tokens[1] == "interface" {
+            if let Some(parts) = Self::split_attr_tail(
+                &tokens[..3],
+                &tokens[3..],
+                &[
+                    ("disable", 0),
+                    ("maximum-power", 1),
+                    ("priority", 1),
+                    ("telemetries", 0),
+                ],
+            ) {
+                return Some(parts);
             }
         }
         None
@@ -1563,11 +1634,14 @@ impl ConfigNode {
                 prefix.push_str("protect: ");
             }
             let qk = quote_config_token(k);
-            // In `| display omit`, omit subtrees containing `omit`, `inactive:` blocks, or secret credentials
-            let should_omit_block = child.children.get("omit").is_some_and(|n| n.active)
+            // In `| display omit`, omit subtrees containing `omit`, `inactive:` statements, or secret credentials
+            let should_omit_block = !child.active
+                || child.children.get("omit").is_some_and(|n| n.active)
                 || matches!(k.as_str(), "encrypted-password" | "pre-shared-key");
-            if should_omit_block && !child.children.is_empty() {
-                out.push_str(&format!("{pad}{prefix}{qk} {{ /* OMITTED */ }}\n"));
+            if should_omit_block {
+                if !child.children.is_empty() {
+                    out.push_str(&format!("{pad}{prefix}{qk} {{ /* OMITTED */ }}\n"));
+                }
                 continue;
             }
             if child.children.is_empty() {
@@ -1595,20 +1669,32 @@ impl ConfigNode {
             return "{\n    \"configuration\": {}\n}".to_string();
         };
         let mut out = String::from("{\n    \"configuration\": ");
-        Self::render_node_json(node, 1, &mut out);
+        Self::render_node_json(node, 1, !node.active, &mut out);
         out.push_str("\n}");
         out
     }
 
-    fn render_node_json(node: &ConfigNode, indent: usize, out: &mut String) {
+    fn render_node_json(
+        node: &ConfigNode,
+        indent: usize,
+        include_inactive: bool,
+        out: &mut String,
+    ) {
         let entries: Vec<_> = node.ordered_children();
-        if entries.is_empty() {
+        if entries.is_empty() && !include_inactive {
             out.push_str("{}");
             return;
         }
         let pad = "    ".repeat(indent + 1);
         let close_pad = "    ".repeat(indent);
         out.push_str("{\n");
+        if include_inactive {
+            out.push_str(&format!("{pad}\"@inactive\": true"));
+            if !entries.is_empty() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
         for (idx, (k, child)) in entries.iter().enumerate() {
             out.push_str(&format!("{pad}\"{}\": ", escape_json_str(k)));
             if child.children.is_empty() {
@@ -1620,12 +1706,19 @@ impl ConfigNode {
             } else if child.children.len() == 1 {
                 let (ck, cc) = child.children.iter().next().unwrap();
                 if cc.children.is_empty() && cc.active && !cc.protected && cc.annotation.is_none() {
-                    out.push_str(&format!("\"{}\"", escape_json_str(ck)));
+                    if !child.active {
+                        out.push_str(&format!(
+                            "{{ \"@inactive\": true, \"value\": \"{}\" }}",
+                            escape_json_str(ck)
+                        ));
+                    } else {
+                        out.push_str(&format!("\"{}\"", escape_json_str(ck)));
+                    }
                 } else {
-                    Self::render_node_json(child, indent + 1, out);
+                    Self::render_node_json(child, indent + 1, !child.active, out);
                 }
             } else {
-                Self::render_node_json(child, indent + 1, out);
+                Self::render_node_json(child, indent + 1, !child.active, out);
             }
             if idx + 1 < entries.len() {
                 out.push(',');
@@ -1644,12 +1737,16 @@ impl ConfigNode {
     }
 
     pub fn render_with_inheritance(&self, path: &[String]) -> String {
+        self.render_with_inheritance_opts(path, false)
+    }
+
+    pub fn render_with_inheritance_opts(&self, path: &[String], no_comments: bool) -> String {
         let expanded = self.expanded_with_groups();
         let Some(node) = expanded.get_path(path) else {
             return String::new();
         };
         let mut out = String::new();
-        Self::render_node_indented(node, 0, true, None, &mut out);
+        Self::render_node_indented(node, 0, !no_comments, None, &mut out);
         out
     }
 
@@ -2055,6 +2152,7 @@ impl JunosConfigState {
                 "switch-options",
                 "ethernet-switching-options",
                 "poe",
+                "security",
             ] {
                 if effective.children.get(forbidden).is_some_and(|n| n.active) {
                     return Err(format!(
@@ -2151,6 +2249,9 @@ impl JunosConfigState {
             }
         }
         if kind == DeviceKind::L3Switch {
+            if effective.children.get("security").is_some_and(|n| n.active) {
+                return Err("error: 'security' is not supported on L3Switch".into());
+            }
             if let Some(ifs) = effective.children.get("interfaces").filter(|n| n.active) {
                 if ifs.children.get("st0").is_some_and(|n| n.active) {
                     return Err(
@@ -3055,7 +3156,7 @@ pub fn apply_junos_config(device: &mut Device) {
     let mut vrrp_groups = Vec::new();
     if let Some(ifs_node) = active.children.get("interfaces").filter(|n| n.active) {
         for (if_name, if_node) in &ifs_node.children {
-            if !if_node.active {
+            if is_group_meta_key(if_name) || !if_node.active {
                 continue;
             }
 
@@ -3073,7 +3174,7 @@ pub fn apply_junos_config(device: &mut Device) {
                 }
                 if let Some(unit_node) = if_node.children.get("unit").filter(|n| n.active) {
                     for (unit_str, u_node) in &unit_node.children {
-                        if !u_node.active {
+                        if is_group_meta_key(unit_str) || !u_node.active {
                             continue;
                         }
                         let svi_name = format!("{if_name}.{unit_str}");

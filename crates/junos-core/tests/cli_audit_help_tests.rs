@@ -10,6 +10,7 @@ fn five_profiles() -> Vec<(&'static str, Topology, junos_core::model::DeviceId)>
         ("L2SW-Legacy", DeviceKind::L2Switch, SwitchOsMode::Legacy),
         ("L3SW-ELS", DeviceKind::L3Switch, SwitchOsMode::Els),
         ("L3SW-Legacy", DeviceKind::L3Switch, SwitchOsMode::Legacy),
+        ("SRX", DeviceKind::Srx, SwitchOsMode::Els),
     ];
     specs
         .into_iter()
@@ -382,11 +383,17 @@ fn test_audit_p0_p1_p2_targeted_regressions() {
     let ps_then = keys(r_dev, &r_cfg, "set policy-options policy-statement P1 then ");
     assert!(ps_then.contains(&"accept".into()) && !ps_then.contains(&"then".into()), "{ps_then:?}");
 
-    // P0: groups & apply-groups & security alarms
+    // P0: groups & apply-groups on Router; security is SRX-only
     assert!(!keys(r_dev, &r_cfg, "set groups ").is_empty());
     assert!(keys(r_dev, &r_cfg, "set groups G1 ").contains(&"system".into()));
     assert!(!keys(r_dev, &r_cfg, "set apply-groups ").is_empty());
-    assert!(!keys(r_dev, &r_cfg, "set security alarms ").is_empty());
+    assert!(keys(r_dev, &r_cfg, "set security alarms ").is_empty());
+
+    let mut srx_topo = Topology::new();
+    let srx_id = srx_topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let srx_cfg = enter_cfg(&mut srx_topo, &mut engine, srx_id);
+    let srx_dev = &srx_topo.devices[&srx_id];
+    assert!(!keys(srx_dev, &srx_cfg, "set security alarms ").is_empty());
 
     // P1: gigether-options & rib & routing-instances & firewall & protocols
     assert!(keys(r_dev, &r_cfg, "set interfaces ge-0/0/0 gigether-options ").contains(&"802.3ad".into()));
@@ -399,10 +406,10 @@ fn test_audit_p0_p1_p2_targeted_regressions() {
     assert!(keys(r_dev, &r_cfg, "set protocols bgp group G1 family inet-vpn ").contains(&"unicast".into()));
     assert!(keys(r_dev, &r_cfg, "set protocols bgp group G1 multihop ttl ").contains(&"<1..255>".into()));
     assert!(keys(r_dev, &r_cfg, "set protocols ospf area 0.0.0.0 interface ").contains(&"lo0".into()));
-    assert!(keys(r_dev, &r_cfg, "set security nat natv6v4 ").iter().all(|k| k != "pool" && k != "rule-set"));
-    assert!(keys(r_dev, &r_cfg, "set security nat traceoptions ").iter().all(|k| k != "pool" && k != "rule-set"));
-    assert!(keys(r_dev, &r_cfg, "set security policies global bogus ").is_empty());
-    assert!(keys(r_dev, &r_cfg, "set security policies global policy P1 match source-address [ ").contains(&"]".into()));
+    assert!(keys(srx_dev, &srx_cfg, "set security nat natv6v4 ").iter().all(|k| k != "pool" && k != "rule-set"));
+    assert!(keys(srx_dev, &srx_cfg, "set security nat traceoptions ").iter().all(|k| k != "pool" && k != "rule-set"));
+    assert!(keys(srx_dev, &srx_cfg, "set security policies global bogus ").is_empty());
+    assert!(keys(srx_dev, &srx_cfg, "set security policies global policy P1 match source-address [ ").contains(&"]".into()));
     assert!(keys(r_dev, &r_cfg, "set applications bogus ").is_empty());
 
     // P1: show firewall counter real counter names + v6 filters
@@ -412,10 +419,11 @@ fn test_audit_p0_p1_p2_targeted_regressions() {
     assert!(c_cands.contains(&"CNT4".into()) && c_cands.contains(&"CNT6".into()), "{c_cands:?}");
     assert!(!c_cands.contains(&"F4".into()), "counter must list counters, not filter names: {c_cands:?}");
 
-    // P1: show route protocol mpls & clear security ike sa & [Enter]
+    // P1: show route protocol mpls & clear security ike sa (SRX) & [Enter]
     assert!(keys(r_dev, &r_op, "show route protocol ").contains(&"mpls".into()));
     assert!(keys(r_dev, &r_op, "show interfaces ge-0/0/0 ").contains(&"descriptions".into()));
-    assert!(keys(r_dev, &r_op, "clear security ike security-associations ").contains(&"[Enter]".into()));
+    assert!(keys(srx_dev, &r_op, "clear security ike security-associations ").contains(&"[Enter]".into()));
+    assert!(keys(r_dev, &r_op, "clear security ").is_empty());
     assert!(keys(r_dev, &r_cfg, "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 ").contains(&"[Enter]".into()));
     assert!(keys(r_dev, &r_cfg, "set interfaces ge-0/0/0 unit 0 family mpls ").contains(&"[Enter]".into()));
 

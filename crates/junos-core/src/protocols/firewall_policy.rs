@@ -116,6 +116,14 @@ fn parse_inline_route_action(node: &ConfigNode) -> Option<bool> {
         Some(true)
     } else if node.children.get("reject").is_some_and(|n| n.active) {
         Some(false)
+    } else if let Some(then) = node.children.get("then").filter(|n| n.active) {
+        if then.children.get("accept").is_some_and(|n| n.active) {
+            Some(true)
+        } else if then.children.get("reject").is_some_and(|n| n.active) {
+            Some(false)
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -198,13 +206,14 @@ fn parse_route_filter_entries(c: &ConfigNode) -> Vec<(RouteFilterMatchExt, Optio
     entries
 }
 
-fn route_filter_mode_specificity(mode: RouteFilterMatchExt) -> u8 {
+fn route_filter_mode_specificity(mode: RouteFilterMatchExt) -> (u8, u8) {
     match mode {
-        RouteFilterMatchExt::Exact => 4,
-        RouteFilterMatchExt::Through(_) => 3,
-        RouteFilterMatchExt::PrefixLengthRange(_, _) | RouteFilterMatchExt::Upto(_) => 2,
-        RouteFilterMatchExt::Longer => 1,
-        RouteFilterMatchExt::OrLonger => 0,
+        RouteFilterMatchExt::Exact => (5, 32),
+        RouteFilterMatchExt::Through(end) => (4, end.prefix_len),
+        RouteFilterMatchExt::PrefixLengthRange(lo, hi) => (3, 32u8.saturating_sub(hi.saturating_sub(lo))),
+        RouteFilterMatchExt::Upto(max_len) => (2, 32u8.saturating_sub(max_len)),
+        RouteFilterMatchExt::Longer => (1, 0),
+        RouteFilterMatchExt::OrLonger => (0, 0),
     }
 }
 
@@ -1046,10 +1055,12 @@ pub fn evaluate_export_policy_with_context(
             }
         }
 
-        // Prefix-list-filter match (tracking optional inline accept/reject via longest match)
-        let mut inline_filter_action: Option<bool> = None;
+        // Prefix-list-filter & route-filter match (tracking optional inline accept/reject via
+        // unified longest-prefix + match-mode specificity across both clauses)
+        type InlineRank = (u8, (u8, u8));
+        let mut best_inline: Option<(InlineRank, Option<bool>)> = None;
         if !term.from_prefix_list_filters.is_empty() {
-            let mut best_match: Option<(u8, u8, Option<bool>)> = None;
+            let mut best_match: Option<(InlineRank, Option<bool>)> = None;
             for (idx, (pl_name, mode)) in term.from_prefix_list_filters.iter().enumerate() {
                 if let Some(list) = opts.prefix_lists.get(pl_name) {
                     let act = term
@@ -1059,29 +1070,27 @@ pub fn evaluate_export_policy_with_context(
                         .flatten();
                     for c in list {
                         if route_filter_ext_matches(*c, *mode, prefix) {
-                            let rank = (c.prefix_len, route_filter_mode_specificity(*mode));
-                            if best_match
-                                .as_ref()
-                                .is_none_or(|(bl, bs, _)| rank > (*bl, *bs))
-                            {
-                                best_match = Some((rank.0, rank.1, act));
+                            let rank: InlineRank =
+                                (c.prefix_len, route_filter_mode_specificity(*mode));
+                            if best_match.as_ref().is_none_or(|(br, _)| rank > *br) {
+                                best_match = Some((rank, act));
                             }
                         }
                     }
                 }
             }
-            let Some((_, _, act)) = best_match else {
+            let Some((rank, act)) = best_match else {
                 continue;
             };
-            if act.is_some() {
-                inline_filter_action = act;
+            if best_inline.as_ref().is_none_or(|(br, _)| rank > *br) {
+                best_inline = Some((rank, act));
             }
         }
 
         // Route-filter match (prefer full extended list with longest-match inline accept/reject;
         // fallback to legacy list for deserialized v1 state)
         if !term.from_route_filters_ext.is_empty() {
-            let mut best_match: Option<(u8, u8, Option<bool>)> = None;
+            let mut best_match: Option<(InlineRank, Option<bool>)> = None;
             for (idx, (c, mode)) in term.from_route_filters_ext.iter().enumerate() {
                 if route_filter_ext_matches(*c, *mode, prefix) {
                     let act = term
@@ -1089,20 +1098,17 @@ pub fn evaluate_export_policy_with_context(
                         .get(idx)
                         .copied()
                         .flatten();
-                    let rank = (c.prefix_len, route_filter_mode_specificity(*mode));
-                    if best_match
-                        .as_ref()
-                        .is_none_or(|(bl, bs, _)| rank > (*bl, *bs))
-                    {
-                        best_match = Some((rank.0, rank.1, act));
+                    let rank: InlineRank = (c.prefix_len, route_filter_mode_specificity(*mode));
+                    if best_match.as_ref().is_none_or(|(br, _)| rank > *br) {
+                        best_match = Some((rank, act));
                     }
                 }
             }
-            let Some((_, _, act)) = best_match else {
+            let Some((rank, act)) = best_match else {
                 continue;
             };
-            if act.is_some() {
-                inline_filter_action = act;
+            if best_inline.as_ref().is_none_or(|(br, _)| rank >= *br) {
+                best_inline = Some((rank, act));
             }
         } else if !term.from_route_filters.is_empty() {
             let matched = term
@@ -1113,6 +1119,7 @@ pub fn evaluate_export_policy_with_context(
                 continue;
             }
         }
+        let inline_filter_action = best_inline.and_then(|(_, act)| act);
 
         // AS-Path match
         if !term.from_as_paths.is_empty() {
@@ -1438,7 +1445,7 @@ fn parse_port_or_range(tok: &str) -> Option<(u16, u16)> {
     }
 }
 
-fn parse_icmp_type_token(tok: &str, is_v6: bool) -> Option<u8> {
+pub fn parse_icmp_type_token(tok: &str, is_v6: bool) -> Option<u8> {
     let low = tok.to_ascii_lowercase();
     if is_v6 {
         match low.as_str() {
@@ -1476,6 +1483,119 @@ fn parse_icmp_type_token(tok: &str, is_v6: bool) -> Option<u8> {
     }
 }
 
+pub fn parse_icmp_code_token(tok: &str, is_v6: bool) -> Option<u8> {
+    let low = tok.trim().to_ascii_lowercase();
+    if let Ok(n) = low.parse::<u8>() {
+        return Some(n);
+    }
+    if is_v6 {
+        match low.as_str() {
+            "no-route-to-destination" | "no-route" | "ttl-eq-zero-during-transit"
+            | "hop-limit-exceeded" | "erroneous-header-field" => Some(0),
+            "communication-prohibited" | "admin-prohibited"
+            | "ttl-eq-zero-during-reassembly" | "fragment-reassembly-time-exceeded"
+            | "unrecognized-next-header" => Some(1),
+            "beyond-scope-of-source-address" | "beyond-scope" | "unrecognized-ipv6-option" => {
+                Some(2)
+            }
+            "address-unreachable" => Some(3),
+            "port-unreachable" => Some(4),
+            "source-address-failed-policy" => Some(5),
+            "reject-route-to-destination" => Some(6),
+            _ => None,
+        }
+    } else {
+        match low.as_str() {
+            "network-unreachable" | "ttl-eq-zero-during-transit" | "redirect-for-network" => {
+                Some(0)
+            }
+            "host-unreachable" | "ttl-eq-zero-during-reassembly" | "redirect-for-host" => Some(1),
+            "protocol-unreachable" | "redirect-for-tos-and-net" => Some(2),
+            "port-unreachable" | "redirect-for-tos-and-host" => Some(3),
+            "fragmentation-needed" => Some(4),
+            "source-route-failed" => Some(5),
+            "destination-network-unknown" | "network-unknown" => Some(6),
+            "destination-host-unknown" | "host-unknown" => Some(7),
+            "source-host-isolated" => Some(8),
+            "destination-network-prohibited" | "network-prohibited" => Some(9),
+            "destination-host-prohibited" | "host-prohibited" => Some(10),
+            "network-unreachable-for-tos" => Some(11),
+            "host-unreachable-for-tos" => Some(12),
+            "communication-prohibited-by-filtering"
+            | "communication-prohibited"
+            | "admin-prohibited" => Some(13),
+            "host-precedence-violation" => Some(14),
+            "precedence-cutoff-in-effect" => Some(15),
+            _ => None,
+        }
+    }
+}
+
+pub fn parse_dscp_token(tok: &str) -> Option<u8> {
+    let low = tok.trim().to_ascii_lowercase();
+    if let Some(bits) = low.strip_prefix('b') {
+        if bits.len() == 6 && bits.chars().all(|c| c == '0' || c == '1') {
+            return u8::from_str_radix(bits, 2).ok();
+        }
+    }
+    if let Ok(v) = low.parse::<u8>() {
+        return (v <= 63).then_some(v);
+    }
+    match low.as_str() {
+        "be" | "default" | "cs0" => Some(0),
+        "cs1" => Some(8),
+        "af11" => Some(10),
+        "af12" => Some(12),
+        "af13" => Some(14),
+        "cs2" => Some(16),
+        "af21" => Some(18),
+        "af22" => Some(20),
+        "af23" => Some(22),
+        "cs3" => Some(24),
+        "af31" => Some(26),
+        "af32" => Some(28),
+        "af33" => Some(30),
+        "cs4" => Some(32),
+        "af41" => Some(34),
+        "af42" => Some(36),
+        "af43" => Some(38),
+        "cs5" => Some(40),
+        "va" => Some(44),
+        "ef" => Some(46),
+        "cs6" => Some(48),
+        "cs7" => Some(56),
+        _ => None,
+    }
+}
+
+fn parse_dscp_or_range(tok: &str) -> Option<Vec<u8>> {
+    if let Some((a, b)) = tok.split_once('-') {
+        let lo = parse_dscp_token(a)?;
+        let hi = parse_dscp_token(b)?;
+        let (start, end) = (lo.min(hi), lo.max(hi));
+        Some((start..=end).collect())
+    } else {
+        parse_dscp_token(tok).map(|v| vec![v])
+    }
+}
+
+fn parse_ipv4_cidr_or_host_fw(s: &str) -> Option<Ipv4Cidr> {
+    s.parse::<Ipv4Cidr>().ok().or_else(|| {
+        s.parse::<Ipv4Addr>()
+            .ok()
+            .map(|addr| Ipv4Cidr { addr, prefix_len: 32 })
+    })
+}
+
+fn parse_ipv6_cidr_or_host_fw(s: &str) -> Option<Ipv6Cidr> {
+    s.parse::<Ipv6Cidr>().ok().or_else(|| {
+        s.parse::<Ipv6Addr>().ok().map(|addr| Ipv6Cidr {
+            addr,
+            prefix_len: 128,
+        })
+    })
+}
+
 fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallTerm {
     let mut source_address = None;
     let mut destination_address = None;
@@ -1489,10 +1609,18 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
     let mut destination_address_except = Vec::new();
     let mut source_address_v6_except = Vec::new();
     let mut destination_address_v6_except = Vec::new();
+    let mut addresses = Vec::new();
+    let mut addresses_except = Vec::new();
+    let mut addresses_v6 = Vec::new();
+    let mut addresses_v6_except = Vec::new();
     let mut source_prefix_lists = Vec::new();
     let mut destination_prefix_lists = Vec::new();
     let mut source_prefix_list_except = Vec::new();
     let mut destination_prefix_list_except = Vec::new();
+    let mut prefix_lists = Vec::new();
+    let mut prefix_list_except = Vec::new();
+    let mut dscps = Vec::new();
+    let mut dscp_except = false;
     let mut protocol = FirewallMatchProto::Any;
     let mut extra_protocols = Vec::new();
     let mut protocol_except = false;
@@ -1509,6 +1637,8 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
     let mut port_except = false;
     let mut icmp_types = Vec::new();
     let mut icmp_type_except = false;
+    let mut icmp_codes = Vec::new();
+    let mut icmp_code_except = false;
     let mut tcp_established = false;
     let mut tcp_initial = false;
     let mut has_unrecognized_match = false;
@@ -1592,6 +1722,108 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
                                 destination_address = Some(cidr);
                             } else {
                                 extra_destination_addresses.push(cidr);
+                            }
+                        } else {
+                            has_unrecognized_match = true;
+                        }
+                    }
+                    if !parsed_any {
+                        has_unrecognized_match = true;
+                    }
+                }
+                "address" => {
+                    let mut parsed_any = false;
+                    for (addr_s, addr_c) in fnode.ordered_children() {
+                        if !addr_c.active {
+                            continue;
+                        }
+                        let is_exc = addr_c.children.get("except").is_some_and(|n| n.active);
+                        if is_v6 {
+                            if let Some(cidr) = parse_ipv6_cidr_or_host_fw(addr_s) {
+                                parsed_any = true;
+                                if is_exc {
+                                    addresses_v6_except.push(cidr);
+                                } else {
+                                    addresses_v6.push(cidr);
+                                }
+                            } else {
+                                has_unrecognized_match = true;
+                            }
+                        } else if let Some(cidr) = parse_ipv4_cidr_or_host_fw(addr_s) {
+                            parsed_any = true;
+                            if is_exc {
+                                addresses_except.push(cidr);
+                            } else {
+                                addresses.push(cidr);
+                            }
+                        } else {
+                            has_unrecognized_match = true;
+                        }
+                    }
+                    if !parsed_any {
+                        has_unrecognized_match = true;
+                    }
+                }
+                "prefix-list" => {
+                    let mut parsed_any = false;
+                    for (pl, pl_c) in fnode.ordered_children() {
+                        if !pl_c.active {
+                            continue;
+                        }
+                        parsed_any = true;
+                        if pl_c.children.get("except").is_some_and(|n| n.active) {
+                            prefix_list_except.push(pl.clone());
+                        } else {
+                            prefix_lists.push(pl.clone());
+                        }
+                    }
+                    if !parsed_any {
+                        has_unrecognized_match = true;
+                    }
+                }
+                "dscp" | "dscp-except" => {
+                    if fkey == "dscp-except" {
+                        dscp_except = true;
+                    }
+                    let mut parsed_any = false;
+                    for (ds, ds_c) in fnode.ordered_children() {
+                        if !ds_c.active {
+                            continue;
+                        }
+                        if ds_c.children.get("except").is_some_and(|n| n.active) {
+                            dscp_except = true;
+                        }
+                        if let Some(vals) = parse_dscp_or_range(ds) {
+                            parsed_any = true;
+                            for v in vals {
+                                if !dscps.contains(&v) {
+                                    dscps.push(v);
+                                }
+                            }
+                        } else {
+                            has_unrecognized_match = true;
+                        }
+                    }
+                    if !parsed_any {
+                        has_unrecognized_match = true;
+                    }
+                }
+                "icmp-code" | "icmp-code-except" => {
+                    if fkey == "icmp-code-except" {
+                        icmp_code_except = true;
+                    }
+                    let mut parsed_any = false;
+                    for (ic, ic_c) in fnode.ordered_children() {
+                        if !ic_c.active {
+                            continue;
+                        }
+                        if ic_c.children.get("except").is_some_and(|n| n.active) {
+                            icmp_code_except = true;
+                        }
+                        if let Some(code) = parse_icmp_code_token(ic, is_v6) {
+                            parsed_any = true;
+                            if !icmp_codes.contains(&code) {
+                                icmp_codes.push(code);
                             }
                         } else {
                             has_unrecognized_match = true;
@@ -1865,10 +2097,18 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
         destination_address_except,
         source_address_v6_except,
         destination_address_v6_except,
+        addresses,
+        addresses_except,
+        addresses_v6,
+        addresses_v6_except,
         source_prefix_lists,
         destination_prefix_lists,
         source_prefix_list_except,
         destination_prefix_list_except,
+        prefix_lists,
+        prefix_list_except,
+        dscps,
+        dscp_except,
         extra_protocols,
         protocol_except,
         extra_destination_ports,
@@ -1882,6 +2122,8 @@ fn parse_firewall_term(name: &str, is_v6: bool, tnode: &ConfigNode) -> FirewallT
         port_except,
         icmp_types,
         icmp_type_except,
+        icmp_codes,
+        icmp_code_except,
         tcp_established,
         tcp_initial,
         has_unrecognized_match,
@@ -1901,6 +2143,14 @@ pub struct FirewallEvalContext<'a> {
     pub icmp_type: Option<u8>,
     pub tcp_is_established: Option<bool>,
     pub tcp_is_initial: Option<bool>,
+}
+
+/// Optional extended packet metadata (`dscp` and `icmp_code`) for stateless firewall filters.
+/// Kept separate from `FirewallEvalContext` to preserve backwards-compatible struct literals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FirewallPacketMeta {
+    pub dscp: Option<u8>,
+    pub icmp_code: Option<u8>,
 }
 
 /// Detailed firewall filter evaluation outcome exposing FBF `routing-instance`, `packet-mode`,
@@ -1936,6 +2186,7 @@ fn term_matches_common(
     src_port: Option<u16>,
     dst_port: Option<u16>,
     ctx: &FirewallEvalContext<'_>,
+    meta: &FirewallPacketMeta,
 ) -> bool {
     if term.has_unrecognized_match {
         return false;
@@ -1944,6 +2195,20 @@ fn term_matches_common(
     if term.protocol != FirewallMatchProto::Any {
         let in_list = term.protocol == proto || term.extra_protocols.contains(&proto);
         if term.protocol_except {
+            if in_list {
+                return false;
+            }
+        } else if !in_list {
+            return false;
+        }
+    }
+
+    if !term.dscps.is_empty() {
+        let Some(d) = meta.dscp else {
+            return false;
+        };
+        let in_list = term.dscps.contains(&d);
+        if term.dscp_except {
             if in_list {
                 return false;
             }
@@ -2020,6 +2285,23 @@ fn term_matches_common(
         }
     }
 
+    if !term.icmp_codes.is_empty() {
+        if proto != FirewallMatchProto::Icmp {
+            return false;
+        }
+        let Some(ic) = meta.icmp_code else {
+            return false;
+        };
+        let in_list = term.icmp_codes.contains(&ic);
+        if term.icmp_code_except {
+            if in_list {
+                return false;
+            }
+        } else if !in_list {
+            return false;
+        }
+    }
+
     if term.tcp_established
         && (proto != FirewallMatchProto::Tcp || ctx.tcp_is_established != Some(true))
     {
@@ -2043,7 +2325,7 @@ fn prefix_list_matches_v6(opts: Option<&PolicyOptions>, name: &str, ip: Ipv6Addr
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_junos_firewall_v4_detailed(
+pub fn evaluate_junos_firewall_v4_with_meta(
     filter: &FirewallFilter,
     counters: &mut BTreeMap<String, u64>,
     src_ip: Ipv4Addr,
@@ -2052,6 +2334,7 @@ pub fn evaluate_junos_firewall_v4_detailed(
     src_port: Option<u16>,
     dst_port: Option<u16>,
     ctx: &FirewallEvalContext<'_>,
+    meta: &FirewallPacketMeta,
 ) -> FirewallEvalResult {
     let mut routing_instance = None;
     let mut policer = None;
@@ -2061,6 +2344,22 @@ pub fn evaluate_junos_firewall_v4_detailed(
 
     for term in &filter.terms {
         if term.has_unrecognized_match {
+            continue;
+        }
+        // Generic `from address` (matches src OR dst IP)
+        if !term.addresses.is_empty()
+            && !term
+                .addresses
+                .iter()
+                .any(|c| c.contains(src_ip) || c.contains(dst_ip))
+        {
+            continue;
+        }
+        if term
+            .addresses_except
+            .iter()
+            .any(|c| c.contains(src_ip) || c.contains(dst_ip))
+        {
             continue;
         }
         // Source address include + except
@@ -2092,6 +2391,21 @@ pub fn evaluate_junos_firewall_v4_detailed(
             .iter()
             .any(|c| c.contains(dst_ip))
         {
+            continue;
+        }
+        // Generic `from prefix-list` (matches src OR dst IP)
+        if !term.prefix_lists.is_empty()
+            && !term.prefix_lists.iter().any(|pl| {
+                prefix_list_matches_v4(ctx.policy_options, pl, src_ip)
+                    || prefix_list_matches_v4(ctx.policy_options, pl, dst_ip)
+            })
+        {
+            continue;
+        }
+        if term.prefix_list_except.iter().any(|pl| {
+            prefix_list_matches_v4(ctx.policy_options, pl, src_ip)
+                || prefix_list_matches_v4(ctx.policy_options, pl, dst_ip)
+        }) {
             continue;
         }
         // Prefix-list include + except
@@ -2126,7 +2440,7 @@ pub fn evaluate_junos_firewall_v4_detailed(
             continue;
         }
 
-        if !term_matches_common(term, proto, src_port, dst_port, ctx) {
+        if !term_matches_common(term, proto, src_port, dst_port, ctx, meta) {
             continue;
         }
         if let Some(cname) = &term.count_name {
@@ -2172,6 +2486,30 @@ pub fn evaluate_junos_firewall_v4_detailed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_junos_firewall_v4_detailed(
+    filter: &FirewallFilter,
+    counters: &mut BTreeMap<String, u64>,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: FirewallMatchProto,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    ctx: &FirewallEvalContext<'_>,
+) -> FirewallEvalResult {
+    evaluate_junos_firewall_v4_with_meta(
+        filter,
+        counters,
+        src_ip,
+        dst_ip,
+        proto,
+        src_port,
+        dst_port,
+        ctx,
+        &FirewallPacketMeta::default(),
+    )
+}
+
 pub fn evaluate_junos_firewall_v4(
     filter: &FirewallFilter,
     counters: &mut BTreeMap<String, u64>,
@@ -2195,7 +2533,7 @@ pub fn evaluate_junos_firewall_v4(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_junos_firewall_v6_detailed(
+pub fn evaluate_junos_firewall_v6_with_meta(
     filter: &FirewallFilter,
     counters: &mut BTreeMap<String, u64>,
     src_ip: Ipv6Addr,
@@ -2204,6 +2542,7 @@ pub fn evaluate_junos_firewall_v6_detailed(
     src_port: Option<u16>,
     dst_port: Option<u16>,
     ctx: &FirewallEvalContext<'_>,
+    meta: &FirewallPacketMeta,
 ) -> FirewallEvalResult {
     let mut routing_instance = None;
     let mut policer = None;
@@ -2213,6 +2552,22 @@ pub fn evaluate_junos_firewall_v6_detailed(
 
     for term in &filter.terms {
         if term.has_unrecognized_match {
+            continue;
+        }
+        // Generic `from address` (matches src OR dst IPv6)
+        if !term.addresses_v6.is_empty()
+            && !term
+                .addresses_v6
+                .iter()
+                .any(|c| c.contains(src_ip) || c.contains(dst_ip))
+        {
+            continue;
+        }
+        if term
+            .addresses_v6_except
+            .iter()
+            .any(|c| c.contains(src_ip) || c.contains(dst_ip))
+        {
             continue;
         }
         if term.source_address_v6.is_some() || !term.extra_source_addresses_v6.is_empty() {
@@ -2252,6 +2607,21 @@ pub fn evaluate_junos_firewall_v6_detailed(
         {
             continue;
         }
+        // Generic `from prefix-list` (matches src OR dst IPv6)
+        if !term.prefix_lists.is_empty()
+            && !term.prefix_lists.iter().any(|pl| {
+                prefix_list_matches_v6(ctx.policy_options, pl, src_ip)
+                    || prefix_list_matches_v6(ctx.policy_options, pl, dst_ip)
+            })
+        {
+            continue;
+        }
+        if term.prefix_list_except.iter().any(|pl| {
+            prefix_list_matches_v6(ctx.policy_options, pl, src_ip)
+                || prefix_list_matches_v6(ctx.policy_options, pl, dst_ip)
+        }) {
+            continue;
+        }
         if !term.source_prefix_lists.is_empty()
             && !term
                 .source_prefix_lists
@@ -2282,7 +2652,7 @@ pub fn evaluate_junos_firewall_v6_detailed(
         {
             continue;
         }
-        if !term_matches_common(term, proto, src_port, dst_port, ctx) {
+        if !term_matches_common(term, proto, src_port, dst_port, ctx, meta) {
             continue;
         }
         if let Some(cname) = &term.count_name {
@@ -2326,6 +2696,30 @@ pub fn evaluate_junos_firewall_v6_detailed(
         syslog,
         matched_term: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_junos_firewall_v6_detailed(
+    filter: &FirewallFilter,
+    counters: &mut BTreeMap<String, u64>,
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    proto: FirewallMatchProto,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    ctx: &FirewallEvalContext<'_>,
+) -> FirewallEvalResult {
+    evaluate_junos_firewall_v6_with_meta(
+        filter,
+        counters,
+        src_ip,
+        dst_ip,
+        proto,
+        src_port,
+        dst_port,
+        ctx,
+        &FirewallPacketMeta::default(),
+    )
 }
 
 pub fn evaluate_junos_firewall_v6(

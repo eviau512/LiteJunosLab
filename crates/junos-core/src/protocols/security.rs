@@ -4,8 +4,130 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::junos::config_tree::ConfigNode;
 use crate::model::{Device, DeviceId, DeviceKind, Ipv4Cidr, Ipv6Cidr, RouteNextHop, Topology};
+use crate::protocols::firewall_policy::{parse_icmp_code_token, parse_icmp_type_token};
 use crate::protocols::ospf::discover_l2_peers_v4;
 use crate::protocols::types::{NatKind, NatMatchScope, NatPool, NatRule, RoutingProtocol};
+
+/// Standard Junos SRX ALGs enabled by default unless explicitly disabled under `[edit security alg]`.
+pub const STANDARD_JUNOS_ALGS: &[&str] = &[
+    "dns",
+    "ftp",
+    "h323",
+    "mgcp",
+    "msrpc",
+    "pptp",
+    "rsh",
+    "rtsp",
+    "sccp",
+    "sip",
+    "sql",
+    "sunrpc",
+    "talk",
+    "tftp",
+    "ike-esp-nat",
+];
+
+/// Built-in `junos-*` application catalog (`(name, summary)`) for policy matching and `show applications`.
+pub const BUILTIN_JUNOS_APPLICATIONS: &[(&str, &str)] = &[
+    ("junos-bgp", "tcp/179"),
+    ("junos-dhcp-client", "udp/68"),
+    ("junos-dhcp-server", "udp/67"),
+    ("junos-dns-tcp", "tcp/53"),
+    ("junos-dns-udp", "udp/53"),
+    ("junos-esp", "ip/50 (ESP)"),
+    ("junos-ftp", "tcp/21"),
+    ("junos-gre", "ip/47 (GRE)"),
+    ("junos-http", "tcp/80"),
+    ("junos-https", "tcp/443"),
+    ("junos-icmp-all", "icmp (all)"),
+    ("junos-icmp-ping", "icmp (echo-request)"),
+    ("junos-icmp6-all", "icmp6 (all)"),
+    ("junos-icmp6-ping", "icmp6 (type 128)"),
+    ("junos-ike", "udp/500"),
+    ("junos-ike-nat", "udp/4500"),
+    ("junos-imap", "tcp/143"),
+    ("junos-ldap", "tcp/389"),
+    ("junos-ldaps", "tcp/636"),
+    ("junos-ntp", "udp/123"),
+    ("junos-ping", "icmp (echo-request)"),
+    ("junos-pop3", "tcp/110"),
+    ("junos-rdp", "tcp/3389"),
+    ("junos-smtp", "tcp/25"),
+    ("junos-snmp", "udp/161"),
+    ("junos-ssh", "tcp/22"),
+    ("junos-syslog", "udp/514"),
+    ("junos-telnet", "tcp/23"),
+    ("junos-tftp", "udp/69"),
+    ("junos-traceroute", "udp/33434-33523"),
+];
+
+/// Deterministic shared ESP SPI helper using FNV-1a 32-bit over `vpn_name`:
+/// - `outbound == true`: `0x8000_0000 | (h & 0x7fff_ffff)`
+/// - `outbound == false`: `0x4000_0000 | (h & 0x3fff_ffff)`
+///
+/// Guaranteed non-zero and consistent across `security.rs`, `engine.rs`, and `cli_show.rs`.
+pub fn compute_esp_spi(vpn_name: &str, outbound: bool) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in vpn_name.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if outbound {
+        0x8000_0000 | (h & 0x7fff_ffff)
+    } else {
+        0x4000_0000 | (h & 0x3fff_ffff)
+    }
+}
+
+/// Returns true if `dev` explicitly configures `security forwarding-options family <family> mode packet-based`
+/// (honoring `apply-groups` via `effective_active_config`).
+pub fn is_explicit_packet_mode_family(dev: &Device, family: &str) -> bool {
+    let Some(active) = crate::protocols::expanded_active(dev) else {
+        return false;
+    };
+    active
+        .get_path(&[
+            "security".into(),
+            "forwarding-options".into(),
+            "family".into(),
+            family.into(),
+            "mode".into(),
+        ])
+        .filter(|n| n.active)
+        .is_some_and(|node| node.children.get("packet-based").is_some_and(|c| c.active))
+}
+
+/// Returns true if `dev` explicitly configures `security forwarding-options family inet mode packet-based`
+/// (honoring `apply-groups` via `effective_active_config`).
+pub fn is_explicit_packet_mode_v4(dev: &Device) -> bool {
+    is_explicit_packet_mode_family(dev, "inet")
+}
+
+/// Returns true if `dev` explicitly configures `security forwarding-options family inet6 mode packet-based`
+/// (honoring `apply-groups` via `effective_active_config`).
+pub fn is_explicit_packet_mode_v6(dev: &Device) -> bool {
+    is_explicit_packet_mode_family(dev, "inet6")
+}
+
+/// Device-aware host-inbound protocol check honoring explicit SRX `family inet mode packet-based`.
+/// Returns `true` for `DeviceKind::Srx` when `is_explicit_packet_mode_v4(dev)` is active;
+/// otherwise delegates to `dev.security.allows_host_inbound_protocol_for_kind(dev.kind, iface, proto)`.
+pub fn allows_host_inbound_protocol_for_dev(dev: &Device, iface: &str, proto: &str) -> bool {
+    if dev.kind == DeviceKind::Srx && is_explicit_packet_mode_v4(dev) {
+        return true;
+    }
+    dev.security
+        .allows_host_inbound_protocol_for_kind(dev.kind, iface, proto)
+}
+
+/// Device-aware host-inbound system-service check honoring explicit SRX `family inet mode packet-based`.
+pub fn allows_host_inbound_service_for_dev(dev: &Device, iface: &str, svc: &str) -> bool {
+    if dev.kind == DeviceKind::Srx && is_explicit_packet_mode_v4(dev) {
+        return true;
+    }
+    dev.security
+        .allows_host_inbound_service_for_kind(dev.kind, iface, svc)
+}
 
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
     node.ordered_children()
@@ -101,18 +223,59 @@ pub struct AddressSet {
     pub address_sets: Vec<String>,
 }
 
+/// Junos SRX `wildcard-address <ip>/<mask>`: bit `1` in `mask` means must-match,
+/// bit `0` means wildcard (don't care): `(candidate & mask) == (addr & mask)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WildcardAddressV4 {
+    pub addr: Ipv4Addr,
+    pub mask: Ipv4Addr,
+}
+
+impl WildcardAddressV4 {
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        (u32::from(ip) & u32::from(self.mask)) == (u32::from(self.addr) & u32::from(self.mask))
+    }
+}
+
+/// Junos SRX `range-address <start> to <end>` inclusive IPv4 range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressRangeV4 {
+    pub start: Ipv4Addr,
+    pub end: Ipv4Addr,
+}
+
+impl AddressRangeV4 {
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        let v = u32::from(ip);
+        let lo = u32::from(self.start).min(u32::from(self.end));
+        let hi = u32::from(self.start).max(u32::from(self.end));
+        (lo..=hi).contains(&v)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecurityAddressBook {
     pub addresses: BTreeMap<String, Ipv4Cidr>,
     #[serde(default)]
     pub addresses_v6: BTreeMap<String, Ipv6Cidr>,
+    #[serde(default)]
+    pub wildcard_addresses: BTreeMap<String, WildcardAddressV4>,
+    #[serde(default)]
+    pub range_addresses: BTreeMap<String, AddressRangeV4>,
+    #[serde(default)]
+    pub range_addresses_v6: BTreeMap<String, (Ipv6Addr, Ipv6Addr)>,
     pub address_sets: BTreeMap<String, AddressSet>,
     pub attaches: Vec<String>,
 }
 
 impl SecurityAddressBook {
     pub fn is_empty(&self) -> bool {
-        self.addresses.is_empty() && self.addresses_v6.is_empty() && self.address_sets.is_empty()
+        self.addresses.is_empty()
+            && self.addresses_v6.is_empty()
+            && self.wildcard_addresses.is_empty()
+            && self.range_addresses.is_empty()
+            && self.range_addresses_v6.is_empty()
+            && self.address_sets.is_empty()
     }
 }
 
@@ -135,6 +298,8 @@ pub struct ApplicationTerm {
     pub destination_port: Option<(u16, u16)>,
     pub source_port: Option<(u16, u16)>,
     pub icmp_type: Option<u8>,
+    #[serde(default)]
+    pub icmp_code: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -144,6 +309,8 @@ pub struct ApplicationDef {
     pub destination_port: Option<(u16, u16)>,
     pub source_port: Option<(u16, u16)>,
     pub icmp_type: Option<u8>,
+    #[serde(default)]
+    pub icmp_code: Option<u8>,
     pub terms: Vec<ApplicationTerm>,
 }
 
@@ -180,6 +347,10 @@ pub struct SecurityPolicyRule {
     pub log_session_close: bool,
     pub count: bool,
     pub hit_count: u64,
+    #[serde(default)]
+    pub tunnel_ipsec_vpn: Option<String>,
+    #[serde(default)]
+    pub pair_policy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +605,10 @@ pub struct SecurityState {
     pub proxy_arp_entries: Vec<ProxyArpEntry>,
     #[serde(default)]
     pub proxy_arp_ranges: BTreeMap<String, Vec<Ipv4Cidr>>,
+    #[serde(default)]
+    pub management_zone: Option<SecurityZone>,
+    #[serde(default)]
+    pub disabled_algs: BTreeSet<String>,
 }
 
 impl SecurityState {
@@ -474,8 +649,36 @@ impl SecurityState {
         None
     }
 
+    pub fn management_zone(&self) -> Option<&SecurityZone> {
+        self.management_zone.as_ref()
+    }
+
+    pub fn is_management_zone_interface(&self, if_name: &str) -> bool {
+        self.management_zone
+            .as_ref()
+            .is_some_and(|mz| mz.interfaces.iter().any(|zi| zone_if_matches(zi, if_name)))
+    }
+
+    /// Returns whether the named Junos ALG is enabled. Standard Junos ALGs default to `true`
+    /// unless explicitly disabled via `[edit security alg <alg> disable]`.
+    pub fn alg_enabled(&self, name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        if self.disabled_algs.contains(&low) {
+            return false;
+        }
+        STANDARD_JUNOS_ALGS.contains(&low.as_str())
+    }
+
+    fn host_inbound_zone_for_interface(&self, if_name: &str) -> Option<&SecurityZone> {
+        self.zone_for_interface(if_name).or_else(|| {
+            self.management_zone
+                .as_ref()
+                .filter(|mz| mz.interfaces.iter().any(|zi| zone_if_matches(zi, if_name)))
+        })
+    }
+
     pub fn allows_host_inbound_service(&self, if_name: &str, service: &str) -> bool {
-        let Some(zone) = self.zone_for_interface(if_name) else {
+        let Some(zone) = self.host_inbound_zone_for_interface(if_name) else {
             return true;
         };
         let Some(hit) = self.effective_host_inbound(zone, if_name) else {
@@ -485,7 +688,7 @@ impl SecurityState {
     }
 
     pub fn allows_host_inbound_protocol(&self, if_name: &str, proto: &str) -> bool {
-        let Some(zone) = self.zone_for_interface(if_name) else {
+        let Some(zone) = self.host_inbound_zone_for_interface(if_name) else {
             return true;
         };
         let Some(hit) = self.effective_host_inbound(zone, if_name) else {
@@ -495,16 +698,16 @@ impl SecurityState {
     }
 
     /// SRX-aware host-inbound service check:
-    /// On `DeviceKind::Srx`, an interface not bound to any security zone is denied by default
-    /// (Junos SRX Default Deny for unbound interfaces), whereas non-SRX devices without zones
-    /// remain permitted.
+    /// On `DeviceKind::Srx`, an interface not bound to any security zone (or `functional-zone management`)
+    /// is denied by default (Junos SRX Default Deny for unbound interfaces), whereas non-SRX devices
+    /// without zones remain permitted.
     pub fn allows_host_inbound_service_for_kind(
         &self,
         kind: DeviceKind,
         if_name: &str,
         service: &str,
     ) -> bool {
-        let Some(zone) = self.zone_for_interface(if_name) else {
+        let Some(zone) = self.host_inbound_zone_for_interface(if_name) else {
             return kind != DeviceKind::Srx;
         };
         let Some(hit) = self.effective_host_inbound(zone, if_name) else {
@@ -514,20 +717,206 @@ impl SecurityState {
     }
 
     /// SRX-aware host-inbound protocol check:
-    /// On `DeviceKind::Srx`, an interface not bound to any security zone is denied by default.
+    /// On `DeviceKind::Srx`, an interface not bound to any security zone (or `functional-zone management`)
+    /// is denied by default.
     pub fn allows_host_inbound_protocol_for_kind(
         &self,
         kind: DeviceKind,
         if_name: &str,
         proto: &str,
     ) -> bool {
-        let Some(zone) = self.zone_for_interface(if_name) else {
+        let Some(zone) = self.host_inbound_zone_for_interface(if_name) else {
             return kind != DeviceKind::Srx;
         };
         let Some(hit) = self.effective_host_inbound(zone, if_name) else {
             return false;
         };
         hit.allows_protocol(proto)
+    }
+
+    /// Finds the policy-based `IpsecVpn` bound to a permitted security policy (`then permit tunnel ipsec-vpn <vpn>`).
+    pub fn find_policy_based_ipsec_vpn(
+        &self,
+        from_zone: &str,
+        to_zone: &str,
+        policy_name: &str,
+    ) -> Option<&IpsecVpn> {
+        let pol = self
+            .policies
+            .iter()
+            .find(|p| {
+                p.enabled
+                    && p.from_zone == from_zone
+                    && p.to_zone == to_zone
+                    && p.name == policy_name
+            })
+            .or_else(|| {
+                self.global_policies.iter().find(|p| {
+                    p.enabled
+                        && p.name == policy_name
+                        && (p.from_zone == "any" || p.from_zone == from_zone)
+                        && (p.to_zone == "any" || p.to_zone == to_zone)
+                })
+            })?;
+        if pol.action != SecurityPolicyAction::Permit {
+            return None;
+        }
+        let vpn_name = pol.tunnel_ipsec_vpn.as_deref()?;
+        self.ipsec_vpns.get(vpn_name)
+    }
+
+    /// Finds a matching enabled policy-based IPsec rule and its `IpsecVpn` for an outbound IPv4 flow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_policy_tunnel_for_flow(
+        &self,
+        from_zone: &str,
+        to_zone: &str,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+    ) -> Option<(&SecurityPolicyRule, &IpsecVpn)> {
+        self.find_policy_tunnel_for_flow_with_icmp(
+            from_zone, to_zone, src_ip, dst_ip, proto, src_port, dst_port, None, None,
+        )
+    }
+
+    /// ICMP-aware variant of `find_policy_tunnel_for_flow`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_policy_tunnel_for_flow_with_icmp(
+        &self,
+        from_zone: &str,
+        to_zone: &str,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+        icmp_type: Option<u8>,
+        icmp_code: Option<u8>,
+    ) -> Option<(&SecurityPolicyRule, &IpsecVpn)> {
+        let src = IpAddr::V4(src_ip);
+        let dst = IpAddr::V4(dst_ip);
+        for pol in self
+            .policies
+            .iter()
+            .filter(|p| p.enabled && p.from_zone == from_zone && p.to_zone == to_zone)
+            .chain(self.global_policies.iter().filter(|p| {
+                p.enabled
+                    && (p.from_zone == "any" || p.from_zone == from_zone)
+                    && (p.to_zone == "any" || p.to_zone == to_zone)
+            }))
+        {
+            if policy_matches_ip_icmp(
+                self, pol, from_zone, to_zone, src, dst, proto, src_port, dst_port, icmp_type,
+                icmp_code,
+            ) {
+                if pol.action == SecurityPolicyAction::Permit {
+                    if let Some(vpn_name) = pol.tunnel_ipsec_vpn.as_deref() {
+                        if let Some(vpn) = self.ipsec_vpns.get(vpn_name) {
+                            return Some((pol, vpn));
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Finds an inbound IPsec VPN matching the remote WAN peer IP (and optional SPI preference).
+    /// Prefers established VPNs and exact SPI match when available, while falling back to the
+    /// peer-matched VPN when peers use distinct local VPN names (e.g. `vpn-branch` vs `vpn-hq`).
+    pub fn find_inbound_ipsec_vpn_by_peer(
+        &self,
+        peer_wan_ip: Ipv4Addr,
+        spi: Option<u32>,
+    ) -> Option<&IpsecVpn> {
+        let matching: Vec<&IpsecVpn> = self
+            .ipsec_vpns
+            .values()
+            .filter(|vpn| {
+                !vpn.sa_cleared
+                    && vpn
+                        .ike_gateway
+                        .as_deref()
+                        .and_then(|g| self.ike_gateways.get(g))
+                        .is_some_and(|gw| !gw.sa_cleared && gw.address == Some(peer_wan_ip))
+            })
+            .collect();
+        if let Some(target_spi) = spi {
+            if let Some(exact) = matching.iter().copied().find(|v| {
+                v.established
+                    && (compute_esp_spi(&v.name, false) == target_spi
+                        || compute_esp_spi(&v.name, true) == target_spi)
+            }) {
+                return Some(exact);
+            }
+        }
+        matching
+            .iter()
+            .copied()
+            .find(|v| v.established)
+            .or_else(|| matching.first().copied())
+    }
+
+    /// Finds an IPsec VPN matching `(local_ip, remote_ip)` outer WAN tunnel endpoints.
+    /// Prefers established VPNs and explicit `local-address == Some(local_ip)`.
+    pub fn find_ipsec_vpn_for_wan_peer(
+        &self,
+        local_ip: Ipv4Addr,
+        remote_ip: Ipv4Addr,
+    ) -> Option<&IpsecVpn> {
+        let matching: Vec<(&IpsecVpn, bool)> = self
+            .ipsec_vpns
+            .values()
+            .filter_map(|vpn| {
+                if vpn.sa_cleared {
+                    return None;
+                }
+                let gw = vpn
+                    .ike_gateway
+                    .as_deref()
+                    .and_then(|g| self.ike_gateways.get(g))?;
+                if gw.sa_cleared || gw.address != Some(remote_ip) {
+                    return None;
+                }
+                match gw.local_address {
+                    Some(la) if la == local_ip => Some((vpn, true)),
+                    None => Some((vpn, false)),
+                    Some(_) => None,
+                }
+            })
+            .collect();
+        matching
+            .iter()
+            .find(|(v, exact_la)| v.established && *exact_la)
+            .or_else(|| matching.iter().find(|(v, _)| v.established))
+            .or_else(|| matching.iter().find(|(_, exact_la)| *exact_la))
+            .or_else(|| matching.first())
+            .map(|(v, _)| *v)
+    }
+
+    /// Returns `(from_zone, to_zone)` of an enabled inbound policy referencing `vpn_name`
+    /// (useful when decapsulating outer ESP for a policy-based VPN).
+    pub fn find_policy_based_inbound_zone(&self, vpn_name: &str) -> Option<(&str, &str)> {
+        self.policies
+            .iter()
+            .find(|p| {
+                p.enabled
+                    && p.action == SecurityPolicyAction::Permit
+                    && p.tunnel_ipsec_vpn.as_deref() == Some(vpn_name)
+                    && p.pair_policy.is_some()
+            })
+            .or_else(|| {
+                self.policies.iter().find(|p| {
+                    p.enabled
+                        && p.action == SecurityPolicyAction::Permit
+                        && p.tunnel_ipsec_vpn.as_deref() == Some(vpn_name)
+                })
+            })
+            .map(|p| (p.from_zone.as_str(), p.to_zone.as_str()))
     }
 
     /// Checks whether outbound transit traffic `(src, dst)` is permitted by the IPsec VPN's
@@ -828,10 +1217,22 @@ impl SecurityState {
                 if let Some(cidr) = book.addresses.get(addr_name) {
                     return cidr.contains(v4);
                 }
+                if let Some(wild) = book.wildcard_addresses.get(addr_name) {
+                    return wild.contains(v4);
+                }
+                if let Some(rng) = book.range_addresses.get(addr_name) {
+                    return rng.contains(v4);
+                }
             }
             IpAddr::V6(v6) => {
                 if let Some(cidr) = book.addresses_v6.get(addr_name) {
                     return cidr.contains(v6);
+                }
+                if let Some(&(s, e)) = book.range_addresses_v6.get(addr_name) {
+                    let v = u128::from(v6);
+                    let lo = u128::from(s).min(u128::from(e));
+                    let hi = u128::from(s).max(u128::from(e));
+                    return (lo..=hi).contains(&v);
                 }
             }
         }
@@ -857,16 +1258,40 @@ impl SecurityState {
         src_port: u16,
         dst_port: u16,
     ) -> bool {
-        let mut visited = BTreeSet::new();
-        self.resolve_app_inner(app_name, proto, src_port, dst_port, &mut visited)
+        self.resolve_application_match_icmp(app_name, proto, src_port, dst_port, None, None)
     }
 
+    /// Resolves application matching including optional ICMP/ICMPv6 `(icmp_type, icmp_code)`.
+    pub fn resolve_application_match_icmp(
+        &self,
+        app_name: &str,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+        icmp_type: Option<u8>,
+        icmp_code: Option<u8>,
+    ) -> bool {
+        let mut visited = BTreeSet::new();
+        self.resolve_app_inner(
+            app_name,
+            proto,
+            src_port,
+            dst_port,
+            icmp_type,
+            icmp_code,
+            &mut visited,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve_app_inner(
         &self,
         app_name: &str,
         proto: u8,
         src_port: u16,
         dst_port: u16,
+        icmp_type: Option<u8>,
+        icmp_code: Option<u8>,
         visited: &mut BTreeSet<String>,
     ) -> bool {
         if app_name == "any" {
@@ -882,9 +1307,13 @@ impl SecurityState {
                         t.protocol.as_deref(),
                         t.source_port,
                         t.destination_port,
+                        t.icmp_type,
+                        t.icmp_code,
                         proto,
                         src_port,
                         dst_port,
+                        icmp_type,
+                        icmp_code,
                     )
                 });
             }
@@ -892,17 +1321,23 @@ impl SecurityState {
                 app.protocol.as_deref(),
                 app.source_port,
                 app.destination_port,
+                app.icmp_type,
+                app.icmp_code,
                 proto,
                 src_port,
                 dst_port,
+                icmp_type,
+                icmp_code,
             );
         }
         if let Some(members) = self.application_sets.get(app_name) {
-            return members
-                .iter()
-                .any(|m| self.resolve_app_inner(m, proto, src_port, dst_port, visited));
+            return members.iter().any(|m| {
+                self.resolve_app_inner(
+                    m, proto, src_port, dst_port, icmp_type, icmp_code, visited,
+                )
+            });
         }
-        match_builtin_junos_application(app_name, proto, dst_port)
+        match_builtin_junos_application(app_name, proto, dst_port, icmp_type)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -942,6 +1377,34 @@ impl SecurityState {
         dst_port: u16,
         increment_hit: bool,
     ) -> Option<(String, SecurityPolicyAction, bool, bool)> {
+        self.evaluate_policies_ip_with_icmp(
+            from_zone,
+            to_zone,
+            src_ip,
+            dst_ip,
+            proto,
+            src_port,
+            dst_port,
+            None,
+            None,
+            increment_hit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_policies_ip_with_icmp(
+        &mut self,
+        from_zone: &str,
+        to_zone: &str,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+        icmp_type: Option<u8>,
+        icmp_code: Option<u8>,
+        increment_hit: bool,
+    ) -> Option<(String, SecurityPolicyAction, bool, bool)> {
         if !self.has_security_enforcement() {
             return None;
         }
@@ -951,8 +1414,9 @@ impl SecurityState {
             if !pol.enabled || pol.from_zone != from_zone || pol.to_zone != to_zone {
                 continue;
             }
-            if policy_matches_ip(
+            if policy_matches_ip_icmp(
                 &lookup, pol, from_zone, to_zone, src_ip, dst_ip, proto, src_port, dst_port,
+                icmp_type, icmp_code,
             ) {
                 if increment_hit {
                     pol.hit_count += 1;
@@ -974,8 +1438,133 @@ impl SecurityState {
             if !fz_ok || !tz_ok {
                 continue;
             }
-            if policy_matches_ip(
+            if policy_matches_ip_icmp(
                 &lookup, pol, from_zone, to_zone, src_ip, dst_ip, proto, src_port, dst_port,
+                icmp_type, icmp_code,
+            ) {
+                if increment_hit {
+                    pol.hit_count += 1;
+                }
+                return Some((
+                    pol.name.clone(),
+                    pol.action,
+                    pol.log_session_init,
+                    pol.log_session_close,
+                ));
+            }
+        }
+        let default_action = if self.default_policy_permit {
+            SecurityPolicyAction::Permit
+        } else {
+            SecurityPolicyAction::Deny
+        };
+        Some(("default-policy".to_string(), default_action, false, false))
+    }
+
+    /// Returns true if any enabled security policy targets `to-zone junos-host` from `from_zone`.
+    pub fn has_junos_host_policies(&self, from_zone: &str) -> bool {
+        self.policies
+            .iter()
+            .any(|p| p.enabled && p.from_zone == from_zone && p.to_zone == "junos-host")
+            || self.global_policies.iter().any(|p| {
+                p.enabled
+                    && p.to_zone == "junos-host"
+                    && (p.from_zone == "any" || p.from_zone == from_zone)
+            })
+    }
+
+    /// Evaluates Junos SRX `from-zone <from_zone> to-zone junos-host` policies for traffic
+    /// terminating on the SRX itself (after `host-inbound-traffic` has permitted the service).
+    /// Returns `None` if no `junos-host` policies exist for `from_zone` (Junos opt-in semantics).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_junos_host_policy(
+        &mut self,
+        from_zone: &str,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+        increment_hit: bool,
+    ) -> Option<(String, SecurityPolicyAction, bool, bool)> {
+        self.evaluate_junos_host_policy_with_icmp(
+            from_zone,
+            src_ip,
+            dst_ip,
+            proto,
+            src_port,
+            dst_port,
+            None,
+            None,
+            increment_hit,
+        )
+    }
+
+    /// ICMP-aware variant of `evaluate_junos_host_policy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_junos_host_policy_with_icmp(
+        &mut self,
+        from_zone: &str,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        proto: u8,
+        src_port: u16,
+        dst_port: u16,
+        icmp_type: Option<u8>,
+        icmp_code: Option<u8>,
+        increment_hit: bool,
+    ) -> Option<(String, SecurityPolicyAction, bool, bool)> {
+        if !self.has_junos_host_policies(from_zone) {
+            return None;
+        }
+        let lookup = self.clone();
+        for pol in &mut self.policies {
+            if !pol.enabled || pol.from_zone != from_zone || pol.to_zone != "junos-host" {
+                continue;
+            }
+            if policy_matches_ip_icmp(
+                &lookup,
+                pol,
+                from_zone,
+                "junos-host",
+                src_ip,
+                dst_ip,
+                proto,
+                src_port,
+                dst_port,
+                icmp_type,
+                icmp_code,
+            ) {
+                if increment_hit {
+                    pol.hit_count += 1;
+                }
+                return Some((
+                    pol.name.clone(),
+                    pol.action,
+                    pol.log_session_init,
+                    pol.log_session_close,
+                ));
+            }
+        }
+        for pol in &mut self.global_policies {
+            if !pol.enabled || pol.to_zone != "junos-host" {
+                continue;
+            }
+            if pol.from_zone != "any" && pol.from_zone != from_zone {
+                continue;
+            }
+            if policy_matches_ip_icmp(
+                &lookup,
+                pol,
+                from_zone,
+                "junos-host",
+                src_ip,
+                dst_ip,
+                proto,
+                src_port,
+                dst_port,
+                icmp_type,
+                icmp_code,
             ) {
                 if increment_hit {
                     pol.hit_count += 1;
@@ -1599,7 +2188,7 @@ pub fn parse_protocol_name_or_num(s: &str) -> Option<u8> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn policy_matches_ip(
+fn policy_matches_ip_icmp(
     state: &SecurityState,
     pol: &SecurityPolicyRule,
     from_zone: &str,
@@ -1609,6 +2198,8 @@ fn policy_matches_ip(
     proto: u8,
     src_port: u16,
     dst_port: u16,
+    icmp_type: Option<u8>,
+    icmp_code: Option<u8>,
 ) -> bool {
     let src_ok = pol.source_addresses.is_empty()
         || pol
@@ -1627,19 +2218,25 @@ fn policy_matches_ip(
         return false;
     }
     pol.applications.is_empty()
-        || pol
-            .applications
-            .iter()
-            .any(|app| state.resolve_application_match(app, proto, src_port, dst_port))
+        || pol.applications.iter().any(|app| {
+            state.resolve_application_match_icmp(
+                app, proto, src_port, dst_port, icmp_type, icmp_code,
+            )
+        })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_app_fields(
     app_proto: Option<&str>,
     app_sport: Option<(u16, u16)>,
     app_dport: Option<(u16, u16)>,
+    app_icmp_type: Option<u8>,
+    app_icmp_code: Option<u8>,
     pkt_proto: u8,
     pkt_sport: u16,
     pkt_dport: u16,
+    pkt_icmp_type: Option<u8>,
+    pkt_icmp_code: Option<u8>,
 ) -> bool {
     if let Some(p) = app_proto {
         let low = p.to_ascii_lowercase();
@@ -1662,14 +2259,41 @@ fn match_app_fields(
             return false;
         }
     }
+    if let Some(req_type) = app_icmp_type {
+        if pkt_proto != 1 && pkt_proto != 58 {
+            return false;
+        }
+        if pkt_icmp_type != Some(req_type) {
+            return false;
+        }
+    }
+    if let Some(req_code) = app_icmp_code {
+        if pkt_proto != 1 && pkt_proto != 58 {
+            return false;
+        }
+        if pkt_icmp_code != Some(req_code) {
+            return false;
+        }
+    }
     true
 }
 
-fn match_builtin_junos_application(name: &str, proto: u8, dst_port: u16) -> bool {
+fn match_builtin_junos_application(
+    name: &str,
+    proto: u8,
+    dst_port: u16,
+    icmp_type: Option<u8>,
+) -> bool {
     match name.to_ascii_lowercase().as_str() {
         "any" => true,
-        "junos-icmp-all" | "junos-ping" | "junos-icmp-ping" => proto == 1,
-        "junos-icmp6-all" | "junos-icmp6-ping" | "junos-pingv6" => proto == 58,
+        "junos-icmp-all" => proto == 1,
+        "junos-ping" | "junos-icmp-ping" => {
+            proto == 1 && icmp_type.is_none_or(|t| t == 8)
+        }
+        "junos-icmp6-all" => proto == 58,
+        "junos-icmp6-ping" | "junos-pingv6" => {
+            proto == 58 && icmp_type.is_none_or(|t| t == 128)
+        }
         "junos-http" => proto == 6 && dst_port == 80,
         "junos-https" => proto == 6 && dst_port == 443,
         "junos-ssh" => proto == 6 && dst_port == 22,
@@ -1679,10 +2303,22 @@ fn match_builtin_junos_application(name: &str, proto: u8, dst_port: u16) -> bool
         "junos-ftp" => proto == 6 && dst_port == 21,
         "junos-tftp" => proto == 17 && dst_port == 69,
         "junos-smtp" => proto == 6 && dst_port == 25,
+        "junos-pop3" => proto == 6 && dst_port == 110,
+        "junos-imap" => proto == 6 && dst_port == 143,
         "junos-snmp" => proto == 17 && dst_port == 161,
         "junos-ntp" => proto == 17 && dst_port == 123,
         "junos-dhcp-client" => proto == 17 && dst_port == 68,
         "junos-dhcp-server" => proto == 17 && dst_port == 67,
+        "junos-bgp" => proto == 6 && dst_port == 179,
+        "junos-ike" => proto == 17 && dst_port == 500,
+        "junos-ike-nat" => proto == 17 && dst_port == 4500,
+        "junos-gre" => proto == 47,
+        "junos-esp" => proto == 50,
+        "junos-rdp" => proto == 6 && dst_port == 3389,
+        "junos-syslog" => proto == 17 && dst_port == 514,
+        "junos-ldap" => proto == 6 && dst_port == 389,
+        "junos-ldaps" => proto == 6 && dst_port == 636,
+        "junos-traceroute" => proto == 17 && (33434..=33523).contains(&dst_port),
         _ => false,
     }
 }
@@ -1712,8 +2348,15 @@ fn parse_single_port(s: &str) -> Option<u16> {
         "tftp" => Some(69),
         "smtp" => Some(25),
         "pop3" => Some(110),
+        "imap" => Some(143),
         "snmp" => Some(161),
         "ntp" => Some(123),
+        "bgp" => Some(179),
+        "ldap" => Some(389),
+        "ldaps" => Some(636),
+        "isakmp" | "ike" => Some(500),
+        "syslog" => Some(514),
+        "rdp" => Some(3389),
         "bootps" | "dhcps" => Some(67),
         "bootpc" | "dhcpc" => Some(68),
         _ => None,
@@ -1751,6 +2394,84 @@ fn parse_host_inbound_node(node: &ConfigNode) -> HostInboundTraffic {
     hit
 }
 
+fn parse_wildcard_address_v4(node: &ConfigNode) -> Option<WildcardAddressV4> {
+    for (k, c) in node.ordered_children() {
+        if !c.active {
+            continue;
+        }
+        if let Some((ip_s, mask_s)) = k.split_once('/') {
+            if let (Ok(addr), Ok(mask)) = (ip_s.parse::<Ipv4Addr>(), mask_s.parse::<Ipv4Addr>()) {
+                return Some(WildcardAddressV4 { addr, mask });
+            }
+        } else if let Ok(addr) = k.parse::<Ipv4Addr>() {
+            if let Some(mask) = first_active_key(c).and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+                return Some(WildcardAddressV4 { addr, mask });
+            }
+        }
+    }
+    None
+}
+
+fn parse_range_address_v4(node: &ConfigNode) -> Option<AddressRangeV4> {
+    for (k, c) in node.ordered_children() {
+        if !c.active || k == "to" {
+            continue;
+        }
+        let Some(start) = parse_ipv4_cidr_or_host(k).map(|cidr| cidr.addr) else {
+            continue;
+        };
+        let end = c
+            .children
+            .get("to")
+            .filter(|n| n.active)
+            .and_then(first_active_key)
+            .or_else(|| {
+                node.children
+                    .get("to")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+            })
+            .and_then(|s| parse_ipv4_cidr_or_host(s).map(|cidr| cidr.addr));
+        if let Some(end) = end {
+            return Some(AddressRangeV4 { start, end });
+        }
+    }
+    None
+}
+
+fn parse_ipv6_addr_or_cidr(s: &str) -> Option<Ipv6Addr> {
+    s.parse::<Ipv6Addr>()
+        .ok()
+        .or_else(|| s.parse::<Ipv6Cidr>().ok().map(|c| c.addr))
+}
+
+fn parse_range_address_v6(node: &ConfigNode) -> Option<(Ipv6Addr, Ipv6Addr)> {
+    for (k, c) in node.ordered_children() {
+        if !c.active || k == "to" {
+            continue;
+        }
+        let Some(start) = parse_ipv6_addr_or_cidr(k) else {
+            continue;
+        };
+        let end = c
+            .children
+            .get("to")
+            .filter(|n| n.active)
+            .and_then(first_active_key)
+            .or_else(|| {
+                node.children
+                    .get("to")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+            })
+            .and_then(|s| parse_ipv6_addr_or_cidr(s));
+        if let Some(end) = end {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
 fn parse_address_book_node(node: &ConfigNode) -> SecurityAddressBook {
     let mut book = SecurityAddressBook::default();
     if let Some(addrs) = node.children.get("address").filter(|n| n.active) {
@@ -1758,13 +2479,26 @@ fn parse_address_book_node(node: &ConfigNode) -> SecurityAddressBook {
             if !anode.active {
                 continue;
             }
-            // Iterate all active children so a `description` configured before the CIDR/IP
+            // Iterate all active children so a `description` configured before the CIDR/IP/range/wildcard
             // never hides the actual address entry.
             for (k, c) in anode.ordered_children() {
                 if !c.active || k == "description" {
                     continue;
                 }
-                if let Ok(cidr) = k.parse::<Ipv4Cidr>() {
+                if k == "wildcard-address" {
+                    if let Some(w) = parse_wildcard_address_v4(c) {
+                        book.wildcard_addresses.insert(name.clone(), w);
+                        break;
+                    }
+                } else if k == "range-address" {
+                    if let Some(r4) = parse_range_address_v4(c) {
+                        book.range_addresses.insert(name.clone(), r4);
+                        break;
+                    } else if let Some(r6) = parse_range_address_v6(c) {
+                        book.range_addresses_v6.insert(name.clone(), r6);
+                        break;
+                    }
+                } else if let Ok(cidr) = k.parse::<Ipv4Cidr>() {
                     book.addresses.insert(name.clone(), cidr);
                     break;
                 } else if let Ok(ip) = k.parse::<Ipv4Addr>() {
@@ -1877,10 +2611,49 @@ fn parse_policy_rule(
     let mut log_session_init = false;
     let mut log_session_close = false;
     let mut count = false;
+    let mut tunnel_ipsec_vpn = None;
+    let mut pair_policy = None;
 
     if let Some(then) = pnode.children.get("then").filter(|n| n.active) {
-        if then.children.get("permit").is_some_and(|n| n.active) {
+        if let Some(permit_node) = then.children.get("permit").filter(|n| n.active) {
             action = SecurityPolicyAction::Permit;
+            if let Some(tunnel_node) = permit_node.children.get("tunnel").filter(|n| n.active) {
+                if let Some(vpn_node) = tunnel_node.children.get("ipsec-vpn").filter(|n| n.active) {
+                    if let Some(vpn_name) = first_active_key(vpn_node) {
+                        tunnel_ipsec_vpn = Some(vpn_name.clone());
+                        if let Some(vchild) = vpn_node.children.get(vpn_name).filter(|n| n.active) {
+                            if let Some(pp) = vchild
+                                .children
+                                .get("pair-policy")
+                                .filter(|n| n.active)
+                                .and_then(first_active_key)
+                            {
+                                pair_policy = Some(pp.clone());
+                            }
+                        }
+                    }
+                }
+                if pair_policy.is_none() {
+                    if let Some(pp_node) = tunnel_node.children.get("pair-policy").filter(|n| n.active)
+                    {
+                        if let Some(pp_name) = first_active_key(pp_node) {
+                            pair_policy = Some(pp_name.clone());
+                            // Also handle reverse compound order `pair-policy <p> ipsec-vpn <vpn>`
+                            if tunnel_ipsec_vpn.is_none() {
+                                if let Some(pchild) = pp_node.children.get(pp_name).filter(|n| n.active)
+                                {
+                                    tunnel_ipsec_vpn = pchild
+                                        .children
+                                        .get("ipsec-vpn")
+                                        .filter(|n| n.active)
+                                        .and_then(first_active_key)
+                                        .cloned();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } else if then.children.get("reject").is_some_and(|n| n.active) {
             action = SecurityPolicyAction::Reject;
         } else if then.children.get("deny").is_some_and(|n| n.active) {
@@ -1909,6 +2682,82 @@ fn parse_policy_rule(
         log_session_close,
         count,
         hit_count: 0,
+        tunnel_ipsec_vpn,
+        pair_policy,
+    }
+}
+
+fn parse_app_icmp_type(node: &ConfigNode, is_v6: bool) -> Option<u8> {
+    node.children
+        .get("icmp-type")
+        .or_else(|| node.children.get("icmp6-type"))
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+        .and_then(|s| parse_icmp_type_token(s, is_v6))
+}
+
+fn parse_app_icmp_code(node: &ConfigNode, is_v6: bool) -> Option<u8> {
+    node.children
+        .get("icmp-code")
+        .or_else(|| node.children.get("icmp6-code"))
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+        .and_then(|s| parse_icmp_code_token(s, is_v6))
+}
+
+fn parse_security_zone_node(zname: &str, znode: &ConfigNode) -> SecurityZone {
+    let description = znode
+        .children
+        .get("description")
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+        .cloned()
+        .unwrap_or_default();
+    let screen = znode
+        .children
+        .get("screen")
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+        .cloned();
+    let tcp_rst = znode.children.get("tcp-rst").is_some_and(|n| n.active);
+    let host_inbound = znode
+        .children
+        .get("host-inbound-traffic")
+        .filter(|n| n.active)
+        .map(parse_host_inbound_node)
+        .unwrap_or_default();
+    let mut interfaces = Vec::new();
+    let mut interface_host_inbound = BTreeMap::new();
+    if let Some(ifs) = znode.children.get("interfaces").filter(|n| n.active) {
+        for (if_spec, inode) in ifs.ordered_children() {
+            if !inode.active {
+                continue;
+            }
+            interfaces.push(if_spec.clone());
+            if let Some(hit) = inode
+                .children
+                .get("host-inbound-traffic")
+                .filter(|n| n.active)
+            {
+                interface_host_inbound.insert(if_spec.clone(), parse_host_inbound_node(hit));
+            }
+        }
+    }
+    let address_book = znode
+        .children
+        .get("address-book")
+        .filter(|n| n.active)
+        .map(parse_address_book_node)
+        .unwrap_or_default();
+    SecurityZone {
+        name: zname.to_string(),
+        description,
+        interfaces,
+        host_inbound,
+        interface_host_inbound,
+        screen,
+        tcp_rst,
+        address_book,
     }
 }
 
@@ -1928,6 +2777,9 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                     .filter(|n| n.active)
                     .and_then(first_active_key)
                     .cloned();
+                let is_v6 = protocol
+                    .as_deref()
+                    .is_some_and(|p| matches!(p.to_ascii_lowercase().as_str(), "icmp6" | "icmpv6" | "58"));
                 let destination_port = anode
                     .children
                     .get("destination-port")
@@ -1940,26 +2792,26 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                     .filter(|n| n.active)
                     .and_then(first_active_key)
                     .and_then(|s| parse_port_spec(s));
-                let icmp_type = anode
-                    .children
-                    .get("icmp-type")
-                    .filter(|n| n.active)
-                    .and_then(first_active_key)
-                    .and_then(|s| s.parse::<u8>().ok());
+                let icmp_type = parse_app_icmp_type(anode, is_v6);
+                let icmp_code = parse_app_icmp_code(anode, is_v6);
                 let mut terms = Vec::new();
                 if let Some(troot) = anode.children.get("term").filter(|n| n.active) {
                     for (tname, tnode) in troot.ordered_children() {
                         if !tnode.active {
                             continue;
                         }
+                        let t_proto = tnode
+                            .children
+                            .get("protocol")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .cloned();
+                        let t_v6 = t_proto.as_deref().is_some_and(|p| {
+                            matches!(p.to_ascii_lowercase().as_str(), "icmp6" | "icmpv6" | "58")
+                        });
                         terms.push(ApplicationTerm {
                             name: tname.clone(),
-                            protocol: tnode
-                                .children
-                                .get("protocol")
-                                .filter(|n| n.active)
-                                .and_then(first_active_key)
-                                .cloned(),
+                            protocol: t_proto,
                             destination_port: tnode
                                 .children
                                 .get("destination-port")
@@ -1972,12 +2824,8 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                                 .filter(|n| n.active)
                                 .and_then(first_active_key)
                                 .and_then(|s| parse_port_spec(s)),
-                            icmp_type: tnode
-                                .children
-                                .get("icmp-type")
-                                .filter(|n| n.active)
-                                .and_then(first_active_key)
-                                .and_then(|s| s.parse::<u8>().ok()),
+                            icmp_type: parse_app_icmp_type(tnode, t_v6),
+                            icmp_code: parse_app_icmp_code(tnode, t_v6),
                         });
                     }
                 }
@@ -1989,6 +2837,7 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                         destination_port,
                         source_port,
                         icmp_type,
+                        icmp_code,
                         terms,
                     },
                 );
@@ -2023,7 +2872,7 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
         return state;
     };
 
-    // 2. Security zones
+    // 2. Security zones + functional-zone management
     if let Some(sz_root) = sec
         .get_path(&["zones".into(), "security-zone".into()])
         .filter(|n| n.active)
@@ -2032,63 +2881,41 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
             if !znode.active {
                 continue;
             }
-            let description = znode
-                .children
-                .get("description")
-                .filter(|n| n.active)
-                .and_then(first_active_key)
-                .cloned()
-                .unwrap_or_default();
-            let screen = znode
-                .children
-                .get("screen")
-                .filter(|n| n.active)
-                .and_then(first_active_key)
-                .cloned();
-            let tcp_rst = znode.children.get("tcp-rst").is_some_and(|n| n.active);
-            let host_inbound = znode
-                .children
-                .get("host-inbound-traffic")
-                .filter(|n| n.active)
-                .map(parse_host_inbound_node)
-                .unwrap_or_default();
-            let mut interfaces = Vec::new();
-            let mut interface_host_inbound = BTreeMap::new();
-            if let Some(ifs) = znode.children.get("interfaces").filter(|n| n.active) {
-                for (if_spec, inode) in ifs.ordered_children() {
-                    if !inode.active {
-                        continue;
-                    }
-                    interfaces.push(if_spec.clone());
-                    if let Some(hit) = inode
-                        .children
-                        .get("host-inbound-traffic")
-                        .filter(|n| n.active)
-                    {
-                        interface_host_inbound
-                            .insert(if_spec.clone(), parse_host_inbound_node(hit));
-                    }
-                }
+            state
+                .zones
+                .insert(zname.clone(), parse_security_zone_node(zname, znode));
+        }
+    }
+    if let Some(mgmt_node) = sec
+        .get_path(&[
+            "zones".into(),
+            "functional-zone".into(),
+            "management".into(),
+        ])
+        .filter(|n| n.active)
+    {
+        state.management_zone = Some(parse_security_zone_node("management", mgmt_node));
+    }
+
+    // 2b. Security ALG disable toggles (`[edit security alg <alg> disable]`)
+    if let Some(alg_root) = sec.children.get("alg").filter(|n| n.active) {
+        if alg_root
+            .children
+            .get("all")
+            .filter(|n| n.active)
+            .is_some_and(|n| n.children.get("disable").is_some_and(|d| d.active))
+        {
+            for &alg in STANDARD_JUNOS_ALGS {
+                state.disabled_algs.insert(alg.to_string());
             }
-            let address_book = znode
-                .children
-                .get("address-book")
-                .filter(|n| n.active)
-                .map(parse_address_book_node)
-                .unwrap_or_default();
-            state.zones.insert(
-                zname.clone(),
-                SecurityZone {
-                    name: zname.clone(),
-                    description,
-                    interfaces,
-                    host_inbound,
-                    interface_host_inbound,
-                    screen,
-                    tcp_rst,
-                    address_book,
-                },
-            );
+        }
+        for (aname, anode) in &alg_root.children {
+            if !anode.active || aname.eq_ignore_ascii_case("all") {
+                continue;
+            }
+            if anode.children.get("disable").is_some_and(|d| d.active) {
+                state.disabled_algs.insert(aname.to_ascii_lowercase());
+            }
         }
     }
 
@@ -3462,17 +4289,98 @@ fn ipsec_selectors_compatible(my_vpn: &IpsecVpn, peer_vpn: &IpsecVpn) -> bool {
     true
 }
 
+/// Resolves `(external_if_name, local_wan_ip, remote_peer_ip)` for an IPsec VPN on `dev`,
+/// supporting both route-based (`st0.x`) and policy-based VPNs for real outer-IP ESP routing.
+pub fn resolve_ipsec_vpn_wan_endpoints(
+    dev: &Device,
+    vpn_name: &str,
+) -> Option<(String, Ipv4Addr, Ipv4Addr)> {
+    let vpn = dev.security.ipsec_vpns.get(vpn_name)?;
+    let gw = vpn
+        .ike_gateway
+        .as_deref()
+        .and_then(|g| dev.security.ike_gateways.get(g))?;
+    let remote_ip = gw.address?;
+    let ext_raw = gw.external_interface.as_deref()?;
+    let norm_ext = normalize_zone_if_name(ext_raw);
+    let iface = dev
+        .interfaces
+        .get(ext_raw)
+        .or_else(|| dev.interfaces.get(&norm_ext))?;
+    let local_ip = gw
+        .local_address
+        .or_else(|| iface.ipv4.first().map(|c| c.addr))?;
+    Some((iface.name.clone(), local_ip, remote_ip))
+}
+
+/// Device-aware lookup of an IPsec VPN matching `(local_ip, remote_ip)` outer WAN addresses,
+/// verifying `local_ip` against both `gw.local_address` and `gw.external_interface` IPv4 addresses.
+pub fn find_ipsec_vpn_for_dev_wan_peer<'a>(
+    dev: &'a Device,
+    local_ip: Ipv4Addr,
+    remote_ip: Ipv4Addr,
+) -> Option<&'a IpsecVpn> {
+    let matching: Vec<&'a IpsecVpn> = dev
+        .security
+        .ipsec_vpns
+        .values()
+        .filter(|vpn| {
+            if vpn.sa_cleared {
+                return false;
+            }
+            let Some(gw) = vpn
+                .ike_gateway
+                .as_deref()
+                .and_then(|g| dev.security.ike_gateways.get(g))
+            else {
+                return false;
+            };
+            if gw.sa_cleared || gw.address != Some(remote_ip) {
+                return false;
+            }
+            let (ext_up, my_ext_ips) = gw_ext_interface_up_and_ips(&dev.interfaces, gw);
+            ext_up && my_ext_ips.contains(&local_ip)
+        })
+        .collect();
+    matching
+        .iter()
+        .copied()
+        .find(|v| v.established)
+        .or_else(|| matching.first().copied())
+}
+
 /// Strictly requires an explicit `external-interface` on the IKE gateway and enforces
-/// `allows_host_inbound_service_for_kind(kind, ext_if, "ike")` (denying unbound interfaces on SRX).
+/// `allows_host_inbound_service_for_kind(kind, ext_if, "ike")` unless the SRX is explicitly
+/// configured in `family inet mode packet-based`.
 fn gw_allows_ike_inbound(
     sec: &SecurityState,
     kind: DeviceKind,
+    packet_mode_v4: bool,
     gw: &IkeGateway,
 ) -> bool {
     let Some(ext_if) = gw.external_interface.as_deref() else {
         return false;
     };
+    if kind == DeviceKind::Srx && packet_mode_v4 {
+        return true;
+    }
     sec.allows_host_inbound_service_for_kind(kind, ext_if, "ike")
+}
+
+/// Returns true if an IPsec VPN is either route-based (`bind-interface st0.x`) or policy-based
+/// (referenced by at least one active `Permit` security policy via `then permit tunnel ipsec-vpn`).
+fn vpn_is_bound_or_policy_referenced(sec: &SecurityState, vpn: &IpsecVpn) -> bool {
+    if vpn.bind_interface.is_some() {
+        return true;
+    }
+    sec.policies
+        .iter()
+        .chain(sec.global_policies.iter())
+        .any(|p| {
+            p.enabled
+                && p.action == SecurityPolicyAction::Permit
+                && p.tunnel_ipsec_vpn.as_deref() == Some(vpn.name.as_str())
+        })
 }
 
 fn ipsec_l3_next_hop(dev: &Device, dst_ip: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
@@ -3624,6 +4532,51 @@ pub fn trigger_ipsec_on_traffic(
         .is_some_and(|v| v.established)
 }
 
+/// Triggers on-demand Phase 1/2 SA negotiation for a policy-based (or named) IPsec VPN
+/// configured with `establish-tunnels on-traffic` when interesting traffic `(src_ip, dst_ip)` hits it.
+pub fn trigger_policy_ipsec_on_traffic(
+    topo: &mut Topology,
+    dev_id: DeviceId,
+    vpn_name: &str,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+) -> bool {
+    let should_trigger = {
+        let Some(dev) = topo.devices.get(&dev_id) else {
+            return false;
+        };
+        let Some(vpn) = dev.security.ipsec_vpns.get(vpn_name) else {
+            return false;
+        };
+        if vpn.sa_cleared || !vpn_is_bound_or_policy_referenced(&dev.security, vpn) {
+            return false;
+        }
+        if !dev
+            .security
+            .ipsec_traffic_selector_allows(vpn_name, src_ip, dst_ip)
+        {
+            return false;
+        }
+        if vpn.established {
+            return true;
+        }
+        vpn.is_on_traffic()
+    };
+    if !should_trigger {
+        return false;
+    }
+    if let Some(dev) = topo.devices.get_mut(&dev_id) {
+        if let Some(vpn) = dev.security.ipsec_vpns.get_mut(vpn_name) {
+            vpn.traffic_triggered = true;
+        }
+    }
+    recompute_ipsec_sas(topo);
+    topo.devices
+        .get(&dev_id)
+        .and_then(|d| d.security.ipsec_vpns.get(vpn_name))
+        .is_some_and(|v| v.established)
+}
+
 pub fn recompute_ipsec_sas(topo: &mut Topology) {
     let dev_ids: Vec<_> = topo.devices.keys().copied().collect();
     let snapshots: BTreeMap<_, _> = dev_ids
@@ -3635,12 +4588,22 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
                 .values()
                 .flat_map(|i| i.ipv4.iter().map(|c| c.addr))
                 .collect();
-            Some((*id, (d.kind, local_ips, d.security.clone(), d.interfaces.clone())))
+            let packet_mode_v4 = is_explicit_packet_mode_v4(d);
+            Some((
+                *id,
+                (
+                    d.kind,
+                    packet_mode_v4,
+                    local_ips,
+                    d.security.clone(),
+                    d.interfaces.clone(),
+                ),
+            ))
         })
         .collect();
 
     for id in dev_ids {
-        let Some((my_kind, _, sec_snap, ifs_snap)) = snapshots.get(&id) else {
+        let Some((my_kind, my_pm_v4, _, sec_snap, ifs_snap)) = snapshots.get(&id) else {
             continue;
         };
         if sec_snap.ike_gateways.is_empty() && sec_snap.ipsec_vpns.is_empty() {
@@ -3651,18 +4614,25 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
         for (gname, gw) in &sec_snap.ike_gateways {
             let mut up = false;
             let mut matched_peer: Option<(DeviceId, String)> = None;
-            if !gw.sa_cleared && gw_allows_ike_inbound(sec_snap, *my_kind, gw) {
+            if !gw.sa_cleared && gw_allows_ike_inbound(sec_snap, *my_kind, *my_pm_v4, gw) {
                 let (ext_up, my_ext_ips) = gw_ext_interface_up_and_ips(ifs_snap, gw);
                 let my_ike_pol = sec_snap.ike_policies.get(&gw.ike_policy);
                 if ext_up {
                     if let (Some(my_pol), Some(peer_ip)) = (my_ike_pol, gw.address) {
                         let peer_dev = snapshots
                             .iter()
-                            .find(|(pid, (_, ips, _, _))| **pid != id && ips.contains(&peer_ip));
-                        if let Some((&peer_id, (peer_kind, _, peer_sec, peer_ifs))) = peer_dev {
+                            .find(|(pid, (_, _, ips, _, _))| **pid != id && ips.contains(&peer_ip));
+                        if let Some((&peer_id, (peer_kind, peer_pm_v4, _, peer_sec, peer_ifs))) =
+                            peer_dev
+                        {
                             for (pgname, pgw) in &peer_sec.ike_gateways {
                                 if pgw.sa_cleared
-                                    || !gw_allows_ike_inbound(peer_sec, *peer_kind, pgw)
+                                    || !gw_allows_ike_inbound(
+                                        peer_sec,
+                                        *peer_kind,
+                                        *peer_pm_v4,
+                                        pgw,
+                                    )
                                 {
                                     continue;
                                 }
@@ -3739,14 +4709,17 @@ pub fn recompute_ipsec_sas(topo: &mut Topology) {
                 .as_ref()
                 .and_then(|p| sec_snap.ipsec_policies.get(p));
             let mut this_vpn_idle_on_traffic = false;
-            let (established, st0_up, negotiated) = if !vpn.sa_cleared {
+            let (established, st0_up, negotiated) = if !vpn.sa_cleared
+                && vpn_is_bound_or_policy_referenced(sec_snap, vpn)
+            {
                 match (gw_entry, my_ipsec_pol) {
                     (Some((true, Some((peer_id, peer_gw_name)))), Some(my_pol)) => {
-                        let (_, _, peer_sec, _) = &snapshots[peer_id];
+                        let (_, _, _, peer_sec, _) = &snapshots[peer_id];
                         let mut matched_algos: Option<(String, String)> = None;
                         let mut should_establish = false;
                         for pvpn in peer_sec.ipsec_vpns.values() {
                             if pvpn.sa_cleared
+                                || !vpn_is_bound_or_policy_referenced(peer_sec, pvpn)
                                 || pvpn.ike_gateway.as_deref() != Some(peer_gw_name.as_str())
                                 || !ipsec_selectors_compatible(vpn, pvpn)
                             {

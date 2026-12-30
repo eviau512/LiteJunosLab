@@ -41,6 +41,7 @@ pub(super) fn execute_show(
     }
     let sub = args[0].to_ascii_lowercase();
     const SHOW_CMDS: &[&str] = &[
+        "applications",
         "arp",
         "bgp",
         "chassis",
@@ -86,8 +87,9 @@ pub(super) fn execute_show(
     let allowed = match resolved {
         "arp" | "chassis" | "cli" | "configuration" | "interfaces" | "ipv6" | "lacp" | "lldp"
         | "log" | "route" | "system" | "version" => true,
-        "bgp" | "dhcp" | "firewall" | "isis" | "ldp" | "mpls" | "ospf" | "policy" | "rip"
-        | "security" | "vrrp" => is_l3,
+        "applications" | "bgp" | "dhcp" | "firewall" | "isis" | "ldp" | "mpls" | "ospf"
+        | "policy" | "rip" | "vrrp" => is_l3,
+        "security" => dev.kind == DeviceKind::Srx,
         "dot1x" | "ethernet-switching" | "spanning-tree" | "vlans" => has_switching,
         "poe" => dev.kind.is_switch(),
         _ => false,
@@ -95,6 +97,7 @@ pub(super) fn execute_show(
     if !allowed {
         let reason = match resolved {
             "poe" => "only supported on switches",
+            "security" => "only supported on SRX security devices",
             "dot1x" | "ethernet-switching" | "spanning-tree" | "vlans" => {
                 "only supported on switching-capable devices (switches and SRX)"
             }
@@ -149,15 +152,11 @@ pub(super) fn execute_show(
         "spanning-tree" => show_spanning_tree(dev, tokens, arg_start + 1),
         "lldp" => show_lldp(topo, dev, tokens, arg_start + 1),
         "chassis" => show_chassis(dev, tokens, arg_start + 1),
-        "poe" => show_poe(dev, tokens, arg_start + 1),
-        "arp" => {
-            if args.len() > 1 {
-                return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unknown 'show arp' argument"));
-            }
-            show_arp(dev)
-        }
+        "poe" => show_poe(topo, dev, tokens, arg_start + 1),
+        "arp" => show_arp(dev, tokens, arg_start + 1),
+        "applications" => show_applications(dev, tokens, arg_start + 1),
         "route" => show_route(dev, tokens, arg_start + 1),
-        "ospf" => show_ospf(dev, tokens, arg_start + 1),
+        "ospf" => show_ospf(topo, dev, tokens, arg_start + 1),
         "bgp" => show_bgp(dev, tokens, arg_start + 1),
         "isis" => show_isis(topo, dev, tokens, arg_start + 1),
         "rip" => show_rip(dev, tokens, arg_start + 1),
@@ -225,15 +224,6 @@ fn effective_hw_model(dev: &Device) -> &'static str {
     if dev.kind == DeviceKind::Srx {
         return "SRX300";
     }
-    if dev.kind == DeviceKind::Router
-        && (!dev.security.zones.is_empty()
-            || dev.security.has_security_policies
-            || !dev.security.ike_gateways.is_empty()
-            || !dev.security.ipsec_vpns.is_empty()
-            || !dev.nat_rules.is_empty())
-    {
-        return "SRX300";
-    }
     dev.kind.sku_name()
 }
 
@@ -264,18 +254,28 @@ fn show_configuration(
         let has_omit = st.iter().any(|s| matches!(s, PipeStage::DisplayOmit));
         let has_json = st.iter().any(|s| matches!(s, PipeStage::DisplayJson));
         let has_xml = st.iter().any(|s| matches!(s, PipeStage::DisplayXml));
-        let has_inh = st.iter().any(|s| matches!(s, PipeStage::DisplayInheritance));
-        let cfg_pipe_count = usize::from(has_cmp)
+        let inh_stage = st.iter().find_map(|s| match s {
+            PipeStage::DisplayInheritance { no_comments } => Some(*no_comments),
+            _ => None,
+        });
+        let has_inh = inh_stage.is_some();
+        let non_inh_fmt_count = usize::from(has_cmp)
             + usize::from(has_set)
             + usize::from(has_set_rel)
             + usize::from(has_detail)
             + usize::from(has_omit)
             + usize::from(has_json)
-            + usize::from(has_xml)
-            + usize::from(has_inh);
-        if cfg_pipe_count > 1 {
+            + usize::from(has_xml);
+        // Allow chaining `| display inheritance [no-comments] | display set [relative]`;
+        // reject other conflicting combinations.
+        let invalid_combo = if has_inh {
+            non_inh_fmt_count > 1 || (non_inh_fmt_count == 1 && !has_set && !has_set_rel)
+        } else {
+            non_inh_fmt_count > 1
+        };
+        if invalid_combo {
             return CliOutput::err(
-                "error: conflicting configuration pipe stages (combine only one of '| compare', '| display set', '| display detail', '| display omit', '| display json', '| display xml', or '| display inheritance')",
+                "error: conflicting configuration pipe stages (combine only one of '| compare', '| display set', '| display detail', '| display omit', '| display json', '| display xml', or '| display inheritance [| display set]')",
             );
         }
         if !path.is_empty() && !has_cmp && !has_inh && j.active.get_path(path).is_none() {
@@ -329,6 +329,51 @@ fn show_configuration(
                 });
             }
         }
+        if let Some(no_comments) = inh_stage {
+            if has_set || has_set_rel {
+                let expanded = j.active.expanded_with_groups();
+                if !path.is_empty() && expanded.get_path(path).is_none() {
+                    return CliOutput::err(format!(
+                        "error: configuration path '{}' not found",
+                        path.join(" ")
+                    ));
+                }
+                let lines = if has_set_rel {
+                    if let Some(sub_node) = expanded.get_path(path) {
+                        sub_node.render_set_relative()
+                    } else {
+                        Vec::new()
+                    }
+                } else if path.is_empty() {
+                    expanded.render_set(&[])
+                } else if let Some(sub_node) = expanded.get_path(path) {
+                    sub_node.render_set(path)
+                } else {
+                    Vec::new()
+                };
+                return CliOutput::ok(lines.join("\n"));
+            }
+            let text = j.active.render_with_inheritance_opts(path, no_comments);
+            if text.is_empty() {
+                if !path.is_empty() {
+                    return CliOutput::err(format!(
+                        "error: configuration path '{}' not found",
+                        path.join(" ")
+                    ));
+                }
+                return CliOutput::ok("## Empty configuration");
+            }
+            if path.is_empty() {
+                let ver = effective_junos_version(dev);
+                let last_commit = j
+                    .active_commit
+                    .as_ref()
+                    .map(|c| format!("{} by {}", c.timestamp, c.user))
+                    .unwrap_or_else(|| "active".to_string());
+                return CliOutput::ok(format!("## Last commit: {last_commit}\nversion {ver};\n{text}"));
+            }
+            return CliOutput::ok(text);
+        }
         if has_set_rel {
             let lines = if let Some(sub_node) = j.active.get_path(path) {
                 sub_node.render_set_relative()
@@ -373,28 +418,6 @@ fn show_configuration(
             } else {
                 xml
             });
-        }
-        if has_inh {
-            let text = j.active.render_with_inheritance(path);
-            if text.is_empty() {
-                if !path.is_empty() {
-                    return CliOutput::err(format!(
-                        "error: configuration path '{}' not found",
-                        path.join(" ")
-                    ));
-                }
-                return CliOutput::ok("## Empty configuration");
-            }
-            if path.is_empty() {
-                let ver = effective_junos_version(dev);
-                let last_commit = j
-                    .active_commit
-                    .as_ref()
-                    .map(|c| format!("{} by {}", c.timestamp, c.user))
-                    .unwrap_or_else(|| "active".to_string());
-                return CliOutput::ok(format!("## Last commit: {last_commit}\nversion {ver};\n{text}"));
-            }
-            return CliOutput::ok(text);
         }
     }
     if !path.is_empty() && j.active.get_path(path).is_none() {
@@ -1644,12 +1667,93 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
     let stp_disabled = proto_name == "None (Disabled)";
 
     if resolved == "bridge" || resolved == "mstp" {
-        let root_id = dev
-            .stp_ports
-            .values()
-            .next()
-            .map(|s| s.root_id.clone())
-            .unwrap_or_else(|| format!("{prio}.{base_mac}"));
+        if proto_name == "VSTP" && !stp_disabled {
+            let mut vstp_vlans: BTreeSet<u16> = BTreeSet::new();
+            for k in dev.stp_ports.keys() {
+                if let Some(rest) = k.strip_prefix("vlan:") {
+                    if let Some((vid_s, _)) = rest.split_once(':') {
+                        if let Ok(vid) = vid_s.parse::<u16>() {
+                            vstp_vlans.insert(vid);
+                        }
+                    }
+                }
+            }
+            if !vstp_vlans.is_empty() {
+                let active = effective_active_config(dev);
+                let mut out = String::new();
+                for (v_idx, vid) in vstp_vlans.iter().enumerate() {
+                    if v_idx > 0 {
+                        out.push('\n');
+                    }
+                    let prefix = format!("vlan:{vid}:");
+                    let vlan_ports: Vec<&StpPortState> = dev
+                        .stp_ports
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(&prefix))
+                        .map(|(_, s)| s)
+                        .collect();
+                    let vid_prio = active
+                        .get_path(&["protocols".into(), "vstp".into(), "vlan".into()])
+                        .filter(|n| n.active)
+                        .and_then(|vr| {
+                            let by_id = vr
+                                .children
+                                .get(&vid.to_string())
+                                .filter(|n| n.active)
+                                .and_then(|v| first_leaf(v, "bridge-priority"));
+                            let by_name = dev.vlans.get(vid).and_then(|vl| {
+                                vr.children
+                                    .get(&vl.name)
+                                    .filter(|n| n.active)
+                                    .and_then(|v| first_leaf(v, "bridge-priority"))
+                            });
+                            let by_all = vr
+                                .children
+                                .get("all")
+                                .filter(|n| n.active)
+                                .and_then(|v| first_leaf(v, "bridge-priority"));
+                            by_id.or(by_name).or(by_all)
+                        })
+                        .map(|v| {
+                            parse_bridge_priority(&v)
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| v.replace('k', "000"))
+                        })
+                        .unwrap_or_else(|| prio.clone());
+                    let root_id = vlan_ports
+                        .first()
+                        .map(|s| s.root_id.clone())
+                        .unwrap_or_else(|| format!("{vid_prio}.{base_mac}"));
+                    let tc_count = usize::from(!vlan_ports.is_empty());
+                    out.push_str(&format!(
+                        "STP bridge parameters for VLAN {vid}\n\
+                         Context ID                          : 0\n\
+                         Enabled protocol                    : VSTP\n\
+                         \x20 Root ID                           : {root_id}\n\
+                         \x20 Hello time                        : {hello} seconds\n\
+                         \x20 Maximum age                       : {max_age} seconds\n\
+                         \x20 Forward delay                     : {fwd_delay} seconds\n\
+                         \x20 Message age                       : 0\n\
+                         \x20 Number of topology changes        : {tc_count}\n\
+                         \x20 Local parameters\n\
+                         \x20   Bridge ID                       : {vid_prio}.{base_mac}\n\
+                         \x20   Extended system ID              : {vid}\n\
+                         \x20   Internal instance ID            : {vid}\n"
+                    ));
+                }
+                return CliOutput::ok(out);
+            }
+        }
+        let root_id = if stp_disabled {
+            format!("{prio}.{base_mac}")
+        } else {
+            dev.stp_ports
+                .values()
+                .next()
+                .map(|s| s.root_id.clone())
+                .unwrap_or_else(|| format!("{prio}.{base_mac}"))
+        };
+        let tc_count = usize::from(!stp_disabled && !dev.stp_ports.is_empty());
         return CliOutput::ok(format!(
             "STP bridge parameters\n\
              Context ID                          : 0\n\
@@ -1659,7 +1763,7 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
              \x20 Maximum age                       : {max_age} seconds\n\
              \x20 Forward delay                     : {fwd_delay} seconds\n\
              \x20 Message age                       : 0\n\
-             \x20 Number of topology changes        : 0\n\
+             \x20 Number of topology changes        : {tc_count}\n\
              \x20 Local parameters\n\
              \x20   Bridge ID                       : {prio}.{base_mac}\n\
              \x20   Extended system ID              : 0\n\
@@ -1790,13 +1894,47 @@ fn show_spanning_tree(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
 
     if resolved == "statistics" {
         let mut out = String::from("Interface    BPDUs Transmitted    BPDUs Received\n");
-        let bpdu_tx = if stp_disabled { 0 } else { 12 };
         for iface in dev
             .interfaces
             .values()
             .filter(|i| is_switch_port_candidate(dev, i) && i.is_up() && !matches!(i.port_mode, SwitchPortMode::Routed))
         {
-            out.push_str(&format!("{:<12} {:<20} {}\n", format_es_unit(&iface.name), bpdu_tx, 0));
+            let (bpdu_tx, bpdu_rx) = if stp_disabled {
+                (0usize, 0usize)
+            } else {
+                // Count per-VLAN VSTP instances if present; otherwise use single-instance STP role
+                let suffix = format!(":{}", iface.name);
+                let vstp_states: Vec<&StpPortState> = dev
+                    .stp_ports
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("vlan:") && k.ends_with(&suffix))
+                    .map(|(_, s)| s)
+                    .collect();
+                if !vstp_states.is_empty() {
+                    let tx = vstp_states
+                        .iter()
+                        .filter(|s| matches!(s.role, StpRole::Designated))
+                        .count();
+                    let rx = vstp_states
+                        .iter()
+                        .filter(|s| matches!(s.role, StpRole::Root | StpRole::Alternate))
+                        .count();
+                    (tx, rx)
+                } else if let Some(sp) = effective_stp_port_state(dev, &iface.name) {
+                    match sp.role {
+                        StpRole::Designated => (1, 0),
+                        StpRole::Root | StpRole::Alternate => (0, 1),
+                    }
+                } else {
+                    (0, 0)
+                }
+            };
+            out.push_str(&format!(
+                "{:<12} {:<20} {}\n",
+                format_es_unit(&iface.name),
+                bpdu_tx,
+                bpdu_rx
+            ));
         }
         return CliOutput::ok(out);
     }
@@ -2344,19 +2482,26 @@ fn show_system(
                     let has_omit = st.iter().any(|s| matches!(s, PipeStage::DisplayOmit));
                     let has_json = st.iter().any(|s| matches!(s, PipeStage::DisplayJson));
                     let has_xml = st.iter().any(|s| matches!(s, PipeStage::DisplayXml));
-                    let has_inh = st.iter().any(|s| matches!(s, PipeStage::DisplayInheritance));
-                    if usize::from(has_cmp)
+                    let inh_stage = st.iter().find_map(|s| match s {
+                        PipeStage::DisplayInheritance { no_comments } => Some(*no_comments),
+                        _ => None,
+                    });
+                    let non_inh_fmt_count = usize::from(has_cmp)
                         + usize::from(has_set)
                         + usize::from(has_set_rel)
                         + usize::from(has_detail)
                         + usize::from(has_omit)
                         + usize::from(has_json)
-                        + usize::from(has_xml)
-                        + usize::from(has_inh)
-                        > 1
-                    {
+                        + usize::from(has_xml);
+                    let invalid_combo = if inh_stage.is_some() {
+                        non_inh_fmt_count > 1
+                            || (non_inh_fmt_count == 1 && !has_set && !has_set_rel)
+                    } else {
+                        non_inh_fmt_count > 1
+                    };
+                    if invalid_combo {
                         return CliOutput::err(
-                            "error: conflicting configuration pipe stages (combine only one of '| compare', '| display set', '| display detail', '| display omit', '| display json', '| display xml', or '| display inheritance')",
+                            "error: conflicting configuration pipe stages (combine only one of '| compare', '| display set', '| display detail', '| display omit', '| display json', '| display xml', or '| display inheritance [| display set]')",
                         );
                     }
                     for stage in st {
@@ -2379,6 +2524,12 @@ fn show_system(
                             });
                         }
                     }
+                    if let Some(no_comments) = inh_stage {
+                        if has_set || has_set_rel {
+                            return CliOutput::ok(cfg.expanded_with_groups().render_set(&[]).join("\n"));
+                        }
+                        return CliOutput::ok(cfg.render_with_inheritance_opts(&[], no_comments));
+                    }
                     if has_set || has_set_rel {
                         return CliOutput::ok(cfg.render_set(&[]).join("\n"));
                     }
@@ -2398,9 +2549,6 @@ fn show_system(
                         } else {
                             xml
                         });
-                    }
-                    if has_inh {
-                        return CliOutput::ok(cfg.render_with_inheritance(&[]));
                     }
                 }
                 CliOutput::ok(cfg.render_hierarchical(&[]))
@@ -2525,7 +2673,7 @@ fn show_chassis(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput 
     CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show chassis' argument"))
 }
 
-fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+fn show_poe(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "controller".into());
     let resolved = match resolve_command_name(&sub, &["controller", "interface"]) {
@@ -2539,12 +2687,73 @@ fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     if args.len() > max_args {
         return CliOutput::err(syntax_caret(tokens, arg_start + max_args, "unexpected argument"));
     }
+
+    let active = effective_active_config(dev);
+    let poe_ifs_node = active
+        .get_path(&["poe".into(), "interface".into()])
+        .filter(|n| n.active);
+    let poe_all_node = poe_ifs_node
+        .and_then(|n| n.children.get("all"))
+        .filter(|n| n.active);
+
+    let port_poe_info = |iface: &Interface| -> (&'static str, &'static str, f32, &'static str, f32, &'static str) {
+        let if_node = poe_ifs_node.and_then(|n| {
+            n.children
+                .get(&iface.name)
+                .or_else(|| n.children.get(&format!("{}.0", iface.name)))
+                .filter(|c| c.active)
+        });
+        let max_w = if_node
+            .and_then(|n| first_leaf(n, "maximum-power"))
+            .or_else(|| poe_all_node.and_then(|n| first_leaf(n, "maximum-power")))
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|w| *w > 0.0)
+            .unwrap_or(15.4);
+        let prio_raw = if_node
+            .and_then(|n| first_leaf(n, "priority"))
+            .or_else(|| poe_all_node.and_then(|n| first_leaf(n, "priority")));
+        let prio = if prio_raw
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("high"))
+        {
+            "High"
+        } else {
+            "Low"
+        };
+        if iface.poe_disabled {
+            return ("Disabled", "Disabled", max_w, prio, 0.0, "not-applicable");
+        }
+        let pd_connected = iface.is_up()
+            && topo
+                .peer_of(dev.id, &iface.name)
+                .is_some_and(|(lid, peer_id, _)| {
+                    topo.links.get(&lid).is_some_and(|l| l.up)
+                        && topo
+                            .devices
+                            .get(&peer_id)
+                            .is_some_and(|pd| pd.kind == DeviceKind::WirelessAp)
+                });
+        if pd_connected {
+            let draw = max_w.min(15.4);
+            ("Enabled", "ON", max_w, prio, draw, "3")
+        } else {
+            ("Enabled", "Searching", max_w, prio, 0.0, "not-applicable")
+        }
+    };
+
     if resolved == "controller" {
-        return CliOutput::ok(
+        let total_draw: f32 = dev
+            .interfaces
+            .values()
+            .filter(|i| !i.is_logical && i.name != "lo0")
+            .map(|i| port_poe_info(i).4)
+            .sum();
+        return CliOutput::ok(format!(
             "Controller  Maximum   Power         Guard    Management   Status\n\
              index       power     consumption   band     mode\n\
-             0           100.00W   0.00W         0W       Class        AT_MODE",
-        );
+             0           100.00W   {:<13} 0W       Class        AT_MODE",
+            format!("{total_draw:.2}W")
+        ));
     }
     let filter_if = args
         .get(1)
@@ -2561,8 +2770,8 @@ fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         }
     }
     let mut out = String::from(
-        "Interface    Admin       Oper    Max        Priority       Power          Class\n\
-         \x20            status      status  power                     consumption\n",
+        "Interface    Admin       Oper      Max        Priority       Power          Class\n\
+         \x20            status      status    power                     consumption\n",
     );
     for iface in dev.interfaces.values().filter(|i| !i.is_logical && i.name != "lo0") {
         if let Some(f) = filter_if {
@@ -2571,20 +2780,55 @@ fn show_poe(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                 continue;
             }
         }
-        let adm = if iface.poe_disabled {
-            "Disabled"
-        } else {
-            "Enabled"
-        };
+        let (adm, oper, max_w, prio, draw_w, class) = port_poe_info(iface);
         out.push_str(&format!(
-            "{:<12} {:<11} OFF     15.4W      Low            0.0W           not-applicable\n",
-            iface.name, adm
+            "{:<12} {:<11} {:<9} {:<10} {:<14} {:<14} {class}\n",
+            iface.name,
+            adm,
+            oper,
+            format!("{max_w:.1}W"),
+            prio,
+            format!("{draw_w:.1}W")
         ));
     }
     CliOutput::ok(out)
 }
 
-fn show_arp(dev: &Device) -> CliOutput {
+fn show_arp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unknown 'show arp' argument",
+        ));
+    }
+    if let Some(arg) = args.first() {
+        let low = arg.to_ascii_lowercase();
+        if resolve_command_name(&low, &["no-resolve"]).is_err() {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start,
+                "unknown 'show arp' argument",
+            ));
+        }
+    }
+    if !dev.arp_cache_by_if.is_empty() {
+        let mut out = format!(
+            "{:<19} {:<16} {}\n",
+            "MAC Address", "Address", "Interface"
+        );
+        for ((iface, ip), mac) in &dev.arp_cache_by_if {
+            out.push_str(&format!(
+                "{:<19} {:<16} {}\n",
+                mac.to_string(),
+                ip.to_string(),
+                iface
+            ));
+        }
+        out.push_str(&format!("Total entries: {}", dev.arp_cache_by_if.len()));
+        return CliOutput::ok(out);
+    }
     if dev.arp_table.is_empty() {
         return CliOutput::ok("Total entries: 0");
     }
@@ -2600,6 +2844,7 @@ fn show_arp(dev: &Device) -> CliOutput {
             e.interface
         ));
     }
+    out.push_str(&format!("Total entries: {}", dev.arp_table.len()));
     CliOutput::ok(out)
 }
 
@@ -3025,7 +3270,45 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     CliOutput::ok(filtered)
 }
 
-fn show_ospf(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+fn ospf_device_router_id(dev: &Device) -> Ipv4Addr {
+    let active = effective_active_config(dev);
+    active
+        .get_path(&["routing-options".into(), "router-id".into()])
+        .filter(|n| n.active)
+        .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+        .and_then(|(k, _)| k.parse::<Ipv4Addr>().ok())
+        .or_else(|| dev.interfaces.get("lo0").and_then(|i| i.ipv4.first()).map(|c| c.addr))
+        .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
+        .unwrap_or(Ipv4Addr::UNSPECIFIED)
+}
+
+fn ospf_if_node_for<'a>(active: &'a ConfigNode, area_norm: &str, ifn: &str) -> Option<&'a ConfigNode> {
+    let areas = active
+        .get_path(&["protocols".into(), "ospf".into(), "area".into()])
+        .filter(|n| n.active)?;
+    let base = ifn.strip_suffix(".0").unwrap_or(ifn);
+    let unit0 = format!("{base}.0");
+    for (aid, anode) in areas.ordered_children() {
+        if !anode.active || crate::protocols::ospf::canonicalize_ospf_area(aid) != area_norm {
+            continue;
+        }
+        if let Some(ifs) = anode.children.get("interface").filter(|n| n.active) {
+            if let Some(n) = ifs
+                .children
+                .get(ifn)
+                .or_else(|| ifs.children.get(&unit0))
+                .or_else(|| ifs.children.get(base))
+                .or_else(|| ifs.children.get("all"))
+                .filter(|c| c.active)
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn show_ospf(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     let Some(first) = args.first() else {
         return CliOutput::err("error: incomplete 'show ospf' command");
@@ -3060,23 +3343,8 @@ fn show_ospf(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         }
     };
     let active = effective_active_config(dev);
-    let local_rid = active
-        .get_path(&["routing-options".into(), "router-id".into()])
-        .filter(|n| n.active)
-        .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
-        .map(|(k, _)| k.clone())
-        .or_else(|| {
-            dev.interfaces
-                .get("lo0")
-                .and_then(|i| i.ipv4.first())
-                .map(|c| c.addr.to_string())
-        })
-        .or_else(|| {
-            dev.primary_l3_ips()
-                .first()
-                .map(|(_, c)| c.addr.to_string())
-        })
-        .unwrap_or_else(|| "0.0.0.0".into());
+    let local_rid_ip = ospf_device_router_id(dev);
+    let local_rid = local_rid_ip.to_string();
 
     match resolved {
         "route" => {
@@ -3088,19 +3356,36 @@ fn show_ospf(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             if ospf_routes.is_empty() {
                 return CliOutput::ok("Topology default Route Table:\n(no OSPF routes)");
             }
+            let default_types = crate::protocols::ospf::compute_ospf_route_types(topo, dev.id, None);
+            let mut vrf_types_cache: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<crate::model::Ipv4Cidr, crate::protocols::types::OspfRouteType>,
+            > = std::collections::BTreeMap::new();
             let mut out = String::from(
                 "Topology default Route Table:\nPrefix              Path  Metric  Next-hop        Via\n",
             );
             for r in ospf_routes {
-                let path_type = if r.preference >= 150 {
-                    "Ext2"
+                let rtype = if let Some(vrf_name) = r.vrf.as_deref() {
+                    let map = vrf_types_cache.entry(vrf_name.to_string()).or_insert_with(|| {
+                        crate::protocols::ospf::compute_ospf_route_types(
+                            topo,
+                            dev.id,
+                            Some(vrf_name),
+                        )
+                    });
+                    map.get(&r.prefix).copied()
                 } else {
-                    "Intra"
-                };
+                    default_types.get(&r.prefix).copied()
+                }
+                .unwrap_or(if r.preference >= 150 {
+                    crate::protocols::types::OspfRouteType::Ext2
+                } else {
+                    crate::protocols::types::OspfRouteType::Intra
+                });
                 out.push_str(&format!(
                     "{:<19} {:<5} {:<7} {:<15} {}\n",
                     r.prefix.to_string(),
-                    path_type,
+                    rtype.junos_label(),
                     r.metric,
                     r.next_hop_ip,
                     r.egress_if
@@ -3109,144 +3394,97 @@ fn show_ospf(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             CliOutput::ok(out)
         }
         "database" => {
-            if dev.ospf_neighbors.is_empty() {
+            let lsdb = crate::protocols::ospf::compute_ospf_lsdb(topo, dev.id, None);
+            if lsdb.is_empty() {
                 return CliOutput::ok(
                     "    OSPF link state database\nType       ID               Adv Rtr          Metric\n(no OSPF LSAs learned)\n",
                 );
             }
-            let mut by_area: std::collections::BTreeMap<&str, Vec<_>> =
-                std::collections::BTreeMap::new();
-            for n in &dev.ospf_neighbors {
-                by_area.entry(n.area.as_str()).or_default().push(n);
+            let mut by_area: std::collections::BTreeMap<
+                String,
+                Vec<&crate::protocols::types::OspfLsaEntry>,
+            > = std::collections::BTreeMap::new();
+            let mut as_wide: Vec<&crate::protocols::types::OspfLsaEntry> = Vec::new();
+            for entry in &lsdb {
+                if let Some(area) = &entry.area {
+                    by_area.entry(area.clone()).or_default().push(entry);
+                } else {
+                    as_wide.push(entry);
+                }
             }
             let mut out = String::new();
-            for (area, nbrs) in by_area {
+            for (area, entries) in &by_area {
                 out.push_str(&format!(
                     "    OSPF link state database, Area {area}\nType       ID               Adv Rtr          Metric\n"
                 ));
-                out.push_str(&format!(
-                    "Router     {:<16} {:<16} 0\n",
-                    local_rid, local_rid
-                ));
-                for n in nbrs {
-                    let metric = active
-                        .get_path(&[
-                            "protocols".into(),
-                            "ospf".into(),
-                            "area".into(),
-                            area.to_string(),
-                            "interface".into(),
-                            n.interface.clone(),
-                            "metric".into(),
-                        ])
-                        .or_else(|| {
-                            active.get_path(&[
-                                "protocols".into(),
-                                "ospf".into(),
-                                "area".into(),
-                                area.to_string(),
-                                "interface".into(),
-                                format!("{}.0", n.interface),
-                                "metric".into(),
-                            ])
-                        })
-                        .filter(|node| node.active)
-                        .and_then(|node| {
-                            node.ordered_children()
-                                .into_iter()
-                                .find(|(_, c)| c.active)
-                                .map(|(k, _)| k.clone())
-                        })
-                        .unwrap_or_else(|| "1".to_string());
+                for e in entries {
                     out.push_str(&format!(
-                        "Router     {:<16} {:<16} {metric}\n",
-                        n.neighbor_id, n.neighbor_id
+                        "{:<10} {:<16} {:<16} {}\n",
+                        e.lsa_type.junos_label(),
+                        e.lsa_id,
+                        e.advertising_router,
+                        e.metric
+                    ));
+                }
+            }
+            if !as_wide.is_empty() {
+                out.push_str(
+                    "    OSPF AS SCOPE link state database\nType       ID               Adv Rtr          Metric\n",
+                );
+                for e in &as_wide {
+                    out.push_str(&format!(
+                        "{:<10} {:<16} {:<16} {}\n",
+                        e.lsa_type.junos_label(),
+                        e.lsa_id,
+                        e.advertising_router,
+                        e.metric
                     ));
                 }
             }
             CliOutput::ok(out)
         }
         "interface" => {
-            struct OspfIfInfo {
-                area: String,
-                state: String,
-                nbr_count: usize,
-            }
-            let mut by_if: std::collections::BTreeMap<String, OspfIfInfo> =
-                std::collections::BTreeMap::new();
-            if let Some(areas) = active
-                .get_path(&["protocols".into(), "ospf".into(), "area".into()])
-                .filter(|n| n.active)
-            {
-                for (area_id, anode) in areas.ordered_children() {
-                    if !anode.active {
-                        continue;
-                    }
-                    if let Some(ifs) = anode.children.get("interface").filter(|n| n.active) {
-                        for (ifn, inode) in ifs.ordered_children() {
-                            if !inode.active
-                                || inode.children.get("disable").is_some_and(|d| d.active)
-                            {
-                                continue;
-                            }
-                            let is_passive =
-                                inode.children.get("passive").is_some_and(|p| p.active);
-                            let is_p2p = inode
-                                .children
-                                .get("interface-type")
-                                .filter(|n| n.active)
-                                .and_then(|n| {
-                                    n.ordered_children()
-                                        .into_iter()
-                                        .find(|(_, c)| c.active)
-                                        .map(|(k, _)| k.as_str())
-                                })
-                                == Some("p2p");
-                            let base = ifn.strip_suffix(".0").unwrap_or(ifn);
-                            let is_up = dev
-                                .interfaces
-                                .get(ifn)
-                                .or_else(|| dev.interfaces.get(base))
-                                .is_some_and(|i| i.is_up());
-                            let state = if !is_up {
-                                "Down".to_string()
-                            } else if is_passive {
-                                "Passive".to_string()
-                            } else if is_p2p || ifn.starts_with("st0") {
-                                "PtToPt".to_string()
-                            } else {
-                                "DR".to_string()
-                            };
-                            by_if.entry(ifn.clone()).or_insert(OspfIfInfo {
-                                area: area_id.clone(),
-                                state,
-                                nbr_count: 0,
-                            });
+            let mut if_states =
+                crate::protocols::ospf::compute_ospf_interface_states(topo, dev.id, None);
+            // Preserve fallback for unit tests that inject `dev.ospf_neighbors` without config
+            if if_states.is_empty() && !dev.ospf_neighbors.is_empty() {
+                let mut by_if: std::collections::BTreeMap<
+                    String,
+                    crate::protocols::types::OspfInterfaceState,
+                > = std::collections::BTreeMap::new();
+                for n in &dev.ospf_neighbors {
+                    let area_norm = crate::protocols::ospf::canonicalize_ospf_area(&n.area);
+                    let entry = by_if.entry(n.interface.clone()).or_insert_with(|| {
+                        let role = n.local_role.as_deref().unwrap_or("DR");
+                        let state = if role == "P2P" { "PtToPt" } else { role };
+                        crate::protocols::types::OspfInterfaceState {
+                            interface: n.interface.clone(),
+                            area: area_norm.clone(),
+                            state: state.to_string(),
+                            priority: 128,
+                            dr_ip: n.dr_ip,
+                            bdr_ip: n.bdr_ip,
+                            neighbor_count: 0,
                         }
-                    }
+                    });
+                    entry.neighbor_count += 1;
                 }
+                if_states = by_if.into_values().collect();
             }
-            for n in &dev.ospf_neighbors {
-                let key = if by_if.contains_key(&n.interface) {
-                    n.interface.clone()
-                } else if by_if.contains_key(&format!("{}.0", n.interface)) {
-                    format!("{}.0", n.interface)
+            let mut out = String::from(
+                "Interface           State   Area            DR ID           BDR ID          Nbrs\n",
+            );
+            for st in if_states {
+                let display_if = if st.interface.contains('.') {
+                    st.interface
                 } else {
-                    n.interface.clone()
+                    format!("{}.0", st.interface)
                 };
-                let entry = by_if.entry(key).or_insert_with(|| OspfIfInfo {
-                    area: n.area.clone(),
-                    state: "DR".to_string(),
-                    nbr_count: 0,
-                });
-                entry.area = n.area.clone();
-                entry.nbr_count += 1;
-            }
-            let mut out = String::from("Interface           State   Area            Neighbor Count\n");
-            for (ifn, info) in by_if {
+                let dr = st.dr_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                let bdr = st.bdr_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
                 out.push_str(&format!(
-                    "{ifn:<19} {:<7} {:<15} {}\n",
-                    info.state, info.area, info.nbr_count
+                    "{display_if:<19} {:<7} {:<15} {:<15} {:<15} {}\n",
+                    st.state, st.area, dr, bdr, st.neighbor_count
                 ));
             }
             CliOutput::ok(out)
@@ -3282,30 +3520,9 @@ fn show_ospf(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                 "Address          Interface              State           ID               Pri  Dead\n",
             );
             for n in &dev.ospf_neighbors {
-                let if_node = active
-                    .get_path(&[
-                        "protocols".into(),
-                        "ospf".into(),
-                        "area".into(),
-                        n.area.clone(),
-                        "interface".into(),
-                        n.interface.clone(),
-                    ])
-                    .or_else(|| {
-                        active.get_path(&[
-                            "protocols".into(),
-                            "ospf".into(),
-                            "area".into(),
-                            n.area.clone(),
-                            "interface".into(),
-                            format!("{}.0", n.interface),
-                        ])
-                    })
-                    .filter(|node| node.active);
-                let pri = if_node
-                    .and_then(|node| first_leaf(node, "priority"))
-                    .unwrap_or_else(|| "128".to_string());
-                let dead = if_node
+                let area_norm = crate::protocols::ospf::canonicalize_ospf_area(&n.area);
+                let pri = n.priority.unwrap_or(128);
+                let dead = ospf_if_node_for(&active, &area_norm, &n.interface)
                     .and_then(|node| first_leaf(node, "dead-interval"))
                     .unwrap_or_else(|| "40".to_string());
                 out.push_str(&format!(
@@ -3445,13 +3662,48 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         } else {
             String::new()
         };
-        let (in_pkt, out_pkt, st) = if p.established {
-            (10, 10, format!("Establ ({} pfx){fam_note}", p.received_prefixes))
+        let active_pfx = if p.established {
+            let direct_matches = dev
+                .dynamic_routes
+                .iter()
+                .filter(|r| {
+                    matches!(r.protocol, RoutingProtocol::Bgp | RoutingProtocol::L3Vpn)
+                        && r.next_hop_ip == p.peer_ip
+                })
+                .count();
+            if direct_matches > 0 {
+                direct_matches.min(p.received_prefixes)
+            } else {
+                // Loopback/recursive next-hop peer: cap total active BGP routes by received_prefixes
+                let total_bgp = dev
+                    .dynamic_routes
+                    .iter()
+                    .filter(|r| {
+                        matches!(r.protocol, RoutingProtocol::Bgp | RoutingProtocol::L3Vpn)
+                    })
+                    .count();
+                total_bgp.min(p.received_prefixes)
+            }
         } else {
-            (0, 0, format!("Active{fam_note}"))
+            0
+        };
+        let (in_pkt, out_pkt, up_str, st) = if p.established {
+            let rx_updates = 1 + p.received_prefixes;
+            let tx_updates = 1 + usize::from(p.export_policy.is_some());
+            (
+                rx_updates,
+                tx_updates,
+                "Up",
+                format!(
+                    "Establ ({} pfx) (act:{active_pfx}/rcv:{}){fam_note}",
+                    p.received_prefixes, p.received_prefixes
+                ),
+            )
+        } else {
+            (0, 0, "Never", format!("Active{fam_note}"))
         };
         out.push_str(&format!(
-            "{:<24} {:<7} {in_pkt:<7} {out_pkt:<7} 0      0     00:05:00    {st}\n",
+            "{:<24} {:<7} {in_pkt:<7} {out_pkt:<7} 0      0     {up_str:<11} {st}\n",
             p.peer_ip, p.peer_as
         ));
     }
@@ -4164,7 +4416,21 @@ fn show_firewall(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput
                 if args.len() > 1 {
                     return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
                 }
-                return CliOutput::ok("Log:\n(no firewall log entries)");
+                let fw_logs: Vec<&str> = dev
+                    .security
+                    .security_logs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|entry| {
+                        entry.contains("PFE_FW_SYSLOG")
+                            || entry.contains("FW_LOG")
+                            || entry.contains("filter=")
+                    })
+                    .collect();
+                if fw_logs.is_empty() {
+                    return CliOutput::ok("Log:\n(no firewall log entries)");
+                }
+                return CliOutput::ok(format!("Log:\n{}", fw_logs.join("\n")));
             }
             "application" | "prefix-action-stats" => {
                 if args.len() > 1 {
@@ -4782,24 +5048,57 @@ fn show_mpls(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             ))
         }
         Some("lsp") => {
+            let mpls_disabled = active
+                .get_path(&["protocols".into(), "mpls".into(), "disable".into()])
+                .is_some_and(|n| n.active);
             let lsps = active
                 .get_path(&["protocols".into(), "mpls".into(), "label-switched-path".into()])
                 .filter(|n| n.active);
+            let from_ip = ospf_device_router_id(dev);
+            let from_str = if from_ip == Ipv4Addr::UNSPECIFIED {
+                "-".to_string()
+            } else {
+                from_ip.to_string()
+            };
             let mut rows = Vec::new();
+            let mut up_count = 0usize;
             if let Some(lsp_root) = lsps {
                 for (name, lnode) in lsp_root.ordered_children() {
                     if !lnode.active {
                         continue;
                     }
                     let to_ip = first_leaf(lnode, "to").unwrap_or_else(|| "-".to_string());
-                    rows.push(format!("{to_ip:<16} {:<16} Up        {name}", "-"));
+                    let lsp_disabled = mpls_disabled
+                        || lnode.children.get("disable").is_some_and(|n| n.active);
+                    // Only report `Up` when an actual RSVP-TE LSP route (pref 7 in inet.3) is active!
+                    let has_active_rsvp_lsp = !lsp_disabled
+                        && to_ip.parse::<Ipv4Addr>().ok().is_some_and(|dst| {
+                            dev.dynamic_routes.iter().any(|r| {
+                                r.preference == 7
+                                    && r.prefix.addr == dst
+                                    && r.prefix.prefix_len == 32
+                                    && !r.mpls_push_labels.is_empty()
+                            })
+                        });
+                    let state = if has_active_rsvp_lsp {
+                        up_count += 1;
+                        "Up"
+                    } else {
+                        "Dn"
+                    };
+                    rows.push(format!("{to_ip:<16} {from_str:<16} {state:<9} {name}"));
                 }
             }
-            let mut out = format!("Ingress LSP: {} sessions\n", rows.len());
+            let total = rows.len();
+            let down_count = total - up_count;
+            let mut out = format!("Ingress LSP: {total} sessions\n");
             if !rows.is_empty() {
                 out.push_str("To               From             State     LSPname\n");
                 out.push_str(&rows.join("\n"));
                 out.push('\n');
+                out.push_str(&format!(
+                    "Total {total} displayed, {up_count} Up, {down_count} Down\n"
+                ));
             }
             out.push_str("Egress LSP: 0 sessions\nTransit LSP: 0 sessions");
             CliOutput::ok(out)
@@ -4867,7 +5166,9 @@ fn show_security(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput
     }
     let sub = args[0].to_ascii_lowercase();
     const SEC_SUBS: &[&str] = &[
+        "address-book",
         "alarms",
+        "alg",
         "flow",
         "ike",
         "ipsec",
@@ -4889,6 +5190,8 @@ fn show_security(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput
     };
 
     match resolved {
+        "address-book" => show_security_address_book(dev, tokens, arg_start + 1),
+        "alg" => show_security_alg(dev, tokens, arg_start + 1),
         "zones" => show_security_zones(dev, tokens, arg_start + 1),
         "policies" => show_security_policies(dev, tokens, arg_start + 1),
         "match-policies" => show_security_match_policies(dev, tokens, arg_start + 1),
@@ -4909,6 +5212,134 @@ fn show_security(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput
         }
         _ => unreachable!(),
     }
+}
+
+fn show_security_address_book(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unexpected argument",
+        ));
+    }
+    let filter_book = args.first().map(|s| s.as_str());
+    let mut out = String::new();
+    let mut matched_any = false;
+
+    let render_book = |out: &mut String,
+                       title: &str,
+                       book: &crate::protocols::security::SecurityAddressBook| {
+        out.push_str(&format!("Address book: {title}\n"));
+        if !book.attaches.is_empty() {
+            out.push_str(&format!("  Attach zones: {}\n", book.attaches.join(", ")));
+        }
+        for (name, cidr) in &book.addresses {
+            out.push_str(&format!("  Address: {name:<20} {cidr}\n"));
+        }
+        for (name, cidr6) in &book.addresses_v6 {
+            out.push_str(&format!("  Address: {name:<20} {cidr6}\n"));
+        }
+        for (name, range) in &book.range_addresses {
+            out.push_str(&format!(
+                "  Address: {name:<20} {} to {} (range)\n",
+                range.start, range.end
+            ));
+        }
+        for (name, (start6, end6)) in &book.range_addresses_v6 {
+            out.push_str(&format!(
+                "  Address: {name:<20} {start6} to {end6} (range)\n"
+            ));
+        }
+        for (name, wc) in &book.wildcard_addresses {
+            out.push_str(&format!(
+                "  Address: {name:<20} {}/{} (wildcard)\n",
+                wc.addr, wc.mask
+            ));
+        }
+        for (sname, aset) in &book.address_sets {
+            let mut members = aset.addresses.clone();
+            members.extend(aset.address_sets.iter().map(|s| format!("set:{s}")));
+            out.push_str(&format!(
+                "  Address-set: {sname:<16} [{}]\n",
+                members.join(", ")
+            ));
+        }
+        out.push('\n');
+    };
+
+    if filter_book.is_none_or(|f| f.eq_ignore_ascii_case("global"))
+        && !dev.security.global_address_book.is_empty()
+    {
+        matched_any = true;
+        render_book(&mut out, "global", &dev.security.global_address_book);
+    }
+
+    for (bname, book) in &dev.security.named_address_books {
+        if filter_book.is_some_and(|f| f != bname) {
+            continue;
+        }
+        if book.is_empty() {
+            continue;
+        }
+        matched_any = true;
+        render_book(&mut out, bname, book);
+    }
+
+    for (zname, zone) in &dev.security.zones {
+        if filter_book.is_some_and(|f| f != zname) {
+            continue;
+        }
+        if zone.address_book.is_empty() {
+            continue;
+        }
+        matched_any = true;
+        render_book(&mut out, &format!("zone:{zname}"), &zone.address_book);
+    }
+
+    if !matched_any {
+        if let Some(fb) = filter_book {
+            return CliOutput::err(format!("error: security address-book '{fb}' not found"));
+        }
+        return CliOutput::ok("No security address-book entries configured.");
+    }
+    CliOutput::ok(out.trim_end().to_string())
+}
+
+fn show_security_alg(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    if args.len() > 1 {
+        return CliOutput::err(syntax_caret(
+            tokens,
+            arg_start + 1,
+            "unexpected argument",
+        ));
+    }
+    if let Some(sub) = args.first() {
+        let low = sub.to_ascii_lowercase();
+        if resolve_command_name(&low, &["status"]).is_err() {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start,
+                "unknown 'show security alg' argument",
+            ));
+        }
+    }
+    let mut out = String::from("ALG Status :\n");
+    for &key in crate::protocols::security::STANDARD_JUNOS_ALGS {
+        let label = if key == "ike-esp-nat" {
+            "IKE-ESP".to_string()
+        } else {
+            key.to_ascii_uppercase()
+        };
+        let status = if dev.security.alg_enabled(key) {
+            "Enabled"
+        } else {
+            "Disabled"
+        };
+        out.push_str(&format!("  {label:<10} : {status}\n"));
+    }
+    CliOutput::ok(out.trim_end().to_string())
 }
 
 fn log_entry_matches_addr(entry: &str, is_src: bool, target: &str) -> bool {
@@ -5172,13 +5603,46 @@ fn show_security_zones(dev: &Device, tokens: &[String], arg_start: usize) -> Cli
                 return CliOutput::err(format!("error: security zone '{zname}' not found"));
             }
         }
+        let active = effective_active_config(dev);
+        let mgmt_ifs: Vec<String> = active
+            .get_path(&[
+                "security".into(),
+                "zones".into(),
+                "functional-zone".into(),
+                "management".into(),
+                "interfaces".into(),
+            ])
+            .filter(|n| n.active)
+            .map(|ifs| {
+                ifs.ordered_children()
+                    .into_iter()
+                    .filter(|(_, c)| c.active)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         if terse {
-            return CliOutput::ok(
+            let if_col = if mgmt_ifs.is_empty() {
+                "-".to_string()
+            } else {
+                mgmt_ifs.join(",")
+            };
+            return CliOutput::ok(format!(
                 "Zone               Interfaces                     Screen           Inbound-services\n\
-                 management         -                              -                -\n",
-            );
+                 management         {if_col:<30} -                -\n"
+            ));
         }
-        return CliOutput::ok("Functional zone: management\n  Interfaces bound: 0");
+        let mut out = format!(
+            "Functional zone: management\n  Interfaces bound: {}\n",
+            mgmt_ifs.len()
+        );
+        if !mgmt_ifs.is_empty() {
+            out.push_str("  Interfaces:\n");
+            for ifn in mgmt_ifs {
+                out.push_str(&format!("    {ifn}\n"));
+            }
+        }
+        return CliOutput::ok(out.trim_end().to_string());
     }
 
     if terse {
@@ -5328,7 +5792,23 @@ fn show_security_policies(dev: &Device, tokens: &[String], arg_start: usize) -> 
     }
 
     if !dev.security.has_security_policies {
-        return CliOutput::ok("No security policies configured (packet-mode forwarding active).");
+        let v4_pkt = crate::protocols::security::is_explicit_packet_mode_v4(dev);
+        let v6_pkt = crate::protocols::security::is_explicit_packet_mode_v6(dev);
+        if v4_pkt && v6_pkt {
+            return CliOutput::ok(
+                "No security policies configured (Packet based forwarding active for Inet and Inet6).",
+            );
+        }
+        let def_str = if dev.security.default_policy_permit {
+            "permit-all"
+        } else {
+            "deny-all"
+        };
+        let v4_mode = if v4_pkt { "Packet based" } else { "Flow based" };
+        let v6_mode = if v6_pkt { "Packet based" } else { "Flow based" };
+        return CliOutput::ok(format!(
+            "Default policy: {def_str}\nNo user-defined security policies configured (Inet: {v4_mode}, Inet6: {v6_mode})."
+        ));
     }
 
     let filter_rule = |p: &SecurityPolicyRule| -> bool {
@@ -5692,12 +6172,29 @@ fn show_security_flow(dev: &Device, tokens: &[String], arg_start: usize) -> CliO
                 "unknown 'show security flow status' argument",
             ));
         }
-        let mode = if dev.security.has_security_enforcement() {
-            "flow-based"
+        let v4_mode = if crate::protocols::security::is_explicit_packet_mode_v4(dev) {
+            "Packet based"
         } else {
-            "packet-based"
+            "Flow based"
         };
-        return CliOutput::ok(format!("Flow forwarding mode: Inet: {mode}, Inet6: {mode}"));
+        let v6_mode = if crate::protocols::security::is_explicit_packet_mode_v6(dev) {
+            "Packet based"
+        } else {
+            "Flow based"
+        };
+        let mpls_mode = if crate::protocols::security::is_explicit_packet_mode_family(dev, "mpls") {
+            "Packet based"
+        } else {
+            "Drop"
+        };
+        let iso_mode = if crate::protocols::security::is_explicit_packet_mode_family(dev, "iso") {
+            "Packet based"
+        } else {
+            "Drop"
+        };
+        return CliOutput::ok(format!(
+            "Flow forwarding mode:\n  Inet forwarding mode: {v4_mode}\n  Inet6 forwarding mode: {v6_mode}\n  MPLS forwarding mode: {mpls_mode}\n  ISO forwarding mode: {iso_mode}"
+        ));
     }
     if resolved_flow == "statistics" {
         if args.len() > 1 {
@@ -5980,6 +6477,7 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
     const NAT_SUBS: &[&str] = &[
         "destination",
         "interface-nat-ports",
+        "proxy-arp",
         "resource-usage",
         "source",
         "static",
@@ -5993,6 +6491,28 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
             return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show security nat' target"));
         }
     };
+    if resolved_nat == "proxy-arp" {
+        if args.len() > 1 {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 1,
+                "unknown 'show security nat proxy-arp' argument",
+            ));
+        }
+        if dev.security.proxy_arp_entries.is_empty() {
+            return CliOutput::ok("No proxy-arp entries configured.");
+        }
+        let mut out = String::from("Interface         Address\n");
+        for e in &dev.security.proxy_arp_entries {
+            let range = if let Some(end) = e.end_address {
+                format!("{}/{} to {end}/{}", e.address, e.prefix_len, e.prefix_len)
+            } else {
+                format!("{}/{}", e.address, e.prefix_len)
+            };
+            out.push_str(&format!("{:<17} {range}\n", e.interface));
+        }
+        return CliOutput::ok(out.trim_end().to_string());
+    }
     if resolved_nat == "interface-nat-ports" {
         if args.len() > 1 {
             return CliOutput::err(syntax_caret(
@@ -6001,14 +6521,15 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
                 "unknown 'show security nat interface-nat-ports' argument",
             ));
         }
+        // Key.0 in `dev.nat_sessions` is the translated public `snat_ip` (value is orig private src).
         let iface_pat_sessions = dev
             .nat_sessions
-            .values()
-            .filter(|nat_ip| {
+            .keys()
+            .filter(|(snat_ip, ..)| {
                 !dev.security
                     .nat_pools
                     .iter()
-                    .any(|p| p.kind == NatKind::SourcePat && p.address.contains(**nat_ip))
+                    .any(|p| p.kind == NatKind::SourcePat && p.contains_ip(*snat_ip))
             })
             .count();
         return CliOutput::ok(format!(
@@ -6066,14 +6587,18 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
                 .sum();
             let active_in_pool = dev
                 .nat_sessions
-                .values()
-                .filter(|nat_ip| p.address.contains(**nat_ip))
+                .keys()
+                .filter(|(snat_ip, ..)| p.contains_ip(*snat_ip))
                 .count();
+            let addr_disp = if let Some(end) = p.end_address {
+                format!("{} to {end}", p.address)
+            } else {
+                p.address.to_string()
+            };
             out.push_str(&format!(
-                "Pool name: {}, Pool id: {}\n  Address: {}\n  Translation hits: {}\n  Active NAT sessions: {}\n",
+                "Pool name: {}, Pool id: {}\n  Address: {addr_disp}\n  Translation hits: {}\n  Active NAT sessions: {}\n",
                 p.name,
                 pool_idx + 1,
-                p.address,
                 rule_hits,
                 active_in_pool,
             ));
@@ -6260,11 +6785,11 @@ fn show_security_nat_sub(dev: &Device, tokens: &[String], arg_start: usize) -> C
     // Default: summary
     let src_pool_sessions = dev
         .nat_sessions
-        .values()
-        .filter(|nat_ip| {
+        .keys()
+        .filter(|(snat_ip, ..)| {
             pools
                 .iter()
-                .any(|p| p.kind == NatKind::SourcePat && p.contains_ip(**nat_ip))
+                .any(|p| p.kind == NatKind::SourcePat && p.contains_ip(*snat_ip))
         })
         .count();
     let mut out = match kind_filter {
@@ -6658,38 +7183,74 @@ fn show_security_ipsec(dev: &Device, tokens: &[String], arg_start: usize) -> Cli
                     let prop = ipsec_pol
                         .and_then(|pol| pol.proposals.first())
                         .and_then(|pname| dev.security.ipsec_proposals.get(pname));
-                    let (alg_str, lifetime) = if let Some(p) = prop {
+                    let (alg_str, lifetime) = if vpn.established
+                        && (vpn.negotiated_encryption.is_some()
+                            || vpn.negotiated_authentication.is_some())
+                    {
+                        let proto = prop
+                            .map(|p| p.protocol.to_ascii_uppercase())
+                            .unwrap_or_else(|| "ESP".to_string());
+                        let enc = short_enc_label(
+                            vpn.negotiated_encryption
+                                .as_deref()
+                                .unwrap_or("aes-256-cbc"),
+                        );
+                        let auth = short_auth_label(
+                            vpn.negotiated_authentication
+                                .as_deref()
+                                .unwrap_or("hmac-sha-256-128"),
+                        );
+                        let lt = prop.map(|p| p.lifetime_seconds).unwrap_or(3600);
+                        (format!("{proto}:{enc}/{auth}"), lt)
+                    } else if let Some(p) = prop {
                         let proto = p.protocol.to_ascii_uppercase();
                         let enc = short_enc_label(&p.encryption_algorithm);
                         let auth = short_auth_label(&p.authentication_algorithm);
                         (format!("{proto}:{enc}/{auth}"), p.lifetime_seconds)
                     } else if let Some(pset) = ipsec_pol.and_then(|pol| pol.proposal_set.as_deref()) {
-                        let alg = match pset {
-                            "standard" => "ESP:aes-128/sha256",
-                            "compatible" => "ESP:3des/sha1",
-                            "basic" => "ESP:des/sha1",
-                            _ => "ESP:aes-128/sha1",
+                        let (enc, auth) = match pset.to_ascii_lowercase().as_str() {
+                            "standard" | "compatible" => ("aes-256", "sha256"),
+                            "basic" => ("3des", "sha1"),
+                            _ => ("aes-128", "sha1"),
                         };
-                        (alg.to_string(), 3600)
+                        (format!("ESP:{enc}/{auth}"), 3600)
                     } else {
                         ("ESP:aes-128/sha1".to_string(), 3600)
                     };
-                    let spi = if vpn.established {
-                        (fnv1a_hash64(0x5100 + idx as u64, vpn.name.as_bytes()) as u32) | 0x0100_0000
-                    } else {
-                        0u32
-                    };
-                    let state = if vpn.established { "UP" } else { "DOWN" };
                     let bind = vpn.bind_interface.as_deref().unwrap_or("-");
-                    out.push_str(&format!(
-                        "  {:<5} {:<20} 0x{:08x} {:<13} -   root {:<5} {gw_ip} ({}, {bind}, {state})\n",
-                        131073 + idx,
-                        alg_str,
-                        spi,
-                        format!("{lifetime}/unlim"),
-                        port,
-                        vpn.name
-                    ));
+                    let sa_id = 131073 + idx;
+                    if vpn.established {
+                        let out_spi = crate::protocols::security::compute_esp_spi(&vpn.name, true);
+                        let in_spi = crate::protocols::security::compute_esp_spi(&vpn.name, false);
+                        out.push_str(&format!(
+                            "  <{:<4} {:<20} 0x{:08x} {:<13} -   root {:<5} {gw_ip} ({}, {bind}, UP)\n",
+                            sa_id,
+                            alg_str,
+                            out_spi,
+                            format!("{lifetime}/unlim"),
+                            port,
+                            vpn.name
+                        ));
+                        out.push_str(&format!(
+                            "  >{:<4} {:<20} 0x{:08x} {:<13} -   root {:<5} {gw_ip} ({}, {bind}, UP)\n",
+                            sa_id,
+                            alg_str,
+                            in_spi,
+                            format!("{lifetime}/unlim"),
+                            port,
+                            vpn.name
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "  {:<5} {:<20} 0x{:08x} {:<13} -   root {:<5} {gw_ip} ({}, {bind}, DOWN)\n",
+                            sa_id,
+                            alg_str,
+                            0u32,
+                            format!("{lifetime}/unlim"),
+                            port,
+                            vpn.name
+                        ));
+                    }
                 }
             }
             CliOutput::ok(out)
@@ -6790,6 +7351,79 @@ fn show_security_ipsec(dev: &Device, tokens: &[String], arg_start: usize) -> Cli
     }
 }
 
+fn show_applications(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
+    let args = tokens.get(arg_start..).unwrap_or(&[]);
+    let filter_name: Option<&str> = match args {
+        [] => None,
+        [a] if matches_prefix(&a.to_ascii_lowercase(), "application") => None,
+        [a] => Some(a.as_str()),
+        [a, name] if matches_prefix(&a.to_ascii_lowercase(), "application") => Some(name.as_str()),
+        _ => {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + args.len().saturating_sub(1),
+                "unexpected argument",
+            ));
+        }
+    };
+
+    let mut out = String::from(
+        "Application             Origin    Protocol      Destination-Port / Detail\n",
+    );
+    let mut matched = false;
+    for &(name, summary) in crate::protocols::security::BUILTIN_JUNOS_APPLICATIONS {
+        if filter_name.is_some_and(|f| !f.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        matched = true;
+        let (proto, detail) = if let Some((p, d)) = summary.split_once('/') {
+            (p, d)
+        } else if let Some((p, d)) = summary.split_once(' ') {
+            (p, d.trim_matches(|c| c == '(' || c == ')'))
+        } else {
+            (summary, "-")
+        };
+        out.push_str(&format!("{name:<23} built-in  {proto:<13} {detail}\n"));
+    }
+    for app in dev.security.applications.values() {
+        if filter_name.is_some_and(|f| !f.eq_ignore_ascii_case(&app.name)) {
+            continue;
+        }
+        matched = true;
+        let proto = app.protocol.as_deref().unwrap_or("any");
+        let port_str = if let Some((lo, hi)) = app.destination_port {
+            if lo == hi {
+                lo.to_string()
+            } else {
+                format!("{lo}-{hi}")
+            }
+        } else if let (Some(it), Some(ic)) = (app.icmp_type, app.icmp_code) {
+            format!("icmp-type {it} icmp-code {ic}")
+        } else if let Some(it) = app.icmp_type {
+            format!("icmp-type {it}")
+        } else if let Some(ic) = app.icmp_code {
+            format!("icmp-code {ic}")
+        } else if !app.terms.is_empty() {
+            format!("{} term(s)", app.terms.len())
+        } else {
+            "-".to_string()
+        };
+        out.push_str(&format!("{:<23} custom    {proto:<13} {port_str}\n", app.name));
+    }
+    if filter_name.is_none() && !dev.security.application_sets.is_empty() {
+        out.push_str("\nApplication sets:\n");
+        for (sname, members) in &dev.security.application_sets {
+            out.push_str(&format!("  {sname:<21} [{}]\n", members.join(", ")));
+        }
+    }
+    if !matched {
+        if let Some(f) = filter_name {
+            return CliOutput::err(format!("error: application '{f}' not found"));
+        }
+    }
+    CliOutput::ok(out.trim_end().to_string())
+}
+
 fn show_ipv6(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "neighbors".into());
@@ -6798,6 +7432,15 @@ fn show_ipv6(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     }
     if args.len() > 1 {
         return CliOutput::err(syntax_caret(tokens, arg_start + 1, "unexpected argument"));
+    }
+    if !dev.ndp_cache_by_if.is_empty() {
+        let mut out = String::from(
+            "IPv6 Address                         Linklayer Address  State       Interface\n",
+        );
+        for ((iface, ip6), mac) in &dev.ndp_cache_by_if {
+            out.push_str(&format!("{ip6:<36} {mac:<18} reachable   {iface}\n"));
+        }
+        return CliOutput::ok(out);
     }
     if dev.ndp_table.is_empty() {
         return CliOutput::ok("Total entries: 0");

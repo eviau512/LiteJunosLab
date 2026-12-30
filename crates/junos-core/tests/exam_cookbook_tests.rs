@@ -844,7 +844,7 @@ fn case_08_sec_srx_3zone_policies_apps_insert_and_logs() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_trust = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let srv_dmz = topo.add_device(DeviceKind::Pc, [100.0, -100.0]);
     let pc_untrust = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
@@ -948,7 +948,7 @@ fn case_09_sec_srx_full_nat_suite_and_proxy_arp() {
     let pc_static = topo.add_device(DeviceKind::Pc, [-100.0, 0.0]);
     let pc_pat = topo.add_device(DeviceKind::Pc, [-100.0, 50.0]);
     let sw_lan = topo.add_device(DeviceKind::L2Switch, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let srv_dmz = topo.add_device(DeviceKind::Pc, [100.0, -100.0]);
     let pc_wan = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
@@ -1039,9 +1039,9 @@ fn case_10_sec_srx_route_based_ipsec_vpn_st0_lifecycle() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_hq = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx_hq = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx_hq = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let isp = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
-    let srx_br = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+    let srx_br = topo.add_device(DeviceKind::Srx, [300.0, 0.0]);
     let pc_br = topo.add_device(DeviceKind::Pc, [400.0, 0.0]);
 
     let _ = topo.connect(pc_hq, "eth0", srx_hq, "ge-0/0/0");
@@ -1151,7 +1151,7 @@ fn case_11_sec_srx_screen_ids_and_ipv6_stateful_policies() {
     let mut topo = Topology::new();
     let mut engine = SimEngine::new();
     let pc_in = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
-    let srx = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let pc_out = topo.add_device(DeviceKind::Pc, [200.0, 0.0]);
 
     let _ = topo.connect(pc_in, "eth0", srx, "ge-0/0/0");

@@ -1,7 +1,141 @@
-use egui::{Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use junos_core::{DeviceId, DeviceKind, LinkId, SimMode, StpState, SwitchOsMode, Topology};
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use junos_core::{
+    DeviceId, DeviceKind, EthernetFrame, InFlightPacket, L2Payload, LinkId, PacketTraceRecord,
+    SimMode, StpState, SwitchOsMode, Topology,
+};
 
 use crate::app_state::{CanvasTool, LabApp, PaletteItem, PendingLinkStart, PortPickerState};
+
+/// Screen-space geometry & metadata for an animated in-flight packet envelope badge.
+#[derive(Debug, Clone)]
+pub struct EnvelopeVisual {
+    pub anim_index: usize,
+    pub frame_id: u64,
+    pub from_dev: DeviceId,
+    pub to_dev: DeviceId,
+    pub center: Pos2,
+    pub rect: Rect,
+    pub label: String,
+    pub tooltip_endpoints: String,
+    pub color: Color32,
+}
+
+pub fn format_envelope_badge(frame: &EthernetFrame) -> String {
+    let mut tag = if let Some(v) = frame.vlan_tag {
+        format!("{}·V{}", frame.protocol_label(), v.vid)
+    } else {
+        frame.protocol_label().to_string()
+    };
+    if !frame.mpls_labels.is_empty() {
+        let ls: Vec<String> = frame
+            .mpls_labels
+            .iter()
+            .map(|l| l.label.to_string())
+            .collect();
+        tag.push_str(&format!("·L={}", ls.join(",")));
+    }
+    if frame.esp.is_some() && !tag.starts_with("ESP") {
+        tag.push_str("·ESP");
+    }
+    tag
+}
+
+pub fn format_envelope_endpoints(frame: &EthernetFrame) -> String {
+    match &frame.payload {
+        L2Payload::Ipv4(ip) => format!("{} -> {} (TTL={})", ip.src_ip, ip.dst_ip, ip.ttl),
+        L2Payload::Ipv6(ip6) => format!("{} -> {} (HL={})", ip6.src_ip, ip6.dst_ip, ip6.hop_limit),
+        L2Payload::Arp(arp) => format!("{} -> {} (ARP {:?})", arp.sender_ip, arp.target_ip, arp.op),
+        L2Payload::Lldp {
+            chassis_name,
+            port_name,
+        } => format!("LLDP {chassis_name} ({port_name})"),
+        L2Payload::Bpdu { root_id, .. } => format!("RSTP BPDU Root={root_id}"),
+        L2Payload::Eapol { username, .. } => format!("802.1X EAPoL ({username})"),
+    }
+}
+
+pub fn envelope_badge_color(frame: &EthernetFrame) -> Color32 {
+    if frame.esp.is_some() {
+        return Color32::from_rgb(234, 179, 8);
+    }
+    match frame.protocol_label() {
+        "ARP" | "NDP" => Color32::from_rgb(245, 158, 11),
+        "ICMP" | "ICMPv6" => Color32::from_rgb(16, 185, 129),
+        "HTTP" | "DNS" | "DHCP" => Color32::from_rgb(56, 189, 248),
+        "ESP" => Color32::from_rgb(234, 179, 8),
+        _ => Color32::from_rgb(168, 85, 247),
+    }
+}
+
+/// Computes the screen-space bounding box of an in-flight packet envelope using the exact
+/// canvas projection and simulation parking logic.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_envelope_rect(
+    topo: &Topology,
+    anim: &InFlightPacket,
+    canvas_rect: Rect,
+    pan: Vec2,
+    zoom: f32,
+    is_sim: bool,
+    badge_size: Vec2,
+    stack_slot: usize,
+    stack_total: usize,
+) -> Option<Rect> {
+    let a = topo.devices.get(&anim.from_dev)?;
+    let b = topo.devices.get(&anim.to_dev)?;
+    let to_screen = |world: [f32; 2]| -> Pos2 {
+        Pos2::new(
+            canvas_rect.left() + pan.x + world[0] * zoom,
+            canvas_rect.top() + pan.y + world[1] * zoom,
+        )
+    };
+    let t = if is_sim {
+        // Park visibly just before destination node when progress == 1.0
+        anim.progress.clamp(0.0, 1.0) * 0.78 + 0.11
+    } else {
+        anim.progress.clamp(0.0, 1.0)
+    };
+    let mut center = to_screen(a.pos).lerp(to_screen(b.pos), t);
+    if stack_total > 1 {
+        let offset = (stack_slot as f32 - (stack_total as f32 - 1.0) * 0.5) * 20.0;
+        center.y += offset;
+    }
+    Some(
+        egui::Align2::CENTER_CENTER
+            .anchor_size(center, badge_size)
+            .expand2(egui::vec2(6.0, 3.0)),
+    )
+}
+
+/// Pure hit-test helper: returns the index of the topmost in-flight envelope containing `pointer_pos`.
+pub fn hit_test_envelope(envelopes: &[EnvelopeVisual], pointer_pos: Pos2) -> Option<usize> {
+    envelopes
+        .iter()
+        .rev()
+        .find(|env| env.rect.contains(pointer_pos))
+        .map(|env| env.anim_index)
+}
+
+/// Resolves the best matching `PacketTraceRecord::id` in `trace_log` for an in-flight packet.
+pub fn resolve_trace_id_for_inflight(
+    trace_log: &[PacketTraceRecord],
+    anim: &InFlightPacket,
+) -> Option<u64> {
+    // 1. Prefer the trace record on `anim.from_dev` that emitted this exact frame_id
+    if let Some(rec) = trace_log.iter().rev().find(|r| {
+        r.device_id == anim.from_dev
+            && (r.frame_id == anim.frame.id
+                || r.outputs.iter().any(|(_, out_f)| out_f.id == anim.frame.id))
+    }) {
+        return Some(rec.id);
+    }
+    // 2. Fall back to the most recent trace record carrying this frame_id
+    trace_log
+        .iter()
+        .rev()
+        .find(|r| r.frame_id == anim.frame.id)
+        .map(|r| r.id)
+}
 
 pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
     let available = ui.available_rect_before_wrap();
@@ -458,69 +592,170 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
         painter.galley(rect.min, galley, label_color);
     }
 
-    // Draw animated in-flight packet envelopes
+    // Draw animated in-flight packet envelopes (clickable to inspect in Packet Inspector!)
+    let mut clicked_envelope = false;
     if !app.engine.active_animations.is_empty() {
         let dt = ui.input(|i| i.unstable_dt).min(0.05);
+        let speed = app.sim_speed.clamp(0.2, 3.0);
         let is_sim = app.engine.mode == SimMode::Simulation;
         let mut still_moving = false;
         let env_font = egui::FontId::monospace(9.5);
 
-        for anim in &mut app.engine.active_animations {
+        // Count simultaneous envelopes per link pair so badges stack cleanly without overlap
+        let mut env_pair_totals: std::collections::BTreeMap<(u64, u64), usize> =
+            std::collections::BTreeMap::new();
+        for anim in &app.engine.active_animations {
+            let key = (
+                anim.from_dev.0.min(anim.to_dev.0),
+                anim.from_dev.0.max(anim.to_dev.0),
+            );
+            *env_pair_totals.entry(key).or_insert(0) += 1;
+        }
+        let mut env_pair_seen: std::collections::BTreeMap<(u64, u64), usize> =
+            std::collections::BTreeMap::new();
+
+        // Advance progress & compute visual boxes
+        let mut clicked_anim_idx: Option<usize> = None;
+        for (idx, anim) in app.engine.active_animations.iter_mut().enumerate() {
             if anim.progress < 1.0 {
-                anim.progress = (anim.progress + dt * if is_sim { 1.8 } else { 1.4 }).min(1.0);
+                anim.progress =
+                    (anim.progress + dt * speed * if is_sim { 1.8 } else { 1.4 }).min(1.0);
                 if anim.progress < 1.0 {
                     still_moving = true;
                 }
             }
-            if let (Some(a), Some(b)) = (
-                app.topology.devices.get(&anim.from_dev),
-                app.topology.devices.get(&anim.to_dev),
-            ) {
-                let t = if is_sim {
-                    // Park visibly just before destination node when progress == 1.0
-                    anim.progress.clamp(0.0, 1.0) * 0.78 + 0.11
-                } else {
-                    anim.progress.clamp(0.0, 1.0)
-                };
-                let p = to_screen(a.pos).lerp(to_screen(b.pos), t);
-                let badge_col = match anim.frame.protocol_label() {
-                    "ARP" => Color32::from_rgb(245, 158, 11),
-                    "ICMP" | "ICMPv6" => Color32::from_rgb(16, 185, 129),
-                    "HTTP" | "DNS" | "DHCP" => Color32::from_rgb(56, 189, 248),
-                    _ => Color32::from_rgb(168, 85, 247),
-                };
-                let mut tag = if let Some(v) = anim.frame.vlan_tag {
-                    format!("{}·V{}", anim.frame.protocol_label(), v.vid)
-                } else {
-                    anim.frame.protocol_label().to_string()
-                };
-                if !anim.frame.mpls_labels.is_empty() {
-                    let ls: Vec<String> = anim
-                        .frame
-                        .mpls_labels
+            let key = (
+                anim.from_dev.0.min(anim.to_dev.0),
+                anim.from_dev.0.max(anim.to_dev.0),
+            );
+            let total_on_pair = env_pair_totals.get(&key).copied().unwrap_or(1);
+            let slot_idx = {
+                let e = env_pair_seen.entry(key).or_insert(0);
+                let cur = *e;
+                *e += 1;
+                cur
+            };
+
+            let tag = format_envelope_badge(&anim.frame);
+            let badge_col = envelope_badge_color(&anim.frame);
+            let galley = ui.fonts(|f| f.layout_no_wrap(tag, env_font.clone(), Color32::WHITE));
+            let Some(box_rect) = compute_envelope_rect(
+                &app.topology,
+                anim,
+                rect,
+                pan,
+                zoom,
+                is_sim,
+                galley.size(),
+                slot_idx,
+                total_on_pair,
+            ) else {
+                continue;
+            };
+
+            let env_resp = ui.interact(
+                box_rect,
+                ui.id().with(("pkt_env", idx, anim.frame.id)),
+                Sense::click(),
+            );
+            let is_hovered = env_resp.hovered();
+            let is_focused = app
+                .selected_inflight_frame
+                .as_ref()
+                .is_some_and(|sel| sel.frame.id == anim.frame.id)
+                || app.selected_trace_id.is_some_and(|tid| {
+                    app.engine
+                        .trace_log
                         .iter()
-                        .map(|l| l.label.to_string())
-                        .collect();
-                    tag.push_str(&format!("·L={}", ls.join(",")));
-                }
-                let galley = ui.fonts(|f| f.layout_no_wrap(tag, env_font.clone(), Color32::WHITE));
-                let box_rect = egui::Align2::CENTER_CENTER
-                    .anchor_size(p, galley.size())
-                    .expand2(egui::vec2(6.0, 3.0));
-                painter.rect_filled(box_rect, 5.0, badge_col);
-                painter.rect_stroke(
-                    box_rect,
-                    5.0,
-                    Stroke::new(1.2, Color32::WHITE),
-                    StrokeKind::Outside,
+                        .any(|r| r.id == tid && r.frame_id == anim.frame.id)
+                });
+
+            painter.rect_filled(box_rect, 5.0, badge_col);
+            let border = if is_hovered {
+                Stroke::new(2.0, Color32::from_rgb(254, 240, 138))
+            } else if is_focused {
+                Stroke::new(2.0, accent)
+            } else {
+                Stroke::new(1.2, Color32::WHITE)
+            };
+            painter.rect_stroke(box_rect, 5.0, border, StrokeKind::Outside);
+            painter.galley(
+                box_rect.min + egui::vec2(6.0, 3.0),
+                galley,
+                Color32::WHITE,
+            );
+
+            if is_hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if env_resp.clicked() {
+                clicked_anim_idx = Some(idx);
+                clicked_envelope = true;
+            }
+
+            let from_name = app
+                .topology
+                .devices
+                .get(&anim.from_dev)
+                .map(|d| d.name.as_str())
+                .unwrap_or("Src");
+            let to_name = app
+                .topology
+                .devices
+                .get(&anim.to_dev)
+                .map(|d| d.name.as_str())
+                .unwrap_or("Dst");
+            let endpoints = format_envelope_endpoints(&anim.frame);
+            let summary = anim.frame.summary();
+            let proto_lbl = anim.frame.protocol_label();
+            let fid = anim.frame.id;
+            let to_if = anim.to_if.clone();
+            env_resp.on_hover_ui(|ui| {
+                ui.label(
+                    RichText::new(format!("{proto_lbl} Packet Envelope (Frame #{fid})")).strong(),
                 );
-                painter.galley(
-                    box_rect.min + egui::vec2(6.0, 3.0),
-                    galley,
-                    Color32::WHITE,
+                ui.label(format!("{from_name} -> {to_name} ({to_if})"));
+                ui.label(RichText::new(&endpoints).monospace().small());
+                ui.label(RichText::new(&summary).small().color(Color32::GRAY));
+                ui.label(
+                    RichText::new("Click to open Packet Inspector")
+                        .small()
+                        .color(accent),
+                );
+            });
+        }
+
+        if let Some(idx) = clicked_anim_idx {
+            if let Some(anim) = app.engine.active_animations.get(idx).cloned() {
+                app.show_inspector = true;
+                app.inspector_selected_output_idx = 0;
+                if let Some(tid) = resolve_trace_id_for_inflight(&app.engine.trace_log, &anim) {
+                    app.selected_trace_id = Some(tid);
+                    app.selected_inflight_frame = None;
+                } else {
+                    app.selected_trace_id = None;
+                    app.selected_inflight_frame = Some(anim.clone());
+                }
+                let from_name = app
+                    .topology
+                    .devices
+                    .get(&anim.from_dev)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("Src");
+                let to_name = app
+                    .topology
+                    .devices
+                    .get(&anim.to_dev)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("Dst");
+                app.status_banner = format!(
+                    "Inspecting {} PDU (Frame #{}) : {from_name} -> {to_name}",
+                    anim.frame.protocol_label(),
+                    anim.frame.id
                 );
             }
         }
+
         if !is_sim {
             app.engine.active_animations.retain(|a| a.progress < 1.0);
         }
@@ -530,7 +765,7 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
     }
 
     // Background click clears selection / cancels cable or PDU
-    if response.clicked() && clicked_link.is_none() {
+    if response.clicked() && clicked_link.is_none() && !clicked_envelope {
         app.selected_device = None;
         app.selected_link = None;
         app.pdu_source = None;

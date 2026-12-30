@@ -348,6 +348,14 @@ pub struct FirewallTerm {
     #[serde(default)]
     pub destination_address_v6_except: Vec<Ipv6Cidr>,
     #[serde(default)]
+    pub addresses: Vec<Ipv4Cidr>,
+    #[serde(default)]
+    pub addresses_except: Vec<Ipv4Cidr>,
+    #[serde(default)]
+    pub addresses_v6: Vec<Ipv6Cidr>,
+    #[serde(default)]
+    pub addresses_v6_except: Vec<Ipv6Cidr>,
+    #[serde(default)]
     pub source_prefix_lists: Vec<String>,
     #[serde(default)]
     pub destination_prefix_lists: Vec<String>,
@@ -355,6 +363,14 @@ pub struct FirewallTerm {
     pub source_prefix_list_except: Vec<String>,
     #[serde(default)]
     pub destination_prefix_list_except: Vec<String>,
+    #[serde(default)]
+    pub prefix_lists: Vec<String>,
+    #[serde(default)]
+    pub prefix_list_except: Vec<String>,
+    #[serde(default)]
+    pub dscps: Vec<u8>,
+    #[serde(default)]
+    pub dscp_except: bool,
     #[serde(default)]
     pub extra_protocols: Vec<FirewallMatchProto>,
     #[serde(default)]
@@ -381,6 +397,10 @@ pub struct FirewallTerm {
     pub icmp_types: Vec<u8>,
     #[serde(default)]
     pub icmp_type_except: bool,
+    #[serde(default)]
+    pub icmp_codes: Vec<u8>,
+    #[serde(default)]
+    pub icmp_code_except: bool,
     #[serde(default)]
     pub tcp_established: bool,
     #[serde(default)]
@@ -684,6 +704,88 @@ pub struct OspfNeighbor {
     pub neighbor_ip: Ipv4Addr,
     pub area: String,
     pub state: String,
+    /// Neighbor's configured OSPF DR-election priority (0..=255, default 128).
+    #[serde(default)]
+    pub priority: Option<u8>,
+    /// Elected DR interface IP on broadcast segments (`None` on P2P or all-priority-0 segments).
+    #[serde(default)]
+    pub dr_ip: Option<Ipv4Addr>,
+    /// Elected BDR interface IP on broadcast segments (`None` on P2P or single-eligible segments).
+    #[serde(default)]
+    pub bdr_ip: Option<Ipv4Addr>,
+    /// Neighbor's role on the segment: `"DR"`, `"BDR"`, `"DROther"`, or `"P2P"`.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Local router's interface role on the segment: `"DR"`, `"BDR"`, `"DROther"`, or `"P2P"`.
+    #[serde(default)]
+    pub local_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum OspfLsaType {
+    Router,
+    Network,
+    Summary,
+    AsbrSummary,
+    External,
+    NssaExternal,
+}
+
+impl OspfLsaType {
+    pub fn junos_label(self) -> &'static str {
+        match self {
+            Self::Router => "Router",
+            Self::Network => "Network",
+            Self::Summary => "Summary",
+            Self::AsbrSummary => "ASBRSum",
+            Self::External => "Extern",
+            Self::NssaExternal => "NSSA",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OspfLsaEntry {
+    /// Area ID (e.g. `"0.0.0.0"`), or `None` for AS-wide Type 5 External LSAs.
+    pub area: Option<String>,
+    pub lsa_type: OspfLsaType,
+    pub lsa_id: Ipv4Addr,
+    pub advertising_router: Ipv4Addr,
+    pub metric: u32,
+    #[serde(default)]
+    pub prefix_len: Option<u8>,
+    #[serde(default)]
+    pub external_type: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OspfRouteType {
+    Intra,
+    Inter,
+    Ext1,
+    Ext2,
+}
+
+impl OspfRouteType {
+    pub fn junos_label(self) -> &'static str {
+        match self {
+            Self::Intra => "Intra",
+            Self::Inter => "Inter",
+            Self::Ext1 => "Ext1",
+            Self::Ext2 => "Ext2",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OspfInterfaceState {
+    pub interface: String,
+    pub area: String,
+    pub state: String,
+    pub priority: u8,
+    pub dr_ip: Option<Ipv4Addr>,
+    pub bdr_ip: Option<Ipv4Addr>,
+    pub neighbor_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

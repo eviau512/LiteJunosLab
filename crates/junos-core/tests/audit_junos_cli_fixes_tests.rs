@@ -395,22 +395,27 @@ fn test_p1_5_6_7_platform_gating_clear_request_show_all_six_profiles() {
             "clear ospf database",
             "clear firewall all",
             "clear dhcp server binding",
+        ] {
+            let (err, txt) = op(&mut topo, &mut engine, id, l3_clear);
+            assert_eq!(err, !kind.is_l3_capable(), "{label}: '{l3_clear}' -> {txt}");
+        }
+        for srx_clear in [
             "clear security flow session",
             "clear security nat all",
             "clear security alarms",
             "clear security log",
         ] {
-            let (err, txt) = op(&mut topo, &mut engine, id, l3_clear);
-            assert_eq!(err, !kind.is_l3_capable(), "{label}: '{l3_clear}' -> {txt}");
+            let (err, txt) = op(&mut topo, &mut engine, id, srx_clear);
+            assert_eq!(err, kind != DeviceKind::Srx, "{label}: '{srx_clear}' -> {txt}");
         }
 
-        // P1 #6: execute_request gating
+        // P1 #6: execute_request gating (security only on SRX)
         for req_sec in [
             "request security ike re-initiate",
             "request security internal-security-association",
         ] {
             let (err, txt) = op(&mut topo, &mut engine, id, req_sec);
-            assert_eq!(err, !kind.is_l3_capable(), "{label}: '{req_sec}' -> {txt}");
+            assert_eq!(err, kind != DeviceKind::Srx, "{label}: '{req_sec}' -> {txt}");
         }
 
         // P1 #7: show dot1x gating (execution & help)

@@ -1050,3 +1050,175 @@ fn test_r2_audit_ipv6_l4_probe_srx_zero_zone_packet_mode_and_vstp_blocking() {
         );
     }
 }
+
+#[test]
+fn test_r3_push_v6_trace_unique_ids_eviction_outputs_sim_mode_and_full_filter_context() {
+    let (mut topo, pc, srx, _srv) = build_ipv6_srx_topology();
+    let mut engine = SimEngine::new();
+
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "configure",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0",
+            "set security policies from-zone trust to-zone untrust policy allow-all match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone untrust policy allow-all then permit",
+            "commit",
+        ],
+    );
+
+    // 1. Interleave native SimEngine IPv6 ping + host/apps IPv6 browser_fetch + IPv6 ping:
+    // ALL trace_log IDs MUST be strictly monotonically increasing & unique (zero collisions!),
+    // AND forwarded transit hops on SRX MUST populate `outputs`!
+    engine.clear_traces();
+    let p1 = engine.run_ping_v6(&mut topo, pc, "2001:db8:2::100".parse().unwrap(), 1);
+    assert_eq!(p1.received, 1);
+    let web1 = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:2::100]/");
+    assert!(
+        matches!(web1, BrowserFetchResult::WebPage { status_code: 200, .. }),
+        "Expected 200 OK: {web1:?}"
+    );
+    let p2 = engine.run_ping_v6(&mut topo, pc, "2001:db8:2::100".parse().unwrap(), 1);
+    assert_eq!(p2.received, 1);
+
+    let ids: Vec<u64> = engine.trace_log.iter().map(|r| r.id).collect();
+    for pair in ids.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "trace_log IDs must be strictly monotonically increasing with zero collisions: {ids:?}"
+        );
+    }
+    let srx_v6_http_fwd_has_outputs = engine.trace_log.iter().any(|r| {
+        r.device_id == srx
+            && matches!(
+                &r.inbound_frame.payload,
+                L2Payload::Ipv6(p) if p.next_header == 6 && matches!(p.payload, L3Payload::HttpProbe { dst_port: 80, .. })
+            )
+            && !r.outputs.is_empty()
+    });
+    assert!(
+        srx_v6_http_fwd_has_outputs,
+        "Forwarded IPv6 HTTP hop on SRX MUST populate `outputs` in PacketTraceRecord"
+    );
+
+    // 2. Enforce MAX_TRACE_LOG_ENTRIES cap in `push_v6_trace` (never grow unbounded!)
+    let cap = junos_core::engine::MAX_TRACE_LOG_ENTRIES;
+    while engine.trace_log.len() < cap {
+        let _ = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:2::100]/");
+    }
+    let max_id_before = engine.trace_log.last().unwrap().id;
+    let _ = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:2::100]/");
+    assert_eq!(
+        engine.trace_log.len(),
+        cap,
+        "push_v6_trace MUST enforce MAX_TRACE_LOG_ENTRIES eviction cap ({cap})"
+    );
+    assert!(
+        engine.trace_log.last().unwrap().id > max_id_before,
+        "IDs must keep advancing monotonically after MAX_TRACE_LOG_ENTRIES eviction"
+    );
+
+    // 3. Respect `SimMode::Simulation`: queue packet into SimEngine rather than bypassing synchronously
+    engine.mode = junos_core::SimMode::Simulation;
+    engine.clear_traces();
+    let sim_res = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:2::100]/");
+    assert!(
+        matches!(sim_res, BrowserFetchResult::Error(ref e) if e.contains("[Simulation Mode]")),
+        "IPv6 browser_fetch must respect SimMode::Simulation: {sim_res:?}"
+    );
+    assert!(
+        engine.pending_count() > 0,
+        "SimMode::Simulation IPv6 probe must enqueue initial frame into SimEngine"
+    );
+    engine.mode = junos_core::SimMode::Realtime;
+    engine.clear_traces();
+
+    // 4. Full IPv6 filter context in `eval_junos_v6_filter`:
+    // (a) `source-prefix-list` + `then log` + `then count` + `then discard`
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "configure",
+            "set policy-options prefix-list BLOCKED-V6 2001:db8:1::/64",
+            "set firewall family inet6 filter V6-CTX term t-pl from source-prefix-list BLOCKED-V6",
+            "set firewall family inet6 filter V6-CTX term t-pl then count PL-V6-HIT",
+            "set firewall family inet6 filter V6-CTX term t-pl then log",
+            "set firewall family inet6 filter V6-CTX term t-pl then discard",
+            "set firewall family inet6 filter V6-CTX term allow-rest then accept",
+            "set interfaces ge-0/0/0 unit 0 family inet6 filter input V6-CTX",
+            "commit",
+        ],
+    );
+    let pl_blocked = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:2::100]/");
+    assert!(
+        matches!(pl_blocked, BrowserFetchResult::Error(ref e) if e.contains("V6-CTX")),
+        "IPv6 filter with source-prefix-list must block HTTP probe: {pl_blocked:?}"
+    );
+    assert!(
+        topo.devices[&srx]
+            .firewall_counters
+            .get("PL-V6-HIT")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "source-prefix-list term counter must increment"
+    );
+    assert!(
+        topo.devices[&srx]
+            .security
+            .security_logs
+            .iter()
+            .any(|l| l.contains("FW_LOG") && l.contains("V6-CTX")),
+        "IPv6 filter `then log` must write FW_LOG entry: {:?}",
+        topo.devices[&srx].security.security_logs
+    );
+
+    // (b) `tcp-initial` + `then policer` + `then packet-mode` bypass over SRX deny-all policy
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "configure",
+            "delete interfaces ge-0/0/0 unit 0 family inet6 filter input",
+            "delete security policies from-zone trust to-zone untrust policy allow-all",
+            "set firewall family inet6 filter V6-SYN-DROP term t-syn from next-header tcp",
+            "set firewall family inet6 filter V6-SYN-DROP term t-syn from tcp-initial",
+            "set firewall family inet6 filter V6-SYN-DROP term t-syn then discard",
+            "set firewall family inet6 filter V6-SYN-DROP term rest then accept",
+            "set interfaces ge-0/0/0 unit 0 family inet6 filter input V6-SYN-DROP",
+            "commit",
+        ],
+    );
+    let syn_blocked = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:2::100]/");
+    assert!(
+        matches!(syn_blocked, BrowserFetchResult::Error(ref e) if e.contains("V6-SYN-DROP")),
+        "IPv6 filter `from tcp-initial` must block initial TCP SYN HTTP request: {syn_blocked:?}"
+    );
+
+    // Now replace filter with `then packet-mode` + `then accept` so it bypasses SRX deny-all!
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "configure",
+            "set firewall family inet6 filter V6-PKTMODE term t1 then packet-mode",
+            "set firewall family inet6 filter V6-PKTMODE term t1 then accept",
+            "set interfaces ge-0/0/0 unit 0 family inet6 filter input V6-PKTMODE",
+            "commit",
+        ],
+    );
+    let pktmode_ok = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:2::100]/");
+    assert!(
+        matches!(pktmode_ok, BrowserFetchResult::WebPage { status_code: 200, .. }),
+        "IPv6 filter `then packet-mode` must bypass SRX deny-all and return 200 OK: {pktmode_ok:?}"
+    );
+}

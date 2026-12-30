@@ -165,6 +165,7 @@ pub fn pipe_candidates_for_mode(
             opt("last", "Display end of output only"),
             opt("match", "Show only text that matches a pattern"),
             opt("no-more", "Don't paginate output"),
+            opt("refresh", "Refresh display periodically"),
             opt("save", "Save output text to file"),
             opt("trim", "Trim specified number of columns from start of line"),
         ]);
@@ -209,6 +210,22 @@ pub fn pipe_candidates_for_mode(
                         Vec::new()
                     }
                 }
+                SubMatch::Exact("inheritance") | SubMatch::Unique("inheritance") => {
+                    if depth == 2 {
+                        vec![
+                            opt("[Enter]", "Execute this command"),
+                            opt("no-comments", "Do not display inheritance comments"),
+                        ]
+                    } else if depth == 3
+                        && tokens
+                            .get(2)
+                            .is_some_and(|s| matches_prefix(s, "no-comments"))
+                    {
+                        vec![opt("[Enter]", "Execute this command")]
+                    } else {
+                        Vec::new()
+                    }
+                }
                 SubMatch::Exact(_) | SubMatch::Unique(_) if depth == 2 => {
                     vec![opt("[Enter]", "Execute this command")]
                 }
@@ -235,6 +252,18 @@ pub fn pipe_candidates_for_mode(
         "match" | "except" | "find" => {
             if depth == 1 {
                 vec![opt("<pattern>", "String or pattern to match")]
+            } else if depth == 2 {
+                vec![opt("[Enter]", "Execute this command")]
+            } else {
+                Vec::new()
+            }
+        }
+        "refresh" => {
+            if depth == 1 {
+                vec![
+                    opt("[Enter]", "Refresh display (default 1 second)"),
+                    opt("<seconds>", "Refresh interval in seconds (1..3600)"),
+                ]
             } else if depth == 2 {
                 vec![opt("[Enter]", "Execute this command")]
             } else {
@@ -298,6 +327,8 @@ pub fn operational_candidates(
             opt("restart", "Restart software process"),
             opt("set", "Set CLI properties, date/time, craft interface message"),
             opt("show", "Show system information"),
+            opt("ssh", "Start secure shell on another host"),
+            opt("telnet", "Start telnet session on another host"),
             opt("test", "Perform diagnostic debugging"),
             opt("traceroute", "Trace route to remote host"),
         ];
@@ -339,8 +370,10 @@ pub fn operational_candidates(
                     opt("dhcp", "Clear DHCP information"),
                     opt("firewall", "Clear firewall counters"),
                     opt("ospf", "Clear Open Shortest Path First information"),
-                    opt("security", "Clear security information"),
                 ]);
+            }
+            if dev.kind == DeviceKind::Srx {
+                clear_subs.push(opt("security", "Clear security information"));
             }
             clear_subs.sort_by(|a, b| a.0.cmp(&b.0));
             clear_subs.dedup_by(|a, b| a.0 == b.0);
@@ -548,7 +581,7 @@ pub fn operational_candidates(
                         return vec![opt("[Enter]", "Execute this command")];
                     }
                 }
-                "security" if dev.kind.is_l3_capable() => {
+                "security" if dev.kind == DeviceKind::Srx => {
                     let sec_opts = vec![
                         opt("alarms", "Clear (acknowledge) security alarms"),
                         opt("flow", "Clear flow information"),
@@ -841,7 +874,7 @@ pub fn operational_candidates(
         }
         "request" => {
             let mut req_subs = vec![opt("system", "Perform system-level operations")];
-            if dev.kind.is_l3_capable() {
+            if dev.kind == DeviceKind::Srx {
                 req_subs.insert(0, opt("security", "Request security operation"));
             }
             if depth == 1 {
@@ -853,7 +886,7 @@ pub fn operational_candidates(
                 SubMatch::Ambiguous(m) => return if depth == 2 { m } else { Vec::new() },
                 SubMatch::None => return Vec::new(),
             };
-            if r1 == "security" && dev.kind.is_l3_capable() {
+            if r1 == "security" && dev.kind == DeviceKind::Srx {
                 let sec_opts = vec![
                     opt("idp", "Perform IDP policy operations"),
                     opt("ike", "IKE operations"),
@@ -1099,21 +1132,30 @@ pub fn operational_candidates(
                 return vec![opt("<host>", "Hostname or IP address of remote host")];
             }
             let used = &tokens[2..depth.min(tokens.len())];
-            let mut val_flags = vec!["count", "size", "source", "ttl"];
+            let mut val_flags = vec!["count", "interface", "size", "source", "tos", "ttl", "wait"];
             if dev.kind.is_l3_capable() {
                 val_flags.push("routing-instance");
             }
-            let scan = scan_flags(used, &val_flags, &["rapid"]);
+            let scan = scan_flags(
+                used,
+                &val_flags,
+                &["bypass-routing", "do-not-fragment", "rapid"],
+            );
             if scan.had_earlier_ambiguous {
                 return Vec::new();
             }
             if let Some(amb) = &scan.ambiguous_last {
                 let mut all_opts = vec![
+                    opt("bypass-routing", "Bypass routing table, use specified interface"),
                     opt("count", "Number of ping requests to send (1..20 packets)"),
+                    opt("do-not-fragment", "Don't fragment echo request packets (IPv4)"),
+                    opt("interface", "Source interface (multicast, all-ones, unnumbered)"),
                     opt("rapid", "Send requests rapidly (default count of 5)"),
                     opt("size", "Size of request packets (0..65468 bytes)"),
                     opt("source", "Source address of echo request"),
+                    opt("tos", "IP type-of-service value (0..255)"),
                     opt("ttl", "IP time-to-live value (hops)"),
+                    opt("wait", "Delay after sending last packet (seconds)"),
                 ];
                 if dev.kind.is_l3_capable() {
                     all_opts.push(opt("routing-instance", "Routing instance for ping"));
@@ -1123,8 +1165,11 @@ pub fn operational_candidates(
             if let Some(flag) = scan.expecting_value_for {
                 return match flag {
                     "count" => vec![opt("<1..20>", "Number of ping requests to send")],
+                    "interface" => all_logical_and_phys_ifs(dev),
                     "size" => vec![opt("<0..65468>", "Size of request packet data bytes")],
+                    "tos" => vec![opt("<0..255>", "IP type-of-service value")],
                     "ttl" => vec![opt("<1..255>", "IP time-to-live value (hops)")],
+                    "wait" => vec![opt("<1..60>", "Wait time in seconds")],
                     "source" => vec![opt("<ip-address>", "Local source IPv4/IPv6 address")],
                     "routing-instance" => {
                         let mut v: Vec<_> = dev
@@ -1142,8 +1187,17 @@ pub fn operational_candidates(
             }
             let has_flag = |name: &str| scan.seen.contains(&name);
             let mut opts = vec![opt("[Enter]", "Execute ping")];
+            if !has_flag("bypass-routing") {
+                opts.push(opt("bypass-routing", "Bypass routing table, use specified interface"));
+            }
             if !has_flag("count") {
                 opts.push(opt("count", "Number of ping requests to send (1..20 packets)"));
+            }
+            if !has_flag("do-not-fragment") {
+                opts.push(opt("do-not-fragment", "Don't fragment echo request packets (IPv4)"));
+            }
+            if !has_flag("interface") {
+                opts.push(opt("interface", "Source interface for echo request"));
             }
             if !has_flag("rapid") {
                 opts.push(opt("rapid", "Send requests rapidly (default count of 5)"));
@@ -1154,8 +1208,14 @@ pub fn operational_candidates(
             if !has_flag("source") {
                 opts.push(opt("source", "Source address of echo request"));
             }
+            if !has_flag("tos") {
+                opts.push(opt("tos", "IP type-of-service value (0..255)"));
+            }
             if !has_flag("ttl") {
                 opts.push(opt("ttl", "IP time-to-live value (hops)"));
+            }
+            if !has_flag("wait") {
+                opts.push(opt("wait", "Delay after sending last packet (seconds)"));
             }
             if dev.kind.is_l3_capable() && !has_flag("routing-instance") {
                 opts.push(opt("routing-instance", "Routing instance for ping"));
@@ -1167,19 +1227,28 @@ pub fn operational_candidates(
                 return vec![opt("<host>", "Hostname or address of remote host")];
             }
             let used = &tokens[2..depth.min(tokens.len())];
-            let mut val_flags = vec!["source", "ttl"];
+            let mut val_flags = vec!["interface", "source", "tos", "ttl", "wait"];
             if dev.kind.is_l3_capable() {
                 val_flags.push("routing-instance");
             }
-            let scan = scan_flags(used, &val_flags, &["no-resolve"]);
+            let scan = scan_flags(
+                used,
+                &val_flags,
+                &["as-number-lookup", "bypass-routing", "no-resolve"],
+            );
             if scan.had_earlier_ambiguous {
                 return Vec::new();
             }
             if let Some(amb) = &scan.ambiguous_last {
                 let mut all_opts = vec![
+                    opt("as-number-lookup", "Look up AS number for each hop"),
+                    opt("bypass-routing", "Bypass routing table, use specified interface"),
+                    opt("interface", "Source interface for outgoing traceroute packets"),
                     opt("no-resolve", "Don't attempt to print addresses symbolically"),
                     opt("source", "Source address to use in outgoing traceroute packets"),
+                    opt("tos", "IP type-of-service value (0..255)"),
                     opt("ttl", "IP maximum time-to-live value"),
+                    opt("wait", "Number of seconds to wait for response"),
                 ];
                 if dev.kind.is_l3_capable() {
                     all_opts.push(opt(
@@ -1191,7 +1260,10 @@ pub fn operational_candidates(
             }
             if let Some(flag) = scan.expecting_value_for {
                 return match flag {
+                    "interface" => all_logical_and_phys_ifs(dev),
+                    "tos" => vec![opt("<0..255>", "IP type-of-service value")],
                     "ttl" => vec![opt("<1..30>", "Maximum hop count")],
+                    "wait" => vec![opt("<1..60>", "Wait time in seconds")],
                     "source" => vec![opt("<ip-address>", "Source IP address")],
                     "routing-instance" => {
                         let mut v: Vec<_> = dev
@@ -1209,19 +1281,68 @@ pub fn operational_candidates(
             }
             let has_flag = |name: &str| scan.seen.contains(&name);
             let mut opts = vec![opt("[Enter]", "Execute traceroute")];
+            if !has_flag("as-number-lookup") {
+                opts.push(opt("as-number-lookup", "Look up AS number for each hop"));
+            }
+            if !has_flag("bypass-routing") {
+                opts.push(opt("bypass-routing", "Bypass routing table, use specified interface"));
+            }
+            if !has_flag("interface") {
+                opts.push(opt("interface", "Source interface for outgoing traceroute packets"));
+            }
             if !has_flag("no-resolve") {
                 opts.push(opt("no-resolve", "Don't attempt to print addresses symbolically"));
             }
             if !has_flag("source") {
                 opts.push(opt("source", "Source address to use in outgoing traceroute packets"));
             }
+            if !has_flag("tos") {
+                opts.push(opt("tos", "IP type-of-service value (0..255)"));
+            }
             if !has_flag("ttl") {
                 opts.push(opt("ttl", "IP maximum time-to-live value"));
+            }
+            if !has_flag("wait") {
+                opts.push(opt("wait", "Number of seconds to wait for response"));
             }
             if dev.kind.is_l3_capable() && !has_flag("routing-instance") {
                 opts.push(opt("routing-instance", "Name of routing instance for traceroute attempt"));
             }
             opts
+        }
+        "ssh" => {
+            if depth == 1 {
+                return vec![opt("<host|user@host>", "Remote host IP or user@host")];
+            }
+            let mut opts = vec![
+                opt("[Enter]", "Connect via SSH"),
+                opt("source", "Source IP address for SSH connection"),
+                opt("\"<command>\"", "Optional remote operational command to execute"),
+            ];
+            if dev.kind.is_l3_capable() {
+                opts.push(opt("routing-instance", "Routing instance for SSH connection"));
+            }
+            opts
+        }
+        "telnet" => {
+            if depth == 1 {
+                return vec![opt("<host>", "Remote host IP address")];
+            }
+            if depth == 2 {
+                let mut opts = vec![
+                    opt("[Enter]", "Connect via Telnet (port 23)"),
+                    opt("port", "Remote TCP port number"),
+                    opt("source", "Source IP address for Telnet connection"),
+                ];
+                if dev.kind.is_l3_capable() {
+                    opts.push(opt("routing-instance", "Routing instance for Telnet connection"));
+                }
+                return opts;
+            }
+            if depth == 3 && tokens.get(2).is_some_and(|s| matches_prefix(s, "port")) {
+                return vec![opt("<1..65535>", "TCP port number")];
+            }
+            vec![opt("[Enter]", "Connect via Telnet")]
         }
         "configure" | "edit" => {
             if depth == 1 {
@@ -1297,6 +1418,7 @@ fn show_candidates(
         ];
         if is_l3 {
             v.extend([
+                opt("applications", "Show built-in and configured applications"),
                 opt("bgp", "Show Border Gateway Protocol information"),
                 opt("dhcp", "Show Dynamic Host Configuration Protocol information"),
                 opt("firewall", "Show firewall information"),
@@ -1308,9 +1430,11 @@ fn show_candidates(
                 opt("ospf", "Show Open Shortest Path First information"),
                 opt("policy", "Show policy information"),
                 opt("rip", "Show Routing Information Protocol information"),
-                opt("security", "Show security information"),
                 opt("vrrp", "Show Virtual Router Redundancy Protocol information"),
             ]);
+        }
+        if dev.kind == DeviceKind::Srx {
+            v.push(opt("security", "Show security information"));
         }
         if is_switch {
             v.push(opt("dot1x", "Show 802.1X information"));
@@ -1623,7 +1747,40 @@ fn show_candidates(
             opt("user", "User-level log file"),
         ];
     }
-    if resolved_sub == "security" && is_l3 {
+    if resolved_sub == "arp" {
+        if depth == 2 {
+            return vec![
+                opt("[Enter]", "Show ARP table"),
+                opt("no-resolve", "Do not attempt to print addresses symbolically"),
+            ];
+        }
+        if depth == 3 && tokens.get(2).is_some_and(|s| matches_prefix(s, "no-resolve")) {
+            return vec![opt("[Enter]", "Execute this command")];
+        }
+        return Vec::new();
+    }
+    if resolved_sub == "applications" && is_l3 {
+        if depth == 2 {
+            let mut v = vec![
+                opt("[Enter]", "Show all applications"),
+                opt("application", "Show specific application details"),
+            ];
+            for name in dev.security.applications.keys() {
+                v.push(opt(name, "Configured application"));
+            }
+            return v;
+        }
+        if depth == 3 && tokens.get(2).is_some_and(|s| matches_prefix(s, "application")) {
+            let mut v = vec![opt("[Enter]", "Show all applications")];
+            for name in dev.security.applications.keys() {
+                v.push(opt(name, "Configured application"));
+            }
+            v.push(opt("<application-name>", "Built-in or custom application name"));
+            return v;
+        }
+        return vec![opt("[Enter]", "Execute this command")];
+    }
+    if resolved_sub == "security" && dev.kind == DeviceKind::Srx {
         return show_security_candidates(dev, tokens, depth);
     }
     if resolved_sub == "ospf" && is_l3 {
@@ -3083,7 +3240,11 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                 _ => StmtKind::Container,
             }
         }
-        "poe" => StmtKind::Container,
+        "poe" => match low.as_str() {
+            "maximum-power" | "priority" | "interval" => StmtKind::ValueLeaf,
+            "disable" => StmtKind::FlagLeaf,
+            _ => StmtKind::Container,
+        },
         "chassis" => {
             if low == "device-count" {
                 StmtKind::ValueLeaf
@@ -3473,9 +3634,16 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             if p_last == "static-nat" {
                 return StmtKind::ValueLeaf;
             }
+            if p_last == "tunnel" {
+                return StmtKind::ValueLeaf;
+            }
+            if matches!(low.as_str(), "range-address" | "wildcard-address") {
+                return StmtKind::ValueLeaf;
+            }
             if parent.len() == 4
                 && parent[1].eq_ignore_ascii_case("zones")
-                && parent[2].eq_ignore_ascii_case("security-zone")
+                && (parent[2].eq_ignore_ascii_case("security-zone")
+                    || parent[2].eq_ignore_ascii_case("functional-zone"))
                 && low == "screen"
             {
                 return StmtKind::ValueLeaf;
@@ -3738,8 +3906,13 @@ fn config_hierarchy_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Str
                 opt("forwarding-options", "Forwarding and DHCP relay options"),
                 opt("policy-options", "Routing policy configuration"),
                 opt("routing-instances", "Virtual router and VRF instances"),
-                opt("security", "Security zones, policies, NAT, flow, screen, IKE/IPsec"),
             ]);
+        }
+        if dev.kind == DeviceKind::Srx {
+            opts.push(opt(
+                "security",
+                "Security zones, policies, NAT, flow, screen, IKE/IPsec",
+            ));
         }
         if is_switch {
             opts.push(opt("vlans", "VLAN configuration"));
@@ -3773,7 +3946,7 @@ fn config_hierarchy_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Str
         "firewall" if is_l3 => firewall_candidates(rel),
         "policy-options" if is_l3 => policy_options_candidates(dev, rel),
         "routing-instances" if is_l3 => routing_instances_candidates(dev, rel, is_switch, is_l3),
-        "security" if is_l3 => security_candidates(dev, rel),
+        "security" if dev.kind == DeviceKind::Srx => security_candidates(dev, rel),
         "applications" if is_l3 => applications_candidates(dev, rel),
         "access" if is_l3 => access_candidates(rel),
         "forwarding-options" if is_l3 => forwarding_options_candidates(dev, rel),
@@ -5189,8 +5362,34 @@ fn protocols_candidates(
             {
                 return vec![opt("<1..16777215>", "Override summary LSA metric")];
             }
-            if rel.len() == 6 && rel[2] == "area" && rel[4] == "stub" && rel[5] == "default-metric" {
-                return vec![opt("<1..16777215>", "Default summary LSA metric")];
+            if rel.len() == 6 && rel[2] == "area" && rel[4] == "stub" {
+                return match rel[5].as_str() {
+                    "default-metric" => vec![opt("<1..16777215>", "Default summary LSA metric")],
+                    "no-summaries" => vec![
+                        opt("[Enter]", "Configure totally stubby area"),
+                        opt("default-metric", "Metric for default summary LSA"),
+                    ],
+                    _ => Vec::new(),
+                };
+            }
+            if rel.len() == 7 && rel[2] == "area" && rel[4] == "stub" {
+                if rel[5] == "no-summaries" && rel[6] == "default-metric" {
+                    return vec![opt("<1..16777215>", "Default summary LSA metric")];
+                }
+                if rel[5] == "default-metric" {
+                    return vec![
+                        opt("[Enter]", "Configure stub area"),
+                        opt("no-summaries", "Do not inject summary LSAs (totally stubby)"),
+                    ];
+                }
+            }
+            if rel.len() == 8
+                && rel[2] == "area"
+                && rel[4] == "stub"
+                && rel[5] == "no-summaries"
+                && rel[6] == "default-metric"
+            {
+                return vec![opt("[Enter]", "Configure totally stubby area")];
             }
             if rel.len() == 6 && rel[2] == "area" && rel[4] == "nssa" && rel[5] == "default-lsa" {
                 return vec![
@@ -5809,6 +6008,8 @@ fn firewall_candidates(rel: &[String]) -> Vec<(String, String)> {
                     | "destination-port"
                     | "source-port"
                     | "icmp-type"
+                    | "icmp-code"
+                    | "dscp"
             )
         {
             return vec![
@@ -6172,7 +6373,9 @@ fn security_protocol_candidates() -> Vec<(String, String)> {
 
 fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Vec<(String, String)> {
     let sec_top = vec![
+        opt("address-book", "Show security address book entries"),
         opt("alarms", "Show active security alarm information"),
+        opt("alg", "Show Application Layer Gateway status"),
         opt("flow", "Show flow information"),
         opt("ike", "Show Internet Key Exchange information"),
         opt("ipsec", "Show IP Security information"),
@@ -6192,6 +6395,37 @@ fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Ve
         SubMatch::Ambiguous(m) => return if depth == 3 { m } else { Vec::new() },
         SubMatch::None => return Vec::new(),
     };
+    if r2 == "address-book" {
+        if depth == 3 {
+            let mut v = vec![
+                opt("[Enter]", "Show all address books"),
+                opt("global", "Show global address book"),
+            ];
+            for b in dev.security.named_address_books.keys() {
+                v.push(opt(b, "Named address book"));
+            }
+            for z in dev.security.zones.keys() {
+                v.push(opt(z, "Security zone address book"));
+            }
+            return v;
+        }
+        if depth == 4 {
+            return vec![opt("[Enter]", "Execute this command")];
+        }
+        return Vec::new();
+    }
+    if r2 == "alg" {
+        if depth == 3 {
+            return vec![
+                opt("[Enter]", "Show ALG status"),
+                opt("status", "Show Application Layer Gateway status"),
+            ];
+        }
+        if depth == 4 && tokens.get(3).is_some_and(|s| matches_prefix(s, "status")) {
+            return vec![opt("[Enter]", "Execute this command")];
+        }
+        return Vec::new();
+    }
     if r2 == "alarms" && depth == 3 {
         return vec![opt("[Enter]", "Execute this command")];
     }
@@ -6509,6 +6743,7 @@ fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Ve
             opt("[Enter]", "Show NAT summary"),
             opt("destination", "Show destination NAT information"),
             opt("interface-nat-ports", "Show interface NAT port allocation"),
+            opt("proxy-arp", "Show proxy ARP configuration"),
             opt("resource-usage", "Show NAT resource usage"),
             opt("source", "Show source NAT information"),
             opt("static", "Show static NAT information"),
@@ -6524,7 +6759,7 @@ fn show_security_candidates(dev: &Device, tokens: &[String], depth: usize) -> Ve
         };
         if depth == 4 {
             return match nat_sub {
-                "interface-nat-ports" => vec![opt("[Enter]", "Execute this command")],
+                "interface-nat-ports" | "proxy-arp" => vec![opt("[Enter]", "Execute this command")],
                 "resource-usage" => vec![
                     opt("source-pool", "Show source pool resource usage information"),
                 ],
@@ -6689,6 +6924,7 @@ fn applications_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)
             return vec![
                 opt("description", "Text description of application"),
                 opt("destination-port", "Match TCP/UDP destination port"),
+                opt("icmp-code", "Match ICMP message code"),
                 opt("icmp-type", "Match ICMP message type"),
                 opt("inactivity-timeout", "Application-specific inactivity timeout"),
                 opt("protocol", "Match IP protocol type"),
@@ -6702,6 +6938,7 @@ fn applications_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)
         if rel.len() == 5 && rel[3] == "term" {
             return vec![
                 opt("destination-port", "Match TCP/UDP destination port"),
+                opt("icmp-code", "Match ICMP message code"),
                 opt("icmp-type", "Match ICMP message type"),
                 opt("protocol", "Match IP protocol type"),
                 opt("source-port", "Match TCP/UDP source port"),
@@ -6720,6 +6957,9 @@ fn applications_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)
         }
         if rel.last().is_some_and(|s| s == "icmp-type") {
             return vec![opt("<0..255>", "ICMP message type number")];
+        }
+        if rel.last().is_some_and(|s| s == "icmp-code") {
+            return vec![opt("<0..255>", "ICMP message code number")];
         }
         if rel.last().is_some_and(|s| s == "inactivity-timeout") {
             return vec![opt("<4..86400>", "Inactivity timeout in seconds")];
@@ -6769,6 +7009,7 @@ fn security_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
         return vec![
             opt("address-book", "Security address book"),
             opt("alarms", "Configure security alarms"),
+            opt("alg", "Application Layer Gateway configuration"),
             opt("flow", "FLOW configuration"),
             opt("forwarding-options", "Configure security forwarding options"),
             opt("ike", "IKE configuration"),
@@ -6780,6 +7021,35 @@ fn security_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
         ];
     }
     match rel[1].as_str() {
+        "alg" => {
+            if rel.len() == 2 {
+                return vec![
+                    opt("all", "All Application Layer Gateways"),
+                    opt("dns", "DNS ALG"),
+                    opt("ftp", "FTP ALG"),
+                    opt("h323", "H.323 ALG"),
+                    opt("ike-esp-nat", "IKE/ESP NAT ALG"),
+                    opt("mgcp", "MGCP ALG"),
+                    opt("msrpc", "MSRPC ALG"),
+                    opt("pptp", "PPTP ALG"),
+                    opt("rsh", "RSH ALG"),
+                    opt("rtsp", "RTSP ALG"),
+                    opt("sccp", "SCCP ALG"),
+                    opt("sip", "SIP ALG"),
+                    opt("sql", "SQL ALG"),
+                    opt("sunrpc", "SunRPC ALG"),
+                    opt("talk", "Talk ALG"),
+                    opt("tftp", "TFTP ALG"),
+                ];
+            }
+            if rel.len() == 3 {
+                return vec![opt("disable", "Disable this ALG")];
+            }
+            if rel.len() == 4 && rel[3] == "disable" {
+                return vec![opt("[Enter]", "Disable this ALG")];
+            }
+            return Vec::new();
+        }
         "forwarding-options" => {
             if rel.len() == 2 {
                 return vec![opt("family", "Protocol family forwarding mode")];
@@ -6804,7 +7074,21 @@ fn security_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
         }
         "zones" => {
             if rel.len() == 2 {
-                return vec![opt("security-zone", "Security zones")];
+                return vec![
+                    opt("functional-zone", "Functional zones (management)"),
+                    opt("security-zone", "Security zones"),
+                ];
+            }
+            if rel.len() == 3 && rel[2] == "functional-zone" {
+                return vec![opt("management", "Management functional zone")];
+            }
+            if rel.len() == 4 && rel[2] == "functional-zone" && rel[3] == "management" {
+                return vec![
+                    opt("description", "Text description of functional zone"),
+                    opt("host-inbound-traffic", "Allowed system services & protocols"),
+                    opt("interfaces", "Interfaces in management functional zone"),
+                    opt("screen", "Name of ids option object applied to the zone"),
+                ];
             }
             if rel.len() == 3 && rel[2] == "security-zone" {
                 let mut v: Vec<_> = dev
@@ -6826,7 +7110,10 @@ fn security_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
                     opt("tcp-rst", "Send RST for NON-SYN packet not matching TCP session"),
                 ];
             }
-            if rel.len() == 5 && rel[2] == "security-zone" && rel[4] == "description" {
+            if rel.len() == 5
+                && (rel[2] == "security-zone" || rel[2] == "functional-zone")
+                && rel[4] == "description"
+            {
                 return vec![opt("<description>", "Text description of zone")];
             }
             if rel.len() == 5 && rel[4] == "interfaces" {
@@ -6974,7 +7261,9 @@ fn security_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
                 return vec![opt("to-zone", "Destination zone for policy context")];
             }
             if rel.len() == 5 && rel[2] == "from-zone" && rel[4] == "to-zone" {
-                return zone_name_options(dev);
+                let mut v = zone_name_options(dev);
+                v.insert(0, opt("junos-host", "Built-in host-bound traffic zone"));
+                return v;
             }
             if rel.len() == 6 && rel[2] == "from-zone" && rel[4] == "to-zone" {
                 return vec![opt("policy", "Define a security policy")];
@@ -7048,12 +7337,29 @@ fn security_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
                                 };
                                 v.extend([
                                     opt("any", "Any application"),
+                                    opt("junos-bgp", "Built-in BGP application"),
+                                    opt("junos-dns-tcp", "Built-in DNS TCP application"),
                                     opt("junos-dns-udp", "Built-in DNS UDP application"),
+                                    opt("junos-esp", "Built-in ESP application"),
+                                    opt("junos-ftp", "Built-in FTP application"),
+                                    opt("junos-gre", "Built-in GRE application"),
                                     opt("junos-http", "Built-in HTTP application"),
                                     opt("junos-https", "Built-in HTTPS application"),
                                     opt("junos-icmp-all", "Built-in ICMP all application"),
+                                    opt("junos-icmp6-all", "Built-in ICMPv6 all application"),
+                                    opt("junos-icmp6-ping", "Built-in ICMPv6 ping application"),
+                                    opt("junos-ike", "Built-in IKE UDP/500 application"),
+                                    opt("junos-ike-nat", "Built-in IKE NAT-T UDP/4500 application"),
+                                    opt("junos-ntp", "Built-in NTP application"),
                                     opt("junos-ping", "Built-in ICMP ping application"),
+                                    opt("junos-rdp", "Built-in RDP application"),
+                                    opt("junos-smtp", "Built-in SMTP application"),
+                                    opt("junos-snmp", "Built-in SNMP application"),
                                     opt("junos-ssh", "Built-in SSH application"),
+                                    opt("junos-syslog", "Built-in Syslog application"),
+                                    opt("junos-telnet", "Built-in Telnet application"),
+                                    opt("junos-tftp", "Built-in TFTP application"),
+                                    opt("junos-traceroute", "Built-in Traceroute application"),
                                 ]);
                                 for a in dev.security.applications.keys() {
                                     v.push(opt(a, "Configured application"));
@@ -7082,6 +7388,57 @@ fn security_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
                             opt("permit", "Permit packets"),
                             opt("reject", "Reject packets"),
                         ];
+                    }
+                    if tail.len() == 2 && tail[1] == "permit" {
+                        return vec![
+                            opt("[Enter]", "Permit packets"),
+                            opt("tunnel", "IPsec VPN tunnel action"),
+                        ];
+                    }
+                    if tail.len() == 3 && tail[1] == "permit" && tail[2] == "tunnel" {
+                        return vec![
+                            opt("ipsec-vpn", "Bind policy to an IPsec VPN"),
+                            opt("pair-policy", "Reverse-direction paired policy name"),
+                        ];
+                    }
+                    if tail.len() == 4
+                        && tail[1] == "permit"
+                        && tail[2] == "tunnel"
+                        && tail[3] == "ipsec-vpn"
+                    {
+                        let mut v: Vec<_> = dev
+                            .security
+                            .ipsec_vpns
+                            .keys()
+                            .map(|k| opt(k, "Configured IPsec VPN"))
+                            .collect();
+                        v.push(opt("<vpn-name>", "IPsec VPN name"));
+                        return v;
+                    }
+                    if tail.len() == 4
+                        && tail[1] == "permit"
+                        && tail[2] == "tunnel"
+                        && tail[3] == "pair-policy"
+                    {
+                        return vec![opt("<policy-name>", "Paired reverse policy name")];
+                    }
+                    if tail.len() == 5
+                        && tail[1] == "permit"
+                        && tail[2] == "tunnel"
+                        && tail[3] == "ipsec-vpn"
+                    {
+                        return vec![
+                            opt("[Enter]", "Permit packets through IPsec VPN"),
+                            opt("pair-policy", "Reverse-direction paired policy name"),
+                        ];
+                    }
+                    if tail.len() == 6
+                        && tail[1] == "permit"
+                        && tail[2] == "tunnel"
+                        && tail[3] == "ipsec-vpn"
+                        && tail[5] == "pair-policy"
+                    {
+                        return vec![opt("<policy-name>", "Paired reverse policy name")];
                     }
                     if tail.len() == 2 && tail[1] == "count" {
                         return vec![opt("<counter-name>", "Policy counter name")];
@@ -7928,21 +8285,54 @@ fn address_book_candidates(dev: &Device, sub: &[String]) -> Vec<(String, String)
     }
     if sub.len() == 2 && sub[0] == "address" {
         return vec![
-            opt("<ip/prefix>", "IPv4 CIDR address (e.g. 10.0.1.0/24)"),
+            opt("<ip/prefix>", "IPv4/IPv6 CIDR address (e.g. 10.0.1.0/24)"),
             opt("description", "Text description of address"),
+            opt("range-address", "Address range (<start-ip> to <end-ip>)"),
+            opt("wildcard-address", "IPv4 address with wildcard mask (<ip/mask>)"),
         ];
     }
     if sub.len() == 3 && sub[0] == "address" {
         if sub[2] == "description" {
             return vec![opt("<description>", "Text description of address")];
         }
+        if sub[2] == "range-address" {
+            return vec![opt("<start-ip>", "Starting IPv4 address of range")];
+        }
+        if sub[2] == "wildcard-address" {
+            return vec![opt(
+                "<ip/mask>",
+                "IPv4 address with wildcard mask (e.g. 10.0.0.0/255.255.0.255)",
+            )];
+        }
         return vec![
             opt("[Enter]", "Configure address entry"),
             opt("description", "Text description of address"),
         ];
     }
-    if sub.len() == 4 && sub[0] == "address" && sub[3] == "description" {
-        return vec![opt("<description>", "Text description of address")];
+    if sub.len() == 4 && sub[0] == "address" {
+        if sub[2] == "range-address" {
+            return vec![opt("to", "Upper limit of address range")];
+        }
+        if sub[2] == "wildcard-address" {
+            return vec![opt("[Enter]", "Configure wildcard address")];
+        }
+        if sub[3] == "description" {
+            return vec![opt("<description>", "Text description of address")];
+        }
+    }
+    if sub.len() == 5
+        && sub[0] == "address"
+        && sub[2] == "range-address"
+        && sub[4] == "to"
+    {
+        return vec![opt("<end-ip>", "Ending IPv4 address of range")];
+    }
+    if sub.len() == 6
+        && sub[0] == "address"
+        && sub[2] == "range-address"
+        && sub[4] == "to"
+    {
+        return vec![opt("[Enter]", "Configure address range")];
     }
     if sub.len() == 2 && sub[0] == "address-set" {
         return vec![
@@ -8054,7 +8444,44 @@ fn poe_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
         return all_and_phys_ifs(dev);
     }
     if rel.len() == 3 && rel[1] == "interface" {
-        return vec![opt("disable", "Disable PoE on interface")];
+        return vec![
+            opt("disable", "Disable PoE on interface"),
+            opt("maximum-power", "Maximum power allocated to interface (1.0..90.0W)"),
+            opt("priority", "Power priority for interface (low | high)"),
+            opt("telemetries", "Enable PoE telemetry collection"),
+        ];
+    }
+    if rel.len() == 4 && rel[1] == "interface" {
+        return match rel[3].as_str() {
+            "maximum-power" => vec![opt("<1.0..90.0>", "Maximum power in watts (e.g. 15.4, 30.0)")],
+            "priority" => vec![
+                opt("high", "High PoE priority"),
+                opt("low", "Low PoE priority"),
+            ],
+            "telemetries" => vec![
+                opt("[Enter]", "Enable PoE telemetry"),
+                opt("disable", "Disable PoE telemetry"),
+                opt("interval", "Telemetry collection interval in minutes"),
+            ],
+            _ => Vec::new(),
+        };
+    }
+    if rel.len() == 5 && rel[1] == "interface" {
+        if rel[3] == "telemetries" && rel[4] == "interval" {
+            return vec![opt("<5..60>", "Interval in minutes")];
+        }
+        if matches!(rel[3].as_str(), "priority" | "maximum-power")
+            || (rel[3] == "telemetries" && rel[4] == "disable")
+        {
+            return vec![opt("[Enter]", "Execute this command")];
+        }
+    }
+    if rel.len() == 6
+        && rel[1] == "interface"
+        && rel[3] == "telemetries"
+        && rel[4] == "interval"
+    {
+        return vec![opt("[Enter]", "Configure PoE telemetry interval")];
     }
     Vec::new()
 }
@@ -8513,6 +8940,26 @@ fn is_compound_restart_ancestor(anc: &[String]) -> bool {
     {
         return true;
     }
+    // `protocols ospf area <id> stub` or `routing-instances <ri> protocols ospf area <id> stub`
+    if eff.len() >= 5
+        && eff[eff.len() - 1] == "stub"
+        && eff[eff.len() - 3] == "area"
+        && eff[eff.len() - 4] == "ospf"
+    {
+        return true;
+    }
+    // `security policies ... then permit tunnel`
+    if eff.len() >= 4
+        && eff[0] == "security"
+        && eff[eff.len() - 1] == "tunnel"
+        && eff[eff.len() - 2] == "permit"
+    {
+        return true;
+    }
+    // `poe interface <if>`
+    if eff.len() == 3 && eff[0] == "poe" && eff[1] == "interface" {
+        return true;
+    }
     false
 }
 
@@ -8527,6 +8974,51 @@ fn format_ambiguous_err(raw: &str, matches: &[String]) -> String {
     )
 }
 
+/// Returns `true` if the placeholder `(k, desc)` strictly accepts only structured
+/// non-name values (numeric range, IP/CIDR, MAC, ISO NET, RT target, ICMP type),
+/// meaning alphabetic tokens in this slot cannot be arbitrary user-defined identifiers.
+fn is_structured_non_name_placeholder(k: &str, desc: &str) -> bool {
+    let dlow = desc.to_ascii_lowercase();
+    if dlow.contains("or name") || dlow.contains("vlan name") {
+        return false;
+    }
+    matches!(
+        k,
+        "<ip-address>"
+            | "<ip/prefix>"
+            | "<ipv6-address>"
+            | "<ipv6/prefix>"
+            | "<target:AS:VAL>"
+            | "<type>"
+            | "<mac-address>"
+            | "<iso-net>"
+            | "<port-or-range>"
+            | "<number>"
+            | "<seconds>"
+            | "<kbps>"
+            | "<bps>"
+            | "<prefix/len>"
+            | "<low>-<high>"
+            | "<as-number>"
+            | "<start-ip>"
+            | "<end-ip>"
+            | "<ip/mask>"
+    ) || k.starts_with("<0..")
+        || k.starts_with("<1..")
+}
+
+/// Returns `true` if any `<...>` placeholder in `real_cands` accepts arbitrary
+/// user-defined names (e.g. `<vlan-name>`, `<application>`, `<address>`, `<name>`,
+/// `<zone-name>`, `<policy-name>`, `<book-name>`, `<service>`, etc.).
+/// When `true`, a non-exact short token MUST NEVER be silently rewritten into
+/// `"all"`, `"any"`, `"global"`, or an existing dynamic entity name!
+fn slot_accepts_arbitrary_user_name(real_cands: &[(String, String)]) -> bool {
+    real_cands
+        .iter()
+        .filter(|(k, _)| k.starts_with('<'))
+        .any(|(k, d)| !is_structured_non_name_placeholder(k, d))
+}
+
 fn is_schema_keyword_candidate(k: &str, desc: &str) -> bool {
     if k.starts_with('<') || k.starts_with('[') {
         return false;
@@ -8534,26 +9026,48 @@ fn is_schema_keyword_candidate(k: &str, desc: &str) -> bool {
     if !k.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
         return false;
     }
-    if k != "all" && is_valid_junos_if_token(k, false) {
+    if is_valid_junos_if_token(k, false) {
+        return false;
+    }
+    // Never treat dynamic entity suggestions or wildcard value tokens as schema keywords
+    // eligible for prefix expansion in mixed dynamic slots.
+    if matches!(k, "all" | "any" | "any-ipv4" | "any-ipv6" | "global" | "junos-host") {
         return false;
     }
     if desc.starts_with("Configured ")
+        || desc.starts_with("VLAN ")
+        || desc.starts_with("Built-in ")
         || desc.contains("address book entry")
         || desc.contains("Address book entry")
         || desc.contains("Address set")
+        || desc.contains("address-set")
+        || desc.contains("Routing-instance")
+        || desc.contains("Next-hop tunnel")
         || matches!(
             desc,
             "Logical interface"
                 | "Physical interface"
+                | "Physical or logical interface"
                 | "Logical unit 0"
+                | "Interface name"
+                | "External interface"
                 | "Aggregate interface"
                 | "Secure tunnel logical interface"
+                | "Routed VLAN interface"
                 | "Security zone name"
                 | "Zone name"
                 | "Policy name"
                 | "Routing policy"
                 | "Routing instance name"
                 | "VLAN name"
+                | "Voice VLAN name or ID"
+                | "Named address book"
+                | "Security zone address book"
+                | "All VLANs"
+                | "All configured VLANs"
+                | "Any application"
+                | "Any service"
+                | "Default global address book name"
         )
     {
         return false;
@@ -8563,8 +9077,12 @@ fn is_schema_keyword_candidate(k: &str, desc: &str) -> bool {
 
 fn expand_unambiguous_keyword_with_dynamic(
     raw_tok: &str,
+    real_cands: &[(String, String)],
     literal_cands: &[&(String, String)],
 ) -> Option<String> {
+    if slot_accepts_arbitrary_user_name(real_cands) {
+        return None;
+    }
     if !raw_tok
         .chars()
         .next()
@@ -8665,10 +9183,13 @@ fn resolve_single_token_at(
         }
     }
 
-    // 5. Dynamic placeholder allowed: still expand unambiguous schema keyword abbreviations,
+    // 5. Dynamic placeholder allowed: still expand unambiguous schema keyword abbreviations
+    //    only when the slot does NOT accept arbitrary user-defined names,
     //    otherwise keep user-supplied identifier/value verbatim
     if has_dynamic {
-        if let Some(expanded) = expand_unambiguous_keyword_with_dynamic(raw_tok, &literal_cands) {
+        if let Some(expanded) =
+            expand_unambiguous_keyword_with_dynamic(raw_tok, &real_cands, &literal_cands)
+        {
             return Ok(expanded);
         }
         return Ok(raw_tok.to_string());
@@ -8714,7 +9235,9 @@ fn resolve_single_token_at(
         return Ok(canon.clone());
     }
     if union_has_dynamic {
-        if let Some(expanded) = expand_unambiguous_keyword_with_dynamic(raw_tok, &union_literals) {
+        if let Some(expanded) =
+            expand_unambiguous_keyword_with_dynamic(raw_tok, &union_cands, &union_literals)
+        {
             return Ok(expanded);
         }
         return Ok(raw_tok.to_string());
@@ -8875,4 +9398,139 @@ pub(crate) fn resolve_config_path(
     }
 
     Ok(out)
+}
+
+/// Scans the live operational, pipe, and configuration CLI help tables for entries
+/// whose command path or description matches `keyword` (case-insensitive).
+pub(crate) fn apropos_search(dev: &Device, keyword: &str) -> Vec<(String, String)> {
+    let needle = keyword.to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    let mut maybe_push = |cmd: String, desc: String| {
+        if (cmd.to_ascii_lowercase().contains(&needle)
+            || desc.to_ascii_lowercase().contains(&needle))
+            && seen.insert(cmd.clone())
+        {
+            results.push((cmd, desc));
+        }
+    };
+
+    // 1. Operational commands + 1st/2nd level subcommands
+    for (op, op_desc) in operational_candidates(dev, &[], 0) {
+        if op.starts_with('[') || op.starts_with('<') {
+            continue;
+        }
+        maybe_push(op.clone(), op_desc);
+        let t1 = vec![op.clone()];
+        for (sub1, d1) in operational_candidates(dev, &t1, 1) {
+            if sub1.starts_with('[') || sub1.starts_with('<') {
+                continue;
+            }
+            let p1 = format!("{op} {sub1}");
+            maybe_push(p1.clone(), d1);
+            // Traverse 2nd-level subcommands for major trees (show, clear, request, monitor, set)
+            if matches!(op.as_str(), "show" | "clear" | "request" | "monitor" | "set")
+                && sub1 != "configuration"
+            {
+                let t2 = vec![op.clone(), sub1.clone()];
+                for (sub2, d2) in operational_candidates(dev, &t2, 2) {
+                    if sub2.starts_with('[') || sub2.starts_with('<') {
+                        continue;
+                    }
+                    let p2 = format!("{p1} {sub2}");
+                    maybe_push(p2.clone(), d2);
+                    // 3rd-level for `show security <sub2> <sub3>` (e.g. nat proxy-arp, alg status, flow status)
+                    if op == "show" && sub1 == "security" {
+                        let t3 = vec![op.clone(), sub1.clone(), sub2.clone()];
+                        for (sub3, d3) in operational_candidates(dev, &t3, 3) {
+                            if sub3.starts_with('[') || sub3.starts_with('<') {
+                                continue;
+                            }
+                            maybe_push(format!("{p2} {sub3}"), d3);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Output pipe stages
+    for (p, p_desc) in pipe_candidates_for_mode(&[], true, true) {
+        if p.starts_with('[') || p.starts_with('<') {
+            continue;
+        }
+        let pname = format!("| {p}");
+        maybe_push(pname.clone(), p_desc);
+        if p == "display" {
+            let t1 = vec![p.clone()];
+            for (dsub, ddesc) in pipe_candidates_for_mode(&t1, true, true) {
+                if !dsub.starts_with('[') && !dsub.starts_with('<') {
+                    maybe_push(format!("{pname} {dsub}"), ddesc);
+                }
+            }
+        }
+    }
+
+    // 3. Configuration hierarchy statements (top 2 levels)
+    for (c0, d0) in config_hierarchy_candidates(dev, &[]) {
+        if c0.starts_with('[') || c0.starts_with('<') {
+            continue;
+        }
+        maybe_push(format!("set {c0}"), d0);
+        let p0 = vec![c0.clone()];
+        for (c1, d1) in config_hierarchy_candidates(dev, &p0) {
+            if c1.starts_with('[')
+                || c1.starts_with('<')
+                || !is_schema_keyword_candidate(&c1, &d1)
+            {
+                continue;
+            }
+            maybe_push(format!("set {c0} {c1}"), d1);
+            if matches!(c0.as_str(), "security" | "protocols" | "routing-options" | "poe" | "system") {
+                let p1 = vec![c0.clone(), c1.clone()];
+                for (c2, d2) in config_hierarchy_candidates(dev, &p1) {
+                    if c2.starts_with('[')
+                        || c2.starts_with('<')
+                        || !is_schema_keyword_candidate(&c2, &d2)
+                    {
+                        continue;
+                    }
+                    maybe_push(format!("set {c0} {c1} {c2}"), d2);
+                }
+            }
+        }
+    }
+
+    // 4. Configuration mode commands
+    for (cfg_cmd, desc) in [
+        ("activate", "Remove the inactive tag from a statement"),
+        ("annotate", "Annotate a statement with a comment"),
+        ("commit", "Commit current set of changes"),
+        ("copy", "Copy a statement"),
+        ("deactivate", "Add the inactive tag to a statement"),
+        ("delete", "Delete a data element"),
+        ("edit", "Edit a sub-element"),
+        ("insert", "Insert a new ordered data element"),
+        ("load", "Load configuration from ASCII file or terminal"),
+        ("protect", "Protect a statement from modification"),
+        ("rename", "Rename a statement"),
+        ("replace", "Replace a pattern in the configuration"),
+        ("rollback", "Roll back database to last committed version"),
+        ("run", "Run an operational-mode command"),
+        ("save", "Save configuration to ASCII file"),
+        ("set", "Set a parameter"),
+        ("show", "Show a parameter"),
+        ("top", "Exit to top level of configuration"),
+        ("unprotect", "Remove protection from a statement"),
+        ("up", "Exit one level of configuration"),
+        ("wildcard", "Perform wildcard operations (range set / delete)"),
+    ] {
+        maybe_push(cfg_cmd.to_string(), desc.to_string());
+    }
+
+    results
 }
