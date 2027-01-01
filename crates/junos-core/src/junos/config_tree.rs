@@ -412,47 +412,136 @@ impl ConfigNode {
             p2.extend_from_slice(&tokens[6..]);
             return Some(vec![p1, p2]);
         }
-        // Static route compound:
-        // `routing-options static route <pfx> next-hop <nh> preference <p>`
-        // `routing-options rib <r> static route <pfx> next-hop <nh> preference <p>`
-        // `routing-instances <ri> routing-options static route <pfx> next-hop <nh> preference <p>`
-        let static_route_prefix_end = if tokens.len() > 5
+        // Static / Aggregate / Generate route compound:
+        // `routing-options static|aggregate|generate route <pfx> ...`
+        // `routing-options rib <r> static|aggregate|generate route <pfx> ...`
+        // `routing-instances <ri> routing-options [rib <r>] static|aggregate|generate route <pfx> ...`
+        let route_kind_and_prefix_end: Option<(&str, usize)> = if tokens.len() > 5
             && tokens[0] == "routing-options"
-            && tokens[1] == "static"
+            && matches!(tokens[1].as_str(), "static" | "aggregate" | "generate")
             && tokens[2] == "route"
         {
-            Some(4)
+            Some((tokens[1].as_str(), 4))
         } else if tokens.len() > 7
-            && ((tokens[0] == "routing-options"
-                && tokens[1] == "rib"
-                && tokens[3] == "static"
-                && tokens[4] == "route")
-                || (tokens[0] == "routing-instances"
-                    && tokens[2] == "routing-options"
-                    && tokens[3] == "static"
-                    && tokens[4] == "route"))
+            && matches!(tokens[3].as_str(), "static" | "aggregate" | "generate")
+            && tokens[4] == "route"
+            && ((tokens[0] == "routing-options" && tokens[1] == "rib")
+                || (tokens[0] == "routing-instances" && tokens[2] == "routing-options"))
         {
-            Some(6)
+            Some((tokens[3].as_str(), 6))
+        } else if tokens.len() > 9
+            && tokens[0] == "routing-instances"
+            && tokens[2] == "routing-options"
+            && tokens[3] == "rib"
+            && matches!(tokens[5].as_str(), "static" | "aggregate" | "generate")
+            && tokens[6] == "route"
+        {
+            Some((tokens[5].as_str(), 8))
         } else {
             None
         };
-        if let Some(prefix_end) = static_route_prefix_end {
-            // Do not split `qualified-next-hop <ip> preference <p>` (preference belongs under qualified-next-hop)
+        if let Some((rkind, prefix_end)) = route_kind_and_prefix_end {
             let tail = &tokens[prefix_end..];
-            if tail.first().map(String::as_str) != Some("qualified-next-hop") {
+            if rkind == "static" {
+                // Handle compound `qualified-next-hop <ip> preference <p> resolve` cleanly under qualified-next-hop
+                if tail.first().map(String::as_str) == Some("qualified-next-hop") && tail.len() > 2
+                {
+                    if let Some(parts) = Self::split_attr_tail(
+                        &tokens[..prefix_end + 2],
+                        &tail[2..],
+                        &[
+                            ("preference", 1),
+                            ("metric", 1),
+                            ("tag", 1),
+                            ("resolve", 0),
+                        ],
+                    ) {
+                        return Some(parts);
+                    }
+                } else if tail.first().map(String::as_str) != Some("qualified-next-hop") {
+                    if let Some(parts) = Self::split_attr_tail(
+                        &tokens[..prefix_end],
+                        tail,
+                        &[
+                            ("next-hop", 1),
+                            ("preference", 1),
+                            ("metric", 1),
+                            ("tag", 1),
+                            ("discard", 0),
+                            ("reject", 0),
+                            ("resolve", 0),
+                            ("no-readvertise", 0),
+                            ("next-table", 1),
+                        ],
+                    ) {
+                        return Some(parts);
+                    }
+                }
+            } else if !tail.iter().any(|t| t == "as-path") {
                 if let Some(parts) = Self::split_attr_tail(
                     &tokens[..prefix_end],
                     tail,
                     &[
-                        ("next-hop", 1),
+                        ("policy", 1),
                         ("preference", 1),
                         ("metric", 1),
                         ("tag", 1),
+                        ("community", 1),
                         ("discard", 0),
                         ("reject", 0),
-                        ("resolve", 0),
-                        ("no-readvertise", 0),
-                        ("next-table", 1),
+                        ("passive", 0),
+                        ("active", 0),
+                        ("brief", 0),
+                    ],
+                ) {
+                    return Some(parts);
+                }
+            }
+        }
+        // Also split compound attributes under `(aggregate|generate) defaults`:
+        // `routing-options [rib <r>] (aggregate|generate) defaults <attr1> ...`
+        // `routing-instances <ri> routing-options [rib <r>] (aggregate|generate) defaults <attr1> ...`
+        let agg_gen_defaults_end: Option<usize> = if tokens.len() > 4
+            && tokens[0] == "routing-options"
+            && matches!(tokens[1].as_str(), "aggregate" | "generate")
+            && tokens[2] == "defaults"
+        {
+            Some(3)
+        } else if tokens.len() > 6
+            && matches!(tokens[3].as_str(), "aggregate" | "generate")
+            && tokens[4] == "defaults"
+            && ((tokens[0] == "routing-options" && tokens[1] == "rib")
+                || (tokens[0] == "routing-instances" && tokens[2] == "routing-options"))
+        {
+            Some(5)
+        } else if tokens.len() > 8
+            && tokens[0] == "routing-instances"
+            && tokens[2] == "routing-options"
+            && tokens[3] == "rib"
+            && matches!(tokens[5].as_str(), "aggregate" | "generate")
+            && tokens[6] == "defaults"
+        {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(def_end) = agg_gen_defaults_end {
+            let tail = &tokens[def_end..];
+            if !tail.iter().any(|t| t == "as-path") {
+                if let Some(parts) = Self::split_attr_tail(
+                    &tokens[..def_end],
+                    tail,
+                    &[
+                        ("policy", 1),
+                        ("preference", 1),
+                        ("metric", 1),
+                        ("tag", 1),
+                        ("community", 1),
+                        ("discard", 0),
+                        ("reject", 0),
+                        ("passive", 0),
+                        ("active", 0),
+                        ("brief", 0),
                     ],
                 ) {
                     return Some(parts);
@@ -2877,6 +2966,12 @@ fn protocol_active_in_config(dev: &Device, active: &ConfigNode, proto: RoutingPr
         RoutingProtocol::Ldp => active
             .get_path(&["protocols".into(), "ldp".into()])
             .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active)),
+        RoutingProtocol::Aggregate => active
+            .get_path(&["routing-options".into(), "aggregate".into()])
+            .is_some_and(|n| n.active),
+        RoutingProtocol::Generate => active
+            .get_path(&["routing-options".into(), "generate".into()])
+            .is_some_and(|n| n.active),
     }
 }
 
@@ -3519,7 +3614,7 @@ pub fn apply_junos_config(device: &mut Device) {
         }
     }
 
-    // 4. Parse static IPv4 & IPv6 routes
+    // 4. Parse static IPv4 & IPv6 routes (including `rib inet.0 static` and `rib inet6.0 static`)
     let mut routes = Vec::new();
     let mut routes_v6 = Vec::new();
     if let Some(ro_root) = active.children.get("routing-options").filter(|n| n.active) {
@@ -3527,6 +3622,11 @@ pub fn apply_junos_config(device: &mut Device) {
             routes = parse_static_routes_from_node(st);
         }
         if let Some(rib) = ro_root.children.get("rib").filter(|n| n.active) {
+            if let Some(v4rib) = rib.children.get("inet.0").filter(|n| n.active) {
+                if let Some(st4) = v4rib.children.get("static").filter(|n| n.active) {
+                    routes.extend(parse_static_routes_from_node(st4));
+                }
+            }
             if let Some(v6rib) = rib.children.get("inet6.0").filter(|n| n.active) {
                 if let Some(st6) = v6rib.children.get("static").filter(|n| n.active) {
                     routes_v6 = parse_static_routes_v6_from_node(st6);
@@ -3613,7 +3713,7 @@ pub fn apply_junos_config(device: &mut Device) {
                     rt_exp.extend(shared);
                 }
             }
-            let ri_static = rnode
+            let mut ri_static = rnode
                 .children
                 .get("routing-options")
                 .filter(|n| n.active)
@@ -3621,6 +3721,19 @@ pub fn apply_junos_config(device: &mut Device) {
                 .filter(|n| n.active)
                 .map(parse_static_routes_from_node)
                 .unwrap_or_default();
+            if let Some(rib_st) = rnode
+                .children
+                .get("routing-options")
+                .filter(|n| n.active)
+                .and_then(|n| n.children.get("rib"))
+                .filter(|n| n.active)
+                .and_then(|n| n.children.get(&format!("{rname}.inet.0")))
+                .filter(|n| n.active)
+                .and_then(|n| n.children.get("static"))
+                .filter(|n| n.active)
+            {
+                ri_static.extend(parse_static_routes_from_node(rib_st));
+            }
 
             instances.insert(
                 rname.clone(),
@@ -3736,25 +3849,40 @@ fn parse_static_routes_from_node(st: &ConfigNode) -> Vec<StaticRoute> {
             .and_then(first_active_key)
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(5);
+        let route_resolve = rnode.children.get("resolve").is_some_and(|n| n.active);
 
         if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
             for (nh_str, nh_child) in &nh_node.children {
                 if !nh_child.active {
                     continue;
                 }
+                let nh_resolve =
+                    route_resolve || nh_child.children.get("resolve").is_some_and(|n| n.active);
                 if let Ok(ip) = nh_str.parse::<Ipv4Addr>() {
                     routes.push(StaticRoute {
                         prefix,
                         next_hop: RouteNextHop::Ip(ip),
                         preference: pref,
+                        resolve: nh_resolve,
                     });
                 } else if !nh_str.is_empty() {
                     routes.push(StaticRoute {
                         prefix,
                         next_hop: RouteNextHop::Interface(nh_str.clone()),
                         preference: pref,
+                        resolve: false,
                     });
                 }
+            }
+        }
+        if let Some(nt_node) = rnode.children.get("next-table").filter(|n| n.active) {
+            if let Some(tname) = first_active_key(nt_node) {
+                routes.push(StaticRoute {
+                    prefix,
+                    next_hop: RouteNextHop::NextTable(tname.clone()),
+                    preference: pref,
+                    resolve: false,
+                });
             }
         }
         if rnode.children.get("discard").is_some_and(|n| n.active) {
@@ -3762,6 +3890,7 @@ fn parse_static_routes_from_node(st: &ConfigNode) -> Vec<StaticRoute> {
                 prefix,
                 next_hop: RouteNextHop::Discard,
                 preference: pref,
+                resolve: false,
             });
         }
         if rnode.children.get("reject").is_some_and(|n| n.active) {
@@ -3769,6 +3898,7 @@ fn parse_static_routes_from_node(st: &ConfigNode) -> Vec<StaticRoute> {
                 prefix,
                 next_hop: RouteNextHop::Reject,
                 preference: pref,
+                resolve: false,
             });
         }
         if let Some(qnh_node) = rnode
@@ -3788,10 +3918,13 @@ fn parse_static_routes_from_node(st: &ConfigNode) -> Vec<StaticRoute> {
                         .and_then(first_active_key)
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(5);
+                    let qresolve =
+                        route_resolve || qnode.children.get("resolve").is_some_and(|n| n.active);
                     routes.push(StaticRoute {
                         prefix,
                         next_hop: RouteNextHop::Ip(ip),
                         preference: qpref,
+                        resolve: qresolve,
                     });
                 }
             }
@@ -3819,19 +3952,33 @@ fn parse_static_routes_v6_from_node(st: &ConfigNode) -> Vec<StaticRouteV6> {
             .and_then(first_active_key)
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(5);
+        let route_resolve = rnode.children.get("resolve").is_some_and(|n| n.active);
 
         if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
             for (nh_str, nh_child) in &nh_node.children {
                 if !nh_child.active {
                     continue;
                 }
+                let nh_resolve =
+                    route_resolve || nh_child.children.get("resolve").is_some_and(|n| n.active);
                 if let Ok(ip) = nh_str.parse::<Ipv6Addr>() {
                     routes.push(StaticRouteV6 {
                         prefix,
                         next_hop: RouteNextHopV6::Ip(ip),
                         preference: pref,
+                        resolve: nh_resolve,
                     });
                 }
+            }
+        }
+        if let Some(nt_node) = rnode.children.get("next-table").filter(|n| n.active) {
+            if let Some(tname) = first_active_key(nt_node) {
+                routes.push(StaticRouteV6 {
+                    prefix,
+                    next_hop: RouteNextHopV6::NextTable(tname.clone()),
+                    preference: pref,
+                    resolve: false,
+                });
             }
         }
         if rnode.children.get("discard").is_some_and(|n| n.active) {
@@ -3839,6 +3986,7 @@ fn parse_static_routes_v6_from_node(st: &ConfigNode) -> Vec<StaticRouteV6> {
                 prefix,
                 next_hop: RouteNextHopV6::Discard,
                 preference: pref,
+                resolve: false,
             });
         }
         if rnode.children.get("reject").is_some_and(|n| n.active) {
@@ -3846,6 +3994,7 @@ fn parse_static_routes_v6_from_node(st: &ConfigNode) -> Vec<StaticRouteV6> {
                 prefix,
                 next_hop: RouteNextHopV6::Reject,
                 preference: pref,
+                resolve: false,
             });
         }
         if let Some(qnh_node) = rnode
@@ -3865,10 +4014,13 @@ fn parse_static_routes_v6_from_node(st: &ConfigNode) -> Vec<StaticRouteV6> {
                         .and_then(first_active_key)
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(5);
+                    let qresolve =
+                        route_resolve || qnode.children.get("resolve").is_some_and(|n| n.active);
                     routes.push(StaticRouteV6 {
                         prefix,
                         next_hop: RouteNextHopV6::Ip(ip),
                         preference: qpref,
+                        resolve: qresolve,
                     });
                 }
             }

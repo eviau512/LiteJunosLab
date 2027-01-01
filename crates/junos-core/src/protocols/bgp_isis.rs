@@ -2066,7 +2066,34 @@ fn seed_bgp_ribs(topo: &Topology, cfgs: &BTreeMap<BgpNode, BgpRouterCfg>) -> Bgp
         for sr in statics {
             let nh_opt = match &sr.next_hop {
                 RouteNextHop::Ip(nh) => resolve_igp_direct_in_vrf(dev, vrf.as_deref(), *nh)
-                    .map(|_| *nh),
+                    .map(|_| *nh)
+                    .or_else(|| {
+                        if sr.resolve {
+                            // Recursively resolvable via IGP/dynamic routes in the same table
+                            dev.dynamic_routes
+                                .iter()
+                                .filter(|dr| {
+                                    dr.vrf.as_deref() == vrf.as_deref()
+                                        && !matches!(
+                                            dr.protocol,
+                                            RoutingProtocol::Ldp
+                                                | RoutingProtocol::Aggregate
+                                                | RoutingProtocol::Generate
+                                        )
+                                        && dr.prefix.contains(*nh)
+                                })
+                                .max_by_key(|dr| dr.prefix.prefix_len)
+                                .map(|dr| {
+                                    if dr.next_hop_ip.is_unspecified() {
+                                        *nh
+                                    } else {
+                                        dr.next_hop_ip
+                                    }
+                                })
+                        } else {
+                            None
+                        }
+                    }),
                 RouteNextHop::Interface(ifn) => dev
                     .interfaces
                     .get(ifn)
@@ -2083,6 +2110,7 @@ fn seed_bgp_ribs(topo: &Topology, cfgs: &BTreeMap<BgpNode, BgpRouterCfg>) -> Bgp
                     .first()
                     .map(|(_, c)| c.addr)
                     .or(Some(Ipv4Addr::UNSPECIFIED)),
+                RouteNextHop::NextTable(_) => None,
             };
             if let Some(nh) = nh_opt {
                 insert_seed(BgpRibEntry {
@@ -2124,15 +2152,38 @@ fn seed_bgp_ribs(topo: &Topology, cfgs: &BTreeMap<BgpNode, BgpRouterCfg>) -> Bgp
                 } else {
                     dr.protocol
                 };
+                let is_agg_or_gen = matches!(
+                    dr.protocol,
+                    RoutingProtocol::Aggregate | RoutingProtocol::Generate
+                );
+                let seed_nh = if is_agg_or_gen
+                    && (dr.next_hop_ip.is_unspecified()
+                        || matches!(dr.egress_if.as_str(), "Discard" | "Reject"))
+                {
+                    dev.l3_ips_in_vrf(vrf.as_deref())
+                        .first()
+                        .map(|(_, c)| c.addr)
+                        .unwrap_or(Ipv4Addr::UNSPECIFIED)
+                } else {
+                    dr.next_hop_ip
+                };
+                let seed_comms = if is_agg_or_gen {
+                    dev.aggregate_communities
+                        .get(&(vrf.clone(), dr.prefix.to_string()))
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 insert_seed(BgpRibEntry {
                     prefix: dr.prefix,
-                    next_hop: dr.next_hop_ip,
-                    as_path: if is_l3vpn {
+                    next_hop: seed_nh,
+                    as_path: if is_l3vpn || is_agg_or_gen {
                         dr.as_path.clone()
                     } else {
                         Vec::new()
                     },
-                    communities: Vec::new(),
+                    communities: seed_comms,
                     local_pref: if is_l3vpn { dr.local_pref } else { 100 },
                     med: seed_med,
                     origin: 0,
@@ -2143,7 +2194,11 @@ fn seed_bgp_ribs(topo: &Topology, cfgs: &BTreeMap<BgpNode, BgpRouterCfg>) -> Bgp
                     cluster_list: Vec::new(),
                     peer_router_id: cfg.router_id,
                     source_proto: seed_proto,
-                    source_if: Some(dr.egress_if.clone()),
+                    source_if: if matches!(dr.egress_if.as_str(), "Discard" | "Reject" | "") {
+                        None
+                    } else {
+                        Some(dr.egress_if.clone())
+                    },
                     preference: dr.preference,
                     is_seeded_l3vpn: is_l3vpn,
                     learned_from_peer: None,
@@ -2478,6 +2533,7 @@ fn run_bgp_convergence(
                                     source_proto: Some(entry.source_proto),
                                     source_proto_name: None,
                                     source_if: entry.source_if.as_deref(),
+                                    source_instance: unode.1.as_deref(),
                                     as_path: &new_as,
                                     communities: &communities,
                                 },
@@ -2659,6 +2715,7 @@ fn run_bgp_convergence(
                                     source_proto: Some(RoutingProtocol::Bgp),
                                     source_proto_name: None,
                                     source_if: None,
+                                    source_instance: pnode.1.as_deref(),
                                     as_path: &new_as,
                                     communities: &communities,
                                 },

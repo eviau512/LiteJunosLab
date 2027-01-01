@@ -10,6 +10,7 @@ pub enum RouteNextHopV6 {
     Ip(Ipv6Addr),
     Discard,
     Reject,
+    NextTable(String),
 }
 
 impl fmt::Display for RouteNextHopV6 {
@@ -18,6 +19,7 @@ impl fmt::Display for RouteNextHopV6 {
             Self::Ip(ip) => write!(f, "to {ip}"),
             Self::Discard => write!(f, "Discard"),
             Self::Reject => write!(f, "Reject"),
+            Self::NextTable(table) => write!(f, "to table {table}"),
         }
     }
 }
@@ -27,6 +29,8 @@ pub struct StaticRouteV6 {
     pub prefix: Ipv6Cidr,
     pub next_hop: RouteNextHopV6,
     pub preference: u32,
+    #[serde(default)]
+    pub resolve: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -39,6 +43,8 @@ pub enum RoutingProtocol {
     Bgp,
     Ldp,
     L3Vpn,
+    Aggregate,
+    Generate,
 }
 
 impl RoutingProtocol {
@@ -52,6 +58,7 @@ impl RoutingProtocol {
             Self::Bgp => "BGP",
             Self::Ldp => "LDP",
             Self::L3Vpn => "BGP",
+            Self::Aggregate | Self::Generate => "Aggregate",
         }
     }
 }
@@ -482,6 +489,12 @@ pub struct PolicyTerm {
     pub from_route_filters_ext: Vec<(Ipv4Cidr, RouteFilterMatchExt)>,
     #[serde(default)]
     pub from_route_filter_inline_actions: Vec<Option<bool>>,
+    #[serde(default)]
+    pub from_route_filters_v6: Vec<(Ipv6Cidr, RouteFilterMatchExt)>,
+    #[serde(default)]
+    pub from_route_filter_v6_inline_actions: Vec<Option<bool>>,
+    #[serde(default)]
+    pub from_instances: Vec<String>,
     #[serde(default)]
     pub from_as_paths: Vec<String>,
     #[serde(default)]

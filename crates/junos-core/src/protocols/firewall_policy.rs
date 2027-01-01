@@ -206,6 +206,95 @@ fn parse_route_filter_entries(c: &ConfigNode) -> Vec<(RouteFilterMatchExt, Optio
     entries
 }
 
+fn parse_route_filter_entries_v6(c: &ConfigNode) -> Vec<(RouteFilterMatchExt, Option<bool>)> {
+    let mut entries = Vec::new();
+    for (mkey, mnode) in c.ordered_children() {
+        if !mnode.active {
+            continue;
+        }
+        match mkey.as_str() {
+            "exact" => {
+                entries.push((RouteFilterMatchExt::Exact, parse_inline_route_action(mnode)));
+            }
+            "longer" => {
+                entries.push((RouteFilterMatchExt::Longer, parse_inline_route_action(mnode)));
+            }
+            "orlonger" => {
+                entries.push((
+                    RouteFilterMatchExt::OrLonger,
+                    parse_inline_route_action(mnode),
+                ));
+            }
+            "upto" => {
+                for (val, vnode) in mnode.ordered_children() {
+                    if !vnode.active {
+                        continue;
+                    }
+                    if let Ok(len) = val.trim_start_matches('/').parse::<u8>() {
+                        if len <= 128 {
+                            entries.push((
+                                RouteFilterMatchExt::Upto(len),
+                                parse_inline_route_action(vnode),
+                            ));
+                        }
+                    }
+                }
+            }
+            "prefix-length-range" => {
+                for (val, vnode) in mnode.ordered_children() {
+                    if !vnode.active {
+                        continue;
+                    }
+                    if let Some((a, b)) = val.split_once('-') {
+                        if let (Ok(lo), Ok(hi)) = (
+                            a.trim_start_matches('/').parse::<u8>(),
+                            b.trim_start_matches('/').parse::<u8>(),
+                        ) {
+                            if lo <= hi && hi <= 128 {
+                                entries.push((
+                                    RouteFilterMatchExt::PrefixLengthRange(lo, hi),
+                                    parse_inline_route_action(vnode),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if entries.is_empty() && c.ordered_children().into_iter().all(|(_, ch)| !ch.active) {
+        entries.push((RouteFilterMatchExt::OrLonger, None));
+    }
+    entries
+}
+
+fn route_filter_ext_matches_v6(base: Ipv6Cidr, mode: RouteFilterMatchExt, prefix: Ipv6Cidr) -> bool {
+    let base_net = Ipv6Addr::from(u128::from(base.addr) & base.mask_u128());
+    let pfx_net = Ipv6Addr::from(u128::from(prefix.addr) & prefix.mask_u128());
+    match mode {
+        RouteFilterMatchExt::Exact => base_net == pfx_net && base.prefix_len == prefix.prefix_len,
+        RouteFilterMatchExt::OrLonger => {
+            base.contains(prefix.addr) && prefix.prefix_len >= base.prefix_len
+        }
+        RouteFilterMatchExt::Longer => {
+            base.contains(prefix.addr) && prefix.prefix_len > base.prefix_len
+        }
+        RouteFilterMatchExt::Upto(max_len) => {
+            base.contains(prefix.addr)
+                && prefix.prefix_len >= base.prefix_len
+                && prefix.prefix_len <= max_len
+        }
+        RouteFilterMatchExt::PrefixLengthRange(lo, hi) => {
+            base.contains(prefix.addr)
+                && prefix.prefix_len >= base.prefix_len
+                && prefix.prefix_len >= lo
+                && prefix.prefix_len <= hi
+        }
+        RouteFilterMatchExt::Through(_) => false,
+    }
+}
+
 fn route_filter_mode_specificity(mode: RouteFilterMatchExt) -> (u8, u8) {
     match mode {
         RouteFilterMatchExt::Exact => (5, 32),
@@ -227,8 +316,8 @@ fn parse_policy_protocol_token(tok: &str) -> (Option<RoutingProtocol>, Option<St
         "bgp" => (Some(RoutingProtocol::Bgp), Some("bgp".into())),
         "ldp" => (Some(RoutingProtocol::Ldp), Some("ldp".into())),
         "local" => (None, Some("local".into())),
-        "aggregate" => (None, Some("aggregate".into())),
-        "generate" => (None, Some("generate".into())),
+        "aggregate" => (Some(RoutingProtocol::Aggregate), Some("aggregate".into())),
+        "generate" => (Some(RoutingProtocol::Generate), Some("generate".into())),
         "ospf3" => (None, Some("ospf3".into())),
         "rsvp" => (None, Some("rsvp".into())),
         _ => (None, None),
@@ -356,12 +445,31 @@ fn parse_policy_term(name: &str, node: &ConfigNode) -> PolicyTerm {
                             } else {
                                 term.has_unrecognized_match = true;
                             }
+                        } else if let Ok(cidr6) = k.parse::<Ipv6Cidr>() {
+                            let entries = parse_route_filter_entries_v6(c);
+                            if !entries.is_empty() {
+                                parsed_any = true;
+                                for (ext_mode, inline_act) in entries {
+                                    term.from_route_filters_v6.push((cidr6, ext_mode));
+                                    term.from_route_filter_v6_inline_actions.push(inline_act);
+                                }
+                            } else {
+                                term.has_unrecognized_match = true;
+                            }
                         } else {
                             term.has_unrecognized_match = true;
                         }
                     }
                     if !parsed_any {
                         term.has_unrecognized_match = true;
+                    }
+                }
+                "instance" => {
+                    let keys = active_keys_ordered(fnode);
+                    if keys.is_empty() {
+                        term.has_unrecognized_match = true;
+                    } else {
+                        term.from_instances.extend(keys);
                     }
                 }
                 "as-path" => {
@@ -527,6 +635,7 @@ pub struct PolicyRouteContext<'a> {
     pub source_proto: Option<RoutingProtocol>,
     pub source_proto_name: Option<&'a str>,
     pub source_if: Option<&'a str>,
+    pub source_instance: Option<&'a str>,
     pub as_path: &'a [u32],
     pub communities: &'a [String],
 }
@@ -933,6 +1042,7 @@ pub fn evaluate_export_policy_with_if(
             source_proto,
             source_proto_name: None,
             source_if,
+            source_instance: None,
             as_path: &[],
             communities: &[],
         },
@@ -982,6 +1092,8 @@ pub fn evaluate_export_policy_with_context(
                 RoutingProtocol::Rip => "rip".into(),
                 RoutingProtocol::Bgp | RoutingProtocol::L3Vpn => "bgp".into(),
                 RoutingProtocol::Ldp => "ldp".into(),
+                RoutingProtocol::Aggregate => "aggregate".into(),
+                RoutingProtocol::Generate => "generate".into(),
             })
         });
 
@@ -991,22 +1103,39 @@ pub fn evaluate_export_policy_with_context(
             continue;
         }
         // Protocol match (supports multi-element bracket lists & local/aggregate/generate/etc.)
+        // In Junos OS, `from protocol aggregate` matches BOTH `aggregate` and `generate` routes.
         if !term.from_protocol_names.is_empty() {
-            let matched = effective_proto_name
-                .as_deref()
-                .is_some_and(|pn| term.from_protocol_names.iter().any(|r| r == pn));
+            let matched = effective_proto_name.as_deref().is_some_and(|pn| {
+                term.from_protocol_names
+                    .iter()
+                    .any(|r| r == pn || (r == "aggregate" && pn == "generate"))
+            });
             if !matched {
                 continue;
             }
         } else if !term.from_protocols.is_empty() {
-            let matched = ctx
-                .source_proto
-                .is_some_and(|sp| term.from_protocols.contains(&sp));
+            let matched = ctx.source_proto.is_some_and(|sp| {
+                term.from_protocols.contains(&sp)
+                    || (sp == RoutingProtocol::Generate
+                        && term.from_protocols.contains(&RoutingProtocol::Aggregate))
+            });
             if !matched {
                 continue;
             }
         } else if let Some(req_proto) = term.from_protocol {
-            if ctx.source_proto != Some(req_proto) {
+            let matched = ctx.source_proto == Some(req_proto)
+                || (req_proto == RoutingProtocol::Aggregate
+                    && ctx.source_proto == Some(RoutingProtocol::Generate));
+            if !matched {
+                continue;
+            }
+        }
+
+        // Source routing-instance match (`from instance <name>` where master == global inet.0)
+        if !term.from_instances.is_empty() {
+            let eff_inst = ctx.source_instance.unwrap_or("master");
+            let matched = term.from_instances.iter().any(|req| req == eff_inst);
+            if !matched {
                 continue;
             }
         }
@@ -1087,6 +1216,13 @@ pub fn evaluate_export_policy_with_context(
             }
         }
 
+        // Fail-Closed: if a term specifies ONLY IPv6 route-filters, it must never match IPv4 routes.
+        if !term.from_route_filters_v6.is_empty()
+            && term.from_route_filters_ext.is_empty()
+            && term.from_route_filters.is_empty()
+        {
+            continue;
+        }
         // Route-filter match (prefer full extended list with longest-match inline accept/reject;
         // fallback to legacy list for deserialized v1 state)
         if !term.from_route_filters_ext.is_empty() {
@@ -1265,6 +1401,247 @@ pub fn evaluate_export_policy_with_context(
         load_balance_per_packet,
         as_path_prepend,
         community_actions,
+    }
+}
+
+/// Evaluates a routing policy statement against an IPv6 route prefix and route context.
+pub fn evaluate_export_policy_v6_with_context(
+    opts: &PolicyOptions,
+    policy_name: &str,
+    prefix: Ipv6Cidr,
+    ctx: &PolicyRouteContext<'_>,
+) -> PolicyEvalOutcome {
+    let Some(stmt) = opts.statements.get(policy_name) else {
+        return PolicyEvalOutcome {
+            accepted: false,
+            decision: PolicyEvalDecision::NextPolicy,
+            local_pref: None,
+            metric: None,
+            external_type: None,
+            origin_override: None,
+            next_hop_self: false,
+            load_balance_per_packet: false,
+            as_path_prepend: Vec::new(),
+            community_actions: Vec::new(),
+        };
+    };
+
+    let effective_proto_name: Option<String> = ctx
+        .source_proto_name
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| {
+            ctx.source_proto.map(|p| match p {
+                RoutingProtocol::Direct => "direct".into(),
+                RoutingProtocol::Static => "static".into(),
+                RoutingProtocol::Ospf => "ospf".into(),
+                RoutingProtocol::Isis => "isis".into(),
+                RoutingProtocol::Rip => "rip".into(),
+                RoutingProtocol::Bgp | RoutingProtocol::L3Vpn => "bgp".into(),
+                RoutingProtocol::Ldp => "ldp".into(),
+                RoutingProtocol::Aggregate => "aggregate".into(),
+                RoutingProtocol::Generate => "generate".into(),
+            })
+        });
+
+    let pfx_net = Ipv6Addr::from(u128::from(prefix.addr) & prefix.mask_u128());
+    let mut matched_any = false;
+    for term in &stmt.terms {
+        if term.has_unrecognized_match {
+            continue;
+        }
+        if !term.from_protocol_names.is_empty() {
+            let matched = effective_proto_name.as_deref().is_some_and(|pn| {
+                term.from_protocol_names
+                    .iter()
+                    .any(|r| r == pn || (r == "aggregate" && pn == "generate"))
+            });
+            if !matched {
+                continue;
+            }
+        } else if !term.from_protocols.is_empty() {
+            let matched = ctx.source_proto.is_some_and(|sp| {
+                term.from_protocols.contains(&sp)
+                    || (sp == RoutingProtocol::Generate
+                        && term.from_protocols.contains(&RoutingProtocol::Aggregate))
+            });
+            if !matched {
+                continue;
+            }
+        } else if let Some(req_proto) = term.from_protocol {
+            let matched = ctx.source_proto == Some(req_proto)
+                || (req_proto == RoutingProtocol::Aggregate
+                    && ctx.source_proto == Some(RoutingProtocol::Generate));
+            if !matched {
+                continue;
+            }
+        }
+        if !term.from_instances.is_empty() {
+            let eff_inst = ctx.source_instance.unwrap_or("master");
+            if !term.from_instances.iter().any(|req| req == eff_inst) {
+                continue;
+            }
+        }
+        if !term.from_interfaces.is_empty() {
+            let norm_src = ctx
+                .source_if
+                .map(crate::protocols::security::normalize_protocol_if_name);
+            let matched = norm_src
+                .as_deref()
+                .is_some_and(|s| term.from_interfaces.iter().any(|req| req == s));
+            if !matched {
+                continue;
+            }
+        }
+        if !term.from_prefix_lists.is_empty() {
+            let matched = term.from_prefix_lists.iter().any(|pl_name| {
+                opts.prefix_lists_v6.get(pl_name).is_some_and(|list| {
+                    list.iter().any(|c| {
+                        let cnet = Ipv6Addr::from(u128::from(c.addr) & c.mask_u128());
+                        cnet == pfx_net && c.prefix_len == prefix.prefix_len
+                    })
+                })
+            });
+            if !matched {
+                continue;
+            }
+        }
+        let mut inline_action: Option<bool> = None;
+        if !term.from_prefix_list_filters.is_empty() {
+            let mut best: Option<(u8, Option<bool>)> = None;
+            for (idx, (pl_name, mode)) in term.from_prefix_list_filters.iter().enumerate() {
+                if let Some(list) = opts.prefix_lists_v6.get(pl_name) {
+                    let act = term
+                        .from_prefix_list_filter_inline_actions
+                        .get(idx)
+                        .copied()
+                        .flatten();
+                    for c in list {
+                        if route_filter_ext_matches_v6(*c, *mode, prefix)
+                            && best.is_none_or(|(bl, _)| c.prefix_len >= bl)
+                        {
+                            best = Some((c.prefix_len, act));
+                        }
+                    }
+                }
+            }
+            let Some((_, act)) = best else {
+                continue;
+            };
+            inline_action = act;
+        }
+        // If IPv4 route-filters (extended or legacy) were specified on a term with no v6 route-filters, fail closed for v6.
+        if (!term.from_route_filters_ext.is_empty() || !term.from_route_filters.is_empty())
+            && term.from_route_filters_v6.is_empty()
+        {
+            continue;
+        }
+        if !term.from_route_filters_v6.is_empty() {
+            let mut best: Option<(u8, Option<bool>)> = None;
+            for (idx, (c, mode)) in term.from_route_filters_v6.iter().enumerate() {
+                if route_filter_ext_matches_v6(*c, *mode, prefix) {
+                    let act = term
+                        .from_route_filter_v6_inline_actions
+                        .get(idx)
+                        .copied()
+                        .flatten();
+                    if best.is_none_or(|(bl, _)| c.prefix_len >= bl) {
+                        best = Some((c.prefix_len, act));
+                    }
+                }
+            }
+            let Some((_, act)) = best else {
+                continue;
+            };
+            inline_action = act;
+        }
+        if !term.from_as_paths.is_empty() {
+            let matched = term.from_as_paths.iter().any(|ap_name| {
+                opts.as_paths
+                    .get(ap_name)
+                    .is_some_and(|regex| match_as_path_regex(regex, ctx.as_path))
+            });
+            if !matched {
+                continue;
+            }
+        }
+        if !term.from_communities.is_empty() {
+            let matched = term.from_communities.iter().any(|comm_name| {
+                opts.communities.get(comm_name).is_some_and(|members| {
+                    !members.is_empty()
+                        && members.iter().all(|m| {
+                            ctx.communities
+                                .iter()
+                                .any(|rc| community_member_matches(m, rc))
+                        })
+                })
+            });
+            if !matched {
+                continue;
+            }
+        }
+        if let Some(inline_accept) = inline_action {
+            return PolicyEvalOutcome {
+                accepted: inline_accept,
+                decision: if inline_accept {
+                    PolicyEvalDecision::Accept
+                } else {
+                    PolicyEvalDecision::Reject
+                },
+                local_pref: None,
+                metric: None,
+                external_type: None,
+                origin_override: None,
+                next_hop_self: false,
+                load_balance_per_packet: false,
+                as_path_prepend: Vec::new(),
+                community_actions: Vec::new(),
+            };
+        }
+        if term.accept == Some(false) {
+            return PolicyEvalOutcome {
+                accepted: false,
+                decision: PolicyEvalDecision::Reject,
+                local_pref: None,
+                metric: None,
+                external_type: None,
+                origin_override: None,
+                next_hop_self: false,
+                load_balance_per_packet: false,
+                as_path_prepend: Vec::new(),
+                community_actions: Vec::new(),
+            };
+        }
+        matched_any = true;
+        if term.accept == Some(true) {
+            return PolicyEvalOutcome {
+                accepted: true,
+                decision: PolicyEvalDecision::Accept,
+                local_pref: term.local_pref,
+                metric: term.metric,
+                external_type: term.external_type,
+                origin_override: term.origin_override.clone(),
+                next_hop_self: term.next_hop_self,
+                load_balance_per_packet: term.load_balance_per_packet,
+                as_path_prepend: term.as_path_prepend.clone(),
+                community_actions: term.community_actions.clone(),
+            };
+        }
+        if term.next_policy {
+            break;
+        }
+    }
+
+    PolicyEvalOutcome {
+        accepted: matched_any,
+        decision: PolicyEvalDecision::NextPolicy,
+        local_pref: None,
+        metric: None,
+        external_type: None,
+        origin_override: None,
+        next_hop_self: false,
+        load_balance_per_packet: false,
+        as_path_prepend: Vec::new(),
+        community_actions: Vec::new(),
     }
 }
 

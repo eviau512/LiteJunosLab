@@ -1624,7 +1624,9 @@ fn show_candidates(
                 ];
                 if is_l3 {
                     v.extend([
+                        opt("aggregate", "Aggregate routes"),
                         opt("bgp", "Border Gateway Protocol"),
+                        opt("generate", "Generated routes"),
                         opt("isis", "Intermediate System-to-Intermediate System"),
                         opt("ldp", "Label Distribution Protocol"),
                         opt("mpls", "Multiprotocol Label Switching"),
@@ -3332,27 +3334,69 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
         "routing-options" => {
             if parent.len() == 1 {
                 return match low.as_str() {
-                    "autonomous-system" | "router-id" => StmtKind::ValueLeaf,
+                    "autonomous-system" | "router-id" | "instance-import" | "instance-export" => {
+                        StmtKind::ValueLeaf
+                    }
                     _ => StmtKind::Container,
                 };
             }
             if p_last == "forwarding-table" && low == "export" {
                 return StmtKind::ValueLeaf;
             }
+            if p_last == "static" && low == "rib-group" {
+                return StmtKind::ValueLeaf;
+            }
+            if parent.len() == 3
+                && parent[1].eq_ignore_ascii_case("interface-routes")
+                && parent[2].eq_ignore_ascii_case("rib-group")
+                && matches!(low.as_str(), "inet" | "inet6")
+            {
+                return StmtKind::ValueLeaf;
+            }
+            if parent.len() >= 3 && parent[1].eq_ignore_ascii_case("rib-groups") {
+                if parent.len() == 3 {
+                    return match low.as_str() {
+                        "import-rib" | "export-rib" | "import-policy" => StmtKind::ValueLeaf,
+                        _ => StmtKind::Container,
+                    };
+                }
+                if p_last == "import-rib" || p_last == "export-rib" {
+                    return StmtKind::FlagLeaf;
+                }
+            }
+            if p_last == "next-table" {
+                return StmtKind::FlagLeaf;
+            }
+            if p_last == "as-path" {
+                return match low.as_str() {
+                    "atomic-aggregate" => StmtKind::FlagLeaf,
+                    "path" | "origin" => StmtKind::ValueLeaf,
+                    _ => StmtKind::FlagLeaf,
+                };
+            }
+            if p_last == "origin" {
+                return StmtKind::FlagLeaf;
+            }
             if parent.len() >= 3
-                && parent[parent.len() - 2].eq_ignore_ascii_case("route")
+                && (parent[parent.len() - 2].eq_ignore_ascii_case("route")
+                    || p_last == "defaults")
             {
                 return match low.as_str() {
-                    "discard" | "reject" | "resolve" | "no-readvertise" => StmtKind::FlagLeaf,
+                    "discard" | "reject" | "resolve" | "no-readvertise" | "active" | "passive"
+                    | "brief" => StmtKind::FlagLeaf,
                     "next-hop" | "preference" | "qualified-next-hop" | "metric" | "tag"
-                    | "next-table" => StmtKind::ValueLeaf,
+                    | "next-table" | "policy" | "community" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
             }
             if parent.len() >= 4
                 && parent[parent.len() - 2].eq_ignore_ascii_case("qualified-next-hop")
             {
-                return StmtKind::ValueLeaf;
+                return if low == "resolve" {
+                    StmtKind::FlagLeaf
+                } else {
+                    StmtKind::ValueLeaf
+                };
             }
             StmtKind::Container
         }
@@ -3418,7 +3462,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             if p_last == "community" && parent.iter().any(|s| s == "then") {
                 return StmtKind::ValueLeaf;
             }
-            if p_last == "protocol" || p_last == "prefix-list" {
+            if p_last == "protocol" || p_last == "prefix-list" || p_last == "instance" {
                 return StmtKind::FlagLeaf;
             }
             if parent.len() >= 2
@@ -3459,7 +3503,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             if p_last == "ospf" {
                 return match low.as_str() {
                     "export" | "external-preference" | "import" | "preference"
-                    | "reference-bandwidth" => StmtKind::ValueLeaf,
+                    | "reference-bandwidth" | "rib-group" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
             }
@@ -3499,9 +3543,12 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             if p_last == "bgp" {
                 return match low.as_str() {
                     "cluster" | "export" | "import" | "local-address" | "local-as" | "loops"
-                    | "peer-as" => StmtKind::ValueLeaf,
+                    | "peer-as" | "rib-group" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
+            }
+            if p_last == "unicast" && low == "rib-group" {
+                return StmtKind::ValueLeaf;
             }
             if p_last == "local-as"
                 || (parent.len() >= 2 && parent[parent.len() - 2].eq_ignore_ascii_case("local-as"))
@@ -3519,7 +3566,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                 return match low.as_str() {
                     "as-override" => StmtKind::FlagLeaf,
                     "cluster" | "export" | "import" | "local-address" | "local-as" | "loops"
-                    | "peer-as" | "type" => StmtKind::ValueLeaf,
+                    | "peer-as" | "rib-group" | "type" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
             }
@@ -3553,7 +3600,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             if p_last == "isis" {
                 return match low.as_str() {
                     "overload" => StmtKind::FlagLeaf,
-                    "export" => StmtKind::ValueLeaf,
+                    "export" | "rib-group" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
             }
@@ -3588,7 +3635,9 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             }
             if p_last == "rip" {
                 return match low.as_str() {
-                    "import" | "metric-in" | "update-interval" => StmtKind::ValueLeaf,
+                    "export" | "import" | "metric-in" | "rib-group" | "update-interval" => {
+                        StmtKind::ValueLeaf
+                    }
                     _ => StmtKind::Container,
                 };
             }
@@ -5376,6 +5425,7 @@ fn protocols_candidates(
                     opt("import", "Import policy name"),
                     opt("preference", "Preference of OSPF internal routes"),
                     opt("reference-bandwidth", "Bandwidth for calculating default interface metric"),
+                    opt("rib-group", "Routing table group for importing OSPF routes"),
                 ];
             }
             if rel.len() == 3 {
@@ -5384,6 +5434,7 @@ fn protocols_candidates(
                     "export" | "import" => policy_name_options(dev),
                     "preference" | "external-preference" => vec![opt("<0..255>", "Route preference")],
                     "reference-bandwidth" => vec![opt("<bps>", "Reference bandwidth (e.g. 10g)")],
+                    "rib-group" => rib_group_name_options(dev),
                     _ => Vec::new(),
                 };
             }
@@ -5566,6 +5617,7 @@ fn protocols_candidates(
                     opt("multihop", "Configure eBGP multihop"),
                     opt("multipath", "Allow BGP ECMP multipath"),
                     opt("peer-as", "Autonomous system number in plain number"),
+                    opt("rib-group", "Routing table group for importing BGP routes"),
                 ];
             }
             if rel.len() == 3 {
@@ -5587,11 +5639,21 @@ fn protocols_candidates(
                     "multipath" => vec![opt("multiple-as", "Allow ECMP across distinct AS paths")],
                     "peer-as" => vec![opt("<asn>", "Autonomous system number")],
                     "family" => bgp_family_top(),
+                    "rib-group" => rib_group_name_options(dev),
                     _ => Vec::new(),
                 };
             }
             if rel.len() == 4 && rel[2] == "family" {
                 return bgp_family_sub(rel[3].as_str());
+            }
+            if rel.len() == 5 && rel[2] == "family" && rel[4] == "unicast" {
+                return vec![
+                    opt("[Enter]", "Enable unicast family"),
+                    opt("rib-group", "Routing table group for this BGP family"),
+                ];
+            }
+            if rel.len() == 6 && rel[2] == "family" && rel[4] == "unicast" && rel[5] == "rib-group" {
+                return rib_group_name_options(dev);
             }
             if rel.len() == 4 && rel[2] == "local-as" {
                 if rel[3] == "loops" {
@@ -5625,6 +5687,7 @@ fn protocols_candidates(
                     opt("multipath", "Allow BGP ECMP multipath"),
                     opt("neighbor", "BGP neighbor IPv4 address"),
                     opt("peer-as", "Peer autonomous system"),
+                    opt("rib-group", "Routing table group for importing BGP group routes"),
                     opt("type", "Peer type (internal | external)"),
                 ];
             }
@@ -5646,6 +5709,7 @@ fn protocols_candidates(
                         opt("no-nexthop-change", "Preserve BGP next-hop over eBGP multihop"),
                         opt("ttl", "Multihop IP TTL value"),
                     ],
+                    "rib-group" => rib_group_name_options(dev),
                     "type" => vec![opt("external", "EBGP group"), opt("internal", "IBGP group")],
                     "neighbor" => vec![opt("<ip>", "BGP neighbor IPv4 address")],
                     _ => Vec::new(),
@@ -5653,6 +5717,20 @@ fn protocols_candidates(
             }
             if rel.len() == 6 && rel[2] == "group" && rel[4] == "family" {
                 return bgp_family_sub(rel[5].as_str());
+            }
+            if rel.len() == 7 && rel[2] == "group" && rel[4] == "family" && rel[6] == "unicast" {
+                return vec![
+                    opt("[Enter]", "Enable unicast family"),
+                    opt("rib-group", "Routing table group for this BGP group family"),
+                ];
+            }
+            if rel.len() == 8
+                && rel[2] == "group"
+                && rel[4] == "family"
+                && rel[6] == "unicast"
+                && rel[7] == "rib-group"
+            {
+                return rib_group_name_options(dev);
             }
             if rel.len() == 6 && rel[2] == "group" && rel[4] == "local-as" {
                 if rel[5] == "loops" {
@@ -5746,6 +5824,7 @@ fn protocols_candidates(
                     opt("interface", "IS-IS enabled interface"),
                     opt("level", "Configure IS-IS level options"),
                     opt("overload", "Set overload bit"),
+                    opt("rib-group", "Routing table group for importing IS-IS routes"),
                 ];
             }
             if rel.len() == 3 {
@@ -5757,6 +5836,7 @@ fn protocols_candidates(
                         v.extend(all_logical_and_phys_ifs(dev));
                         v
                     }
+                    "rib-group" => rib_group_name_options(dev),
                     _ => Vec::new(),
                 };
             }
@@ -5805,6 +5885,7 @@ fn protocols_candidates(
                     opt("group", "RIP group configuration"),
                     opt("import", "Import policy name"),
                     opt("metric-in", "Metric value added to incoming routes"),
+                    opt("rib-group", "Routing table group for importing RIP routes"),
                     opt("update-interval", "Interval between periodic updates"),
                 ];
             }
@@ -5813,6 +5894,7 @@ fn protocols_candidates(
                     "group" => vec![opt("<group-name>", "RIP group name")],
                     "export" | "import" => policy_name_options(dev),
                     "metric-in" => vec![opt("<1..15>", "Metric value added to incoming routes")],
+                    "rib-group" => rib_group_name_options(dev),
                     "update-interval" => vec![opt("<10..300>", "Update interval in seconds")],
                     _ => Vec::new(),
                 };
@@ -6182,6 +6264,7 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
                     vec![
                         opt("as-path", "Match BGP AS path regular expression"),
                         opt("community", "Match BGP community"),
+                        opt("instance", "Match source routing instance (master or instance name)"),
                         opt("interface", "Match direct route source interface"),
                         opt("neighbor", "Match peer neighbor address"),
                         opt("prefix-list", "Match named prefix-list"),
@@ -6230,6 +6313,14 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
                                 .map(|c| opt(c, "Configured community"))
                                 .collect();
                             v.push(opt("<community-name>", "Community name"));
+                            v
+                        }
+                        "instance" => {
+                            let mut v = vec![opt("master", "Global master routing instance (inet.0)")];
+                            for ri in dev.routing_instances.keys() {
+                                v.push(opt(ri, "Routing instance name"));
+                            }
+                            v.push(opt("<instance-name>", "Routing instance name"));
                             v
                         }
                         "interface" => all_logical_and_phys_ifs(dev),
@@ -8629,6 +8720,148 @@ fn poe_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)> {
     Vec::new()
 }
 
+fn routing_table_name_options(dev: &Device, is_l3: bool, v6_hint: bool) -> Vec<(String, String)> {
+    let mut v = vec![
+        opt("inet.0", "IPv4 unicast routing table"),
+        opt("inet6.0", "IPv6 unicast routing table"),
+    ];
+    if is_l3 {
+        v.push(opt("inet.3", "MPLS ingress routing table"));
+        v.push(opt("mpls.0", "MPLS switching table"));
+        for ri in dev.routing_instances.keys() {
+            v.push(opt(&format!("{ri}.inet.0"), "Routing-instance IPv4 table"));
+            v.push(opt(&format!("{ri}.inet6.0"), "Routing-instance IPv6 table"));
+        }
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v.push(opt(
+            "<table-name>",
+            if v6_hint {
+                "Routing table name (e.g. inet6.0 or <instance>.inet6.0)"
+            } else {
+                "Routing table name (e.g. inet.0 or <instance>.inet.0)"
+            },
+        ));
+    }
+    v
+}
+
+fn rib_group_name_options(dev: &Device) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    if let Some(j) = &dev.junos {
+        if let Some(rgs) = j
+            .candidate
+            .get_path(&["routing-options".into(), "rib-groups".into()])
+            .filter(|n| n.active)
+        {
+            for (name, node) in &rgs.children {
+                if node.active {
+                    v.push(opt(name, "Configured RIB group"));
+                }
+            }
+        }
+    }
+    v.push(opt("<rib-group-name>", "Routing table group name"));
+    v
+}
+
+fn agg_gen_attr_options() -> Vec<(String, String)> {
+    vec![
+        opt("active", "Install route only when contributing route is active (default)"),
+        opt("as-path", "AS path attributes"),
+        opt("brief", "Do not include full AS path"),
+        opt("community", "BGP community value or name"),
+        opt("discard", "Drop packets silently"),
+        opt("metric", "Route metric"),
+        opt("passive", "Keep route installed even without contributing routes"),
+        opt("policy", "Contributing route selection policy"),
+        opt("preference", "Route preference (default 130)"),
+        opt("reject", "Drop packets and send ICMP unreachable"),
+        opt("tag", "Route tag"),
+    ]
+}
+
+fn agg_gen_attr_value_options(dev: &Device, key: &str) -> Vec<(String, String)> {
+    match key {
+        "preference" => vec![opt("<0..255>", "Route preference (default 130)")],
+        "metric" | "tag" => vec![opt("<number>", "Numeric route metric or tag")],
+        "policy" => policy_name_options(dev),
+        "community" => {
+            let mut v: Vec<_> = dev
+                .policy_options
+                .communities
+                .keys()
+                .map(|c| opt(c, "Configured community"))
+                .collect();
+            v.push(opt("<community>", "Community value (e.g. 65000:100) or name"));
+            v
+        }
+        "as-path" => vec![
+            opt("atomic-aggregate", "Set BGP atomic-aggregate attribute"),
+            opt("origin", "Set BGP origin attribute (igp | egp | incomplete)"),
+            opt("path", "AS path sequence"),
+            opt("<as-path>", "AS path sequence"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn agg_gen_candidates(dev: &Device, tail: &[String], is_v6: bool) -> Vec<(String, String)> {
+    // tail starts after "aggregate" / "generate"
+    if tail.is_empty() {
+        return vec![
+            opt("defaults", "Default aggregate/generate route options"),
+            opt("route", "Aggregate/generate destination prefix"),
+        ];
+    }
+    if tail[0] == "defaults" {
+        if tail.len() == 1 {
+            return agg_gen_attr_options();
+        }
+        if tail.len() == 2 {
+            return agg_gen_attr_value_options(dev, tail[1].as_str());
+        }
+        if tail.len() == 3 && tail[1] == "as-path" {
+            return match tail[2].as_str() {
+                "path" => vec![opt("<as-numbers>", "AS number sequence")],
+                "origin" => vec![
+                    opt("egp", "EGP origin attribute"),
+                    opt("igp", "IGP origin attribute"),
+                    opt("incomplete", "Incomplete origin attribute"),
+                ],
+                _ => Vec::new(),
+            };
+        }
+        return Vec::new();
+    }
+    if tail[0] == "route" {
+        if tail.len() == 1 {
+            return if is_v6 {
+                vec![opt("<ipv6-prefix/len>", "Destination IPv6 prefix/length")]
+            } else {
+                vec![opt("<prefix/len>", "Destination network prefix/length")]
+            };
+        }
+        if tail.len() == 2 {
+            return agg_gen_attr_options();
+        }
+        if tail.len() == 3 {
+            return agg_gen_attr_value_options(dev, tail[2].as_str());
+        }
+        if tail.len() == 4 && tail[2] == "as-path" {
+            return match tail[3].as_str() {
+                "path" => vec![opt("<as-numbers>", "AS number sequence")],
+                "origin" => vec![
+                    opt("egp", "EGP origin attribute"),
+                    opt("igp", "IGP origin attribute"),
+                    opt("incomplete", "Incomplete origin attribute"),
+                ],
+                _ => Vec::new(),
+            };
+        }
+    }
+    Vec::new()
+}
+
 fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<(String, String)> {
     if rel.len() == 1 {
         let mut opts = vec![
@@ -8636,12 +8869,59 @@ fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<
             opt("static", "Static routes"),
         ];
         if is_l3 {
+            opts.push(opt("aggregate", "Configure aggregate routes"));
             opts.push(opt("autonomous-system", "Local BGP autonomous system number"));
             opts.push(opt("forwarding-table", "Forwarding table options (ECMP export)"));
+            opts.push(opt("generate", "Configure generated routes"));
+            opts.push(opt("instance-export", "Export policy for routing instance"));
+            opts.push(opt("instance-import", "Import policy for routing instance"));
+            opts.push(opt("interface-routes", "Interface route options (rib-group)"));
+            opts.push(opt("rib-groups", "Configure routing table groups"));
             opts.push(opt("router-id", "Global router ID"));
             opts.sort_by(|a, b| a.0.cmp(&b.0));
         }
         return opts;
+    }
+    if rel.len() >= 2 && matches!(rel[1].as_str(), "aggregate" | "generate") && is_l3 {
+        return agg_gen_candidates(dev, &rel[2..], false);
+    }
+    if rel.len() == 2 && matches!(rel[1].as_str(), "instance-import" | "instance-export") && is_l3 {
+        return policy_name_options(dev);
+    }
+    if rel.len() >= 2 && rel[1] == "rib-groups" && is_l3 {
+        if rel.len() == 2 {
+            return rib_group_name_options(dev);
+        }
+        if rel.len() == 3 {
+            return vec![
+                opt("export-rib", "Routing table to export routes from"),
+                opt("import-policy", "Import policy for RIB group"),
+                opt("import-rib", "Routing tables to import routes into"),
+            ];
+        }
+        if rel.len() == 4 {
+            return match rel[3].as_str() {
+                "import-rib" | "export-rib" => routing_table_name_options(dev, is_l3, false),
+                "import-policy" => policy_name_options(dev),
+                _ => Vec::new(),
+            };
+        }
+        return Vec::new();
+    }
+    if rel.len() >= 2 && rel[1] == "interface-routes" && is_l3 {
+        if rel.len() == 2 {
+            return vec![opt("rib-group", "RIB group for interface routes")];
+        }
+        if rel.len() == 3 && rel[2] == "rib-group" {
+            return vec![
+                opt("inet", "IPv4 interface routes RIB group"),
+                opt("inet6", "IPv6 interface routes RIB group"),
+            ];
+        }
+        if rel.len() == 4 && rel[2] == "rib-group" && matches!(rel[3].as_str(), "inet" | "inet6") {
+            return rib_group_name_options(dev);
+        }
+        return Vec::new();
     }
     if rel.len() == 2 && rel[1] == "autonomous-system" && is_l3 {
         return vec![opt("<1..4294967295>", "Autonomous system number")];
@@ -8665,33 +8945,38 @@ fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<
         return policy_name_options(dev);
     }
     if rel.len() == 2 && rel[1] == "rib" {
-        let mut v = vec![
-            opt("inet.0", "IPv4 unicast routing table"),
-            opt("inet6.0", "IPv6 unicast routing table"),
-        ];
-        if is_l3 {
-            v.push(opt("inet.3", "MPLS ingress routing table"));
-            v.push(opt("mpls.0", "MPLS switching table"));
-            for ri in dev.routing_instances.keys() {
-                v.push(opt(&format!("{ri}.inet.0"), "Routing-instance IPv4 table"));
-                v.push(opt(&format!("{ri}.inet6.0"), "Routing-instance IPv6 table"));
-            }
-            v.sort_by(|a, b| a.0.cmp(&b.0));
-            v.push(opt(
-                "<table-name>",
-                "Routing table name (e.g. inet6.0 or <instance>.inet6.0)",
-            ));
-        }
-        return v;
+        return routing_table_name_options(dev, is_l3, true);
     }
     if rel.len() >= 3 && rel[1] == "rib" && !is_l3 && !matches!(rel[2].as_str(), "inet.0" | "inet6.0") {
         return Vec::new();
     }
     if rel.len() == 3 && rel[1] == "rib" {
-        return vec![opt("static", "Static routes in this RIB")];
+        let mut v = vec![opt("static", "Static routes in this RIB")];
+        if is_l3 {
+            v.push(opt("aggregate", "Aggregate routes in this RIB"));
+            v.push(opt("generate", "Generated routes in this RIB"));
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        return v;
+    }
+    if rel.len() >= 4
+        && rel[1] == "rib"
+        && matches!(rel[3].as_str(), "aggregate" | "generate")
+        && is_l3
+    {
+        let is_v6 = rel[2] == "inet6.0" || rel[2].ends_with(".inet6.0");
+        return agg_gen_candidates(dev, &rel[4..], is_v6);
     }
     if rel.len() == 4 && rel[1] == "rib" && rel[3] == "static" {
-        return vec![opt("route", "Static route prefix")];
+        let mut v = vec![opt("route", "Static route prefix")];
+        if is_l3 {
+            v.push(opt("rib-group", "RIB group for static routes"));
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        return v;
+    }
+    if rel.len() == 5 && rel[1] == "rib" && rel[3] == "static" && rel[4] == "rib-group" && is_l3 {
+        return rib_group_name_options(dev);
     }
     if rel.len() == 5 && rel[1] == "rib" && rel[3] == "static" && rel[4] == "route" {
         return if rel[2] == "inet6.0" || rel[2].ends_with(".inet6.0") {
@@ -8704,16 +8989,20 @@ fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<
         return vec![
             opt("discard", "Drop packets silently"),
             opt("next-hop", "Next-hop router IP or interface"),
+            opt("next-table", "Next routing table for lookup"),
             opt("preference", "Route preference"),
             opt("qualified-next-hop", "Next-hop with per-hop preference"),
             opt("reject", "Drop packets and send ICMP unreachable"),
+            opt("resolve", "Allow resolution of indirectly connected next-hop"),
         ];
     }
     if rel.len() == 7 && rel[1] == "rib" && rel[3] == "static" && rel[4] == "route" {
+        let is_v6 = rel[2] == "inet6.0" || rel[2].ends_with(".inet6.0");
         return match rel[6].as_str() {
             "preference" => vec![opt("<0..255>", "Static route preference")],
+            "next-table" => routing_table_name_options(dev, is_l3, is_v6),
             "next-hop" | "qualified-next-hop" => {
-                if rel[2] == "inet6.0" || rel[2].ends_with(".inet6.0") {
+                if is_v6 {
                     vec![opt("<ipv6-address>", "Next-hop IPv6 address")]
                 } else {
                     vec![opt("<ip-address>", "Next-hop IPv4 address")]
@@ -8723,7 +9012,15 @@ fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<
         };
     }
     if rel.len() == 2 && rel[1] == "static" {
-        return vec![opt("route", "Static route prefix")];
+        let mut v = vec![opt("route", "Static route prefix")];
+        if is_l3 {
+            v.push(opt("rib-group", "RIB group for static routes"));
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        return v;
+    }
+    if rel.len() == 3 && rel[1] == "static" && rel[2] == "rib-group" && is_l3 {
+        return rib_group_name_options(dev);
     }
     if rel.len() == 3 && rel[1] == "static" && rel[2] == "route" {
         return vec![opt(
@@ -8749,7 +9046,7 @@ fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<
         return match rel[4].as_str() {
             "preference" => vec![opt("<0..255>", "Static route preference")],
             "metric" | "tag" => vec![opt("<number>", "Numeric route metric or tag")],
-            "next-table" => vec![opt("<table-name>", "Routing table name (e.g. inet.0)")],
+            "next-table" => routing_table_name_options(dev, is_l3, false),
             "next-hop" | "qualified-next-hop" => {
                 let mut v = vec![opt("<ip-address>", "Next-hop IPv4 address")];
                 for k in dev.interfaces.keys() {
@@ -8774,6 +9071,7 @@ fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<
             opt("[Enter]", "Configure qualified next-hop"),
             opt("metric", "Qualified next-hop metric"),
             opt("preference", "Qualified next-hop preference"),
+            opt("resolve", "Allow resolution of indirectly connected next-hop"),
             opt("tag", "Qualified next-hop tag"),
         ];
     }
@@ -8797,6 +9095,7 @@ fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<
         return vec![
             opt("[Enter]", "Configure qualified next-hop"),
             opt("preference", "Qualified next-hop preference"),
+            opt("resolve", "Allow resolution of indirectly connected next-hop"),
         ];
     }
     if rel.len() == 9
@@ -9063,8 +9362,26 @@ fn is_compound_restart_ancestor(anc: &[String]) -> bool {
     if eff.len() == 4 && eff[0] == "interfaces" && eff[2] == "unit" {
         return true;
     }
-    // `routing-options [rib <r>] static route <pfx>` or `routing-instances <ri> routing-options static route <pfx>`
-    if eff.len() >= 4 && eff[eff.len() - 2] == "route" && eff[eff.len() - 3] == "static" {
+    // `routing-options [rib <r>] (static|aggregate|generate) route <pfx>` or `routing-instances <ri> routing-options ...`
+    if eff.len() >= 4
+        && eff[eff.len() - 2] == "route"
+        && matches!(eff[eff.len() - 3].as_str(), "static" | "aggregate" | "generate")
+    {
+        return true;
+    }
+    // `routing-options [rib <r>] (aggregate|generate) defaults`
+    if eff.len() >= 3
+        && eff[eff.len() - 1] == "defaults"
+        && matches!(eff[eff.len() - 2].as_str(), "aggregate" | "generate")
+    {
+        return true;
+    }
+    // `... static route <pfx> qualified-next-hop <ip>` (allows e.g. `qualified-next-hop <ip> preference 10 resolve`)
+    if eff.len() >= 6
+        && eff[eff.len() - 2] == "qualified-next-hop"
+        && eff[eff.len() - 4] == "route"
+        && eff[eff.len() - 5] == "static"
+    {
         return true;
     }
     // `applications application <a> [term <t>]`

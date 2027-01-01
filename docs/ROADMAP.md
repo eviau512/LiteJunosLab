@@ -73,9 +73,9 @@
   - `T0-11`: Added `TraceFilterCache` on `LabApp` to eliminate per-frame trace filtering allocations and extended Inspector search to cover `rec.outputs`.
   - `T0-12`: Wired `swallow_non_pager_text_events` into PC SSH and RS-232 serial terminal pagers so pager navigation never leaks keystrokes into command input.
 
-## Stage 3 — JNCIS-ENT & JNCIS-SP Core Protocols (Upcoming)
+## Stage 3 — JNCIS-ENT & JNCIS-SP Core Protocols (In Progress)
 - [ ] **IPv6 Dynamic Routing**: `OSPFv3` (`protocols ospf3`), full MP-BGP `family inet6 unicast` (IPv6 neighbors & `dynamic_routes_v6` RIB/FIB installation), IPv6 IS-IS (`family inet6`), and `6PE`/`6VPE` (`family inet6-vpn` / `ipv6-tunneling`).
-- [ ] **Protocol-Independent Routing**: `routing-options aggregate` & `generate` routes, `rib-groups` cross-table leaking (`inet.0`/`inet6.0`/`<ri>.inet.0`), `instance-import`/`instance-export`, and static `resolve` / `next-table` redirection.
+- [x] **Protocol-Independent Routing (Track 1B)**: `routing-options aggregate` & `generate` routes (global & routing-instances, IPv4 & `rib inet6.0`, `defaults`, `policy` contributor filtering, `Discard`/`Reject` & primary contributor next-hop inheritance, `show route detail` `Contributing Routes:`, BGP/OSPF automatic advertisement & withdrawal), `rib-groups` (`interface-routes`, `static`, `ospf`, `isis`, `rip`, `bgp`) & `instance-import`/`instance-export` with `from instance` policy matching and loop-free cross-VR forwarding, and static route recursive `resolve` (with IGP withdrawal tracking & bounded recursion) + `next-table` redirection (with cycle & hop-depth loop guards).
 - [ ] **RSVP-TE & MPLS TE LSPs**: `protocols rsvp`, `protocols mpls label-switched-path` (ERO/CSPF/bandwidth/primary-secondary/FRR), `inet.3` preference 7 > LDP 9, and live `show rsvp` / `show mpls lsp` active LSP sessions.
 - [ ] **Enterprise Resiliency, Tunneling & L2 Access Security**: `bfd` (`bfd-liveness-detection` for OSPF/BGP/IS-IS/static), GRE tunnels (`gr-0/0/0`), VRRP interface/route `track`, OSPF `virtual-link`, BGP `show route advertising-protocol`/`receive-protocol` & `confederation`/`remove-private`, DHCP Snooping (`dhcp-security`), Dynamic ARP Inspection (DAI), IP Source Guard (IPSG), BPDU/Root/Loop Protect, multi-instance MSTP, `vrf-import`/`vrf-export`, `vrf-table-label`, and basic `l2circuit` / `vpls`.
 

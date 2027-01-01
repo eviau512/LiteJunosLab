@@ -8181,6 +8181,35 @@ fn compute_flow_hash(pkt: &Ipv4Packet) -> u64 {
     h
 }
 
+fn parse_next_table_v4<'a>(dev: &Device, table: &'a str) -> Option<Option<&'a str>> {
+    if table == "inet.0" {
+        return Some(None);
+    }
+    if let Some(ri) = table.strip_suffix(".inet.0") {
+        if dev.routing_instances.contains_key(ri) || is_forwarding_instance(dev, ri) {
+            return Some(Some(ri));
+        }
+        return None;
+    }
+    if dev.routing_instances.contains_key(table) || is_forwarding_instance(dev, table) {
+        return Some(Some(table));
+    }
+    None
+}
+
+fn parse_next_table_v6<'a>(dev: &Device, table: &'a str) -> Option<Option<&'a str>> {
+    if table == "inet6.0" {
+        return Some(None);
+    }
+    if let Some(ri) = table.strip_suffix(".inet6.0") {
+        if dev.routing_instances.contains_key(ri) || is_forwarding_instance(dev, ri) {
+            return Some(Some(ri));
+        }
+        return None;
+    }
+    None
+}
+
 fn resolve_route(dev: &Device, vrf: Option<&str>, dst_ip: Ipv4Addr) -> Option<RouteResolution> {
     resolve_route_with_hash(dev, vrf, dst_ip, 0)
 }
@@ -8191,6 +8220,24 @@ fn resolve_route_with_hash(
     dst_ip: Ipv4Addr,
     flow_hash: u64,
 ) -> Option<RouteResolution> {
+    let init_tables = vec![vrf.map(str::to_string)];
+    resolve_route_with_hash_inner(dev, vrf, dst_ip, flow_hash, 0, 0, &init_tables, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_route_with_hash_inner(
+    dev: &Device,
+    vrf: Option<&str>,
+    dst_ip: Ipv4Addr,
+    flow_hash: u64,
+    resolve_depth: u8,
+    next_table_hops: u8,
+    visited_tables: &[Option<String>],
+    visited_static_prefixes: &[(Option<String>, Ipv4Cidr)],
+) -> Option<RouteResolution> {
+    if resolve_depth > 8 || next_table_hops > 4 {
+        return None;
+    }
     // 1. Unified Longest Prefix Match + lowest preference + lowest metric across Direct (pref 0), Static, and Dynamic routes
     // P0-9: Strictly exclude `RoutingProtocol::Ldp` from `inet.0` (`vrf.is_none()`): LDP belongs strictly to `inet.3`.
     // P0-12: VRF static route next-hop resolution NEVER falls back to global `inet.0`.
@@ -8254,6 +8301,12 @@ fn resolve_route_with_hash(
         if !r.prefix.contains(dst_ip) {
             continue;
         }
+        if visited_static_prefixes
+            .iter()
+            .any(|(vv, p)| vv.as_deref() == vrf && *p == r.prefix)
+        {
+            continue;
+        }
         let cand_res = match r.next_hop {
             RouteNextHop::Ip(nh_ip) => {
                 // P0-12: strictly resolve within `vrf` — NEVER fall back to global `inet.0`!
@@ -8264,11 +8317,28 @@ fn resolve_route_with_hash(
                 } else {
                     resolve_direct_only(dev, vrf, nh_ip)
                 };
-                let Some(mut nh_route) = nh_opt else {
+                if let Some(mut nh_route) = nh_opt {
+                    nh_route.next_hop_ip = nh_ip;
+                    RouteResolution::Forward(nh_route)
+                } else if r.resolve && resolve_depth < 8 {
+                    let mut next_vis = visited_static_prefixes.to_vec();
+                    next_vis.push((vrf.map(str::to_string), r.prefix));
+                    match resolve_route_with_hash_inner(
+                        dev,
+                        vrf,
+                        nh_ip,
+                        flow_hash,
+                        resolve_depth + 1,
+                        next_table_hops,
+                        visited_tables,
+                        &next_vis,
+                    ) {
+                        Some(RouteResolution::Forward(rm)) => RouteResolution::Forward(rm),
+                        _ => continue,
+                    }
+                } else {
                     continue;
-                };
-                nh_route.next_hop_ip = nh_ip;
-                RouteResolution::Forward(nh_route)
+                }
             }
             RouteNextHop::Interface(ref ifn) => {
                 let norm = ifn.strip_suffix(".0").unwrap_or(ifn.as_str());
@@ -8305,6 +8375,35 @@ fn resolve_route_with_hash(
             }
             RouteNextHop::Discard => RouteResolution::Discard,
             RouteNextHop::Reject => RouteResolution::Reject,
+            RouteNextHop::NextTable(ref tname) => {
+                let Some(target_vrf) = parse_next_table_v4(dev, tname) else {
+                    continue;
+                };
+                if next_table_hops >= 4
+                    || visited_tables
+                        .iter()
+                        .any(|vt| vt.as_deref() == target_vrf)
+                {
+                    // Cycle or max next-table hop limit reached -> terminate safely
+                    RouteResolution::Discard
+                } else {
+                    let mut next_tables = visited_tables.to_vec();
+                    next_tables.push(target_vrf.map(str::to_string));
+                    match resolve_route_with_hash_inner(
+                        dev,
+                        target_vrf,
+                        dst_ip,
+                        flow_hash,
+                        resolve_depth,
+                        next_table_hops + 1,
+                        &next_tables,
+                        visited_static_prefixes,
+                    ) {
+                        Some(res) => res,
+                        None => continue,
+                    }
+                }
+            }
         };
         if is_better(&best, r.prefix.prefix_len, r.preference, 0) {
             best = Some((r.prefix.prefix_len, r.preference, 0, cand_res));
@@ -8323,6 +8422,61 @@ fn resolve_route_with_hash(
         if dr.vrf.as_deref() != vrf || !dr.prefix.contains(dst_ip) {
             continue;
         }
+        // Aggregate / Generate discard or reject next-hop
+        if matches!(
+            dr.protocol,
+            RoutingProtocol::Aggregate | RoutingProtocol::Generate
+        ) {
+            if dr.egress_if == "Discard" {
+                if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
+                    best = Some((
+                        dr.prefix.prefix_len,
+                        dr.preference,
+                        dr.metric,
+                        RouteResolution::Discard,
+                    ));
+                    best_dyn_ecmp = None;
+                }
+                continue;
+            }
+            if dr.egress_if == "Reject" {
+                if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
+                    best = Some((
+                        dr.prefix.prefix_len,
+                        dr.preference,
+                        dr.metric,
+                        RouteResolution::Reject,
+                    ));
+                    best_dyn_ecmp = None;
+                }
+                continue;
+            }
+        }
+        // For routes leaked via `rib-groups` / `instance-import` (or `generate` backed by a leaked contributor),
+        // resolve egress interface in the origin instance!
+        let leaked_origin = dev
+            .leaked_route_origins
+            .get(&(
+                dr.vrf.clone(),
+                dr.prefix.to_string(),
+                dr.protocol,
+                dr.egress_if.clone(),
+            ))
+            .or_else(|| {
+                if dr.protocol == RoutingProtocol::Generate {
+                    dev.generate_route_origins.get(&(
+                        dr.vrf.clone(),
+                        dr.prefix.to_string(),
+                        dr.egress_if.clone(),
+                    ))
+                } else {
+                    None
+                }
+            });
+        let eff_lookup_vrf: Option<&str> = match leaked_origin {
+            Some(orig) => orig.as_deref(),
+            None => vrf,
+        };
         // Per-route ECMP forwarding-table policy (P0-15): honors `from protocol`/`prefix-list`/`route-filter`/`interface`
         let route_ecmp_allowed = route_allows_ecmp_v4(dev, dr);
         // BGP-over-LDP: if a global BGP route has no explicit push labels, resolve each next-hop against `inet.3` LDP LSPs
@@ -8351,6 +8505,35 @@ fn resolve_route_with_hash(
         }
         let mut resolved_matches: Vec<RouteMatch> = Vec::new();
         for (nh_ip, eif) in raw_hops {
+            // Leaked Direct route or Direct-backed Generate route (`next_hop_ip == 0.0.0.0`)
+            if nh_ip.is_unspecified() && !eif.is_empty() {
+                if let Some(iface) = dev
+                    .interfaces
+                    .get(eif)
+                    .filter(|i| i.is_up() && i.routing_instance.as_deref() == eff_lookup_vrf)
+                {
+                    let src_ip = dev
+                        .l3_ips_in_vrf(vrf)
+                        .first()
+                        .map(|(_, c)| c.addr)
+                        .or_else(|| iface.ipv4.first().map(|c| c.addr))
+                        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                    let rm = RouteMatch {
+                        egress_if: iface.name.clone(),
+                        next_hop_ip: dst_ip,
+                        egress_vlan: iface_egress_vlan(dev, iface),
+                        src_ip,
+                        mpls_push_labels: Vec::new(),
+                    };
+                    if !resolved_matches
+                        .iter()
+                        .any(|ex| ex.egress_if == rm.egress_if && ex.next_hop_ip == rm.next_hop_ip)
+                    {
+                        resolved_matches.push(rm);
+                    }
+                }
+                continue;
+            }
             let lsp_opt = find_inet3_lsp(nh_ip);
             let (eff_nh, eff_if, eff_labels) = if let Some(lsp) = lsp_opt {
                 (
@@ -8362,10 +8545,11 @@ fn resolve_route_with_hash(
                 (nh_ip, eif, dr.mpls_push_labels.clone())
             };
             let is_mpls_route = !eff_labels.is_empty();
-            let resolved = resolve_direct_only(dev, vrf, eff_nh)
+            let resolved = resolve_direct_only(dev, eff_lookup_vrf, eff_nh)
                 .or_else(|| {
                     let iface = dev.interfaces.get(eff_if).filter(|i| {
-                        i.is_up() && (i.routing_instance.as_deref() == vrf || is_mpls_route)
+                        i.is_up()
+                            && (i.routing_instance.as_deref() == eff_lookup_vrf || is_mpls_route)
                     })?;
                     let src_ip = iface
                         .ipv4
@@ -8397,7 +8581,7 @@ fn resolve_route_with_hash(
                 });
             if let Some(mut rm) = resolved {
                 rm.mpls_push_labels = eff_labels;
-                if vrf.is_some() {
+                if vrf.is_some() || leaked_origin.is_some() {
                     if let Some(vrf_ip) = dev
                         .interfaces
                         .values()
@@ -8642,14 +8826,49 @@ fn format_routing_table_inner(
             &dev.static_routes_v6
         };
         for r in static_v6_slice {
-            let reachable = match r.next_hop {
-                RouteNextHopV6::Discard | RouteNextHopV6::Reject => true,
-                RouteNextHopV6::Ip(nh_ip) => dev.interfaces.values().any(|i| {
-                    i.is_up()
-                        && (i.routing_instance.as_deref() == vrf_v6_filter
-                            || (is_fwd_ri_v6 && i.routing_instance.is_none()))
-                        && i.ipv6.iter().any(|c| c.contains(nh_ip))
-                }),
+            let (reachable, hop_line) = match &r.next_hop {
+                RouteNextHopV6::Discard | RouteNextHopV6::Reject => {
+                    (true, format!("> {}", r.next_hop))
+                }
+                RouteNextHopV6::NextTable(tbl) => {
+                    let ok = parse_next_table_v6(dev, tbl)
+                        .is_some_and(|tv| tv != vrf_v6_filter);
+                    (ok, format!("> to table {tbl}"))
+                }
+                RouteNextHopV6::Ip(nh_ip) => {
+                    let direct_ok = dev.interfaces.values().any(|i| {
+                        i.is_up()
+                            && (i.routing_instance.as_deref() == vrf_v6_filter
+                                || (is_fwd_ri_v6 && i.routing_instance.is_none()))
+                            && i.ipv6.iter().any(|c| c.contains(*nh_ip))
+                    });
+                    if direct_ok {
+                        (true, format!("> {}", r.next_hop))
+                    } else if r.resolve {
+                        let init_tables = vec![vrf_v6_filter.map(str::to_string)];
+                        let vis_pfx = vec![(vrf_v6_filter.map(str::to_string), r.prefix)];
+                        match resolve_route_v6_in_vrf_inner(
+                            dev,
+                            vrf_v6_filter,
+                            *nh_ip,
+                            1,
+                            0,
+                            &init_tables,
+                            &vis_pfx,
+                        ) {
+                            Some(RouteResolutionV6::Forward(rm)) => (
+                                true,
+                                format!(
+                                    "> to {} via {} (resolved via {nh_ip})",
+                                    rm.next_hop_ip, rm.egress_if
+                                ),
+                            ),
+                            _ => (false, format!("> {}", r.next_hop)),
+                        }
+                    } else {
+                        (false, format!("> {}", r.next_hop))
+                    }
+                }
             };
             cands.push(RouteCandidateV6 {
                 prefix: r.prefix,
@@ -8660,23 +8879,64 @@ fn format_routing_table_inner(
                 dyn_proto: None,
                 ecmp_allowed: false,
                 metric_note: String::new(),
-                hop_lines: vec![format!("> {}", r.next_hop)],
+                hop_lines: vec![hop_line],
             });
         }
         for dr in &dev.dynamic_routes_v6 {
             if dr.vrf.as_deref() != vrf_v6_filter {
                 continue;
             }
-            let reachable = dev.interfaces.values().any(|i| {
-                i.is_up()
-                    && i.routing_instance.as_deref() == vrf_v6_filter
-                    && (i.name == dr.egress_if || i.ipv6.iter().any(|c| c.contains(dr.next_hop_ip)))
-            });
-            let mut hop_lines = vec![format!("> to {} via {}", dr.next_hop_ip, dr.egress_if)];
-            for (enh, eif) in &dr.ecmp_next_hops {
-                let mark = if dev.ecmp_load_balance { ">" } else { " " };
-                hop_lines.push(format!("{mark} to {enh} via {eif}"));
-            }
+            let (reachable, hop_lines) = if matches!(
+                dr.protocol,
+                RoutingProtocol::Aggregate | RoutingProtocol::Generate
+            ) && matches!(dr.egress_if.as_str(), "Discard" | "Reject")
+            {
+                (true, vec![format!("> {}", dr.egress_if)])
+            } else {
+                let leaked_origin = dev
+                    .leaked_route_origins
+                    .get(&(
+                        dr.vrf.clone(),
+                        dr.prefix.to_string(),
+                        dr.protocol,
+                        dr.egress_if.clone(),
+                    ))
+                    .or_else(|| {
+                        if dr.protocol == RoutingProtocol::Generate {
+                            dev.generate_route_origins.get(&(
+                                dr.vrf.clone(),
+                                dr.prefix.to_string(),
+                                dr.egress_if.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                let eff_vrf = match leaked_origin {
+                    Some(orig) => orig.as_deref(),
+                    None => vrf_v6_filter,
+                };
+                if dr.next_hop_ip.is_unspecified() && !dr.egress_if.is_empty() {
+                    let ok = dev
+                        .interfaces
+                        .get(&dr.egress_if)
+                        .is_some_and(|i| i.is_up() && i.routing_instance.as_deref() == eff_vrf);
+                    (ok, vec![format!("> via {}", dr.egress_if)])
+                } else {
+                    let ok = dev.interfaces.values().any(|i| {
+                        i.is_up()
+                            && i.routing_instance.as_deref() == eff_vrf
+                            && (i.name == dr.egress_if
+                                || i.ipv6.iter().any(|c| c.contains(dr.next_hop_ip)))
+                    });
+                    let mut hls = vec![format!("> to {} via {}", dr.next_hop_ip, dr.egress_if)];
+                    for (enh, eif) in &dr.ecmp_next_hops {
+                        let mark = if dev.ecmp_load_balance { ">" } else { " " };
+                        hls.push(format!("{mark} to {enh} via {eif}"));
+                    }
+                    (ok, hls)
+                }
+            };
             cands.push(RouteCandidateV6 {
                 prefix: dr.prefix,
                 preference: dr.preference,
@@ -8755,7 +9015,13 @@ fn format_routing_table_inner(
                 if active_only && !is_act {
                     continue;
                 }
-                if protocol_filter.is_none_or(|pf| c.proto.eq_ignore_ascii_case(pf)) {
+                if protocol_filter.is_none_or(|pf| {
+                    if pf.eq_ignore_ascii_case("generate") {
+                        c.dyn_proto == Some(RoutingProtocol::Generate)
+                    } else {
+                        c.proto.eq_ignore_ascii_case(pf)
+                    }
+                }) {
                     if is_act {
                         active_idx_in_items = Some(items.len());
                     }
@@ -8960,23 +9226,57 @@ fn format_routing_table_inner(
         dev.static_routes.as_slice()
     };
     for r in static_list {
-        let reachable = match r.next_hop {
-            RouteNextHop::Discard | RouteNextHop::Reject => true,
+        let (reachable, hop_line) = match &r.next_hop {
+            RouteNextHop::Discard | RouteNextHop::Reject => (true, format!("> {}", r.next_hop)),
+            RouteNextHop::NextTable(tbl) => {
+                let ok = parse_next_table_v4(dev, tbl)
+                    .is_some_and(|tv| tv != vrf_filter.as_deref());
+                (ok, format!("> to table {tbl}"))
+            }
             // P0-12: VRF static next-hop NEVER falls back to global `inet.0`, EXCEPT `instance-type forwarding` (FBF) which resolves direct next-hops via `inet.0`
             RouteNextHop::Ip(nh_ip) => {
-                resolve_direct_only(dev, vrf_filter.as_deref(), nh_ip).is_some()
-                    || (is_fwd_ri && resolve_direct_only(dev, None, nh_ip).is_some())
+                let direct_ok = resolve_direct_only(dev, vrf_filter.as_deref(), *nh_ip).is_some()
+                    || (is_fwd_ri && resolve_direct_only(dev, None, *nh_ip).is_some());
+                if direct_ok {
+                    (true, format!("> {}", r.next_hop))
+                } else if r.resolve {
+                    let init_tables = vec![vrf_filter.clone()];
+                    let vis_pfx = vec![(vrf_filter.clone(), r.prefix)];
+                    match resolve_route_with_hash_inner(
+                        dev,
+                        vrf_filter.as_deref(),
+                        *nh_ip,
+                        0,
+                        1,
+                        0,
+                        &init_tables,
+                        &vis_pfx,
+                    ) {
+                        Some(RouteResolution::Forward(rm)) => (
+                            true,
+                            format!(
+                                "> to {} via {} (resolved via {nh_ip})",
+                                rm.next_hop_ip, rm.egress_if
+                            ),
+                        ),
+                        _ => (false, format!("> {}", r.next_hop)),
+                    }
+                } else {
+                    (false, format!("> {}", r.next_hop))
+                }
             }
             RouteNextHop::Interface(ref ifn) => {
                 let norm = ifn.strip_suffix(".0").unwrap_or(ifn.as_str());
-                dev.interfaces
+                let ok = dev
+                    .interfaces
                     .get(ifn)
                     .or_else(|| dev.interfaces.get(norm))
                     .is_some_and(|i| {
                         i.is_up()
                             && (i.routing_instance == vrf_filter
                                 || (is_fwd_ri && i.routing_instance.is_none()))
-                    })
+                    });
+                (ok, format!("> {}", r.next_hop))
             }
         };
         cands.push(RouteCandidateV4 {
@@ -8988,7 +9288,7 @@ fn format_routing_table_inner(
             dyn_proto: None,
             ecmp_allowed: false,
             metric_note: String::new(),
-            hop_lines: vec![format!("> {}", r.next_hop)],
+            hop_lines: vec![hop_line],
         });
     }
     for dr in &dev.dynamic_routes {
@@ -8999,16 +9299,61 @@ fn format_routing_table_inner(
         if dr.vrf != vrf_filter {
             continue;
         }
+        if matches!(
+            dr.protocol,
+            RoutingProtocol::Aggregate | RoutingProtocol::Generate
+        ) && matches!(dr.egress_if.as_str(), "Discard" | "Reject")
+        {
+            cands.push(RouteCandidateV4 {
+                prefix: dr.prefix,
+                preference: dr.preference,
+                metric: dr.metric,
+                active_eligible: true,
+                proto: dr.protocol.junos_name(),
+                dyn_proto: Some(dr.protocol),
+                ecmp_allowed: false,
+                metric_note: String::new(),
+                hop_lines: vec![format!("> {}", dr.egress_if)],
+            });
+            continue;
+        }
+        let leaked_origin = dev
+            .leaked_route_origins
+            .get(&(
+                dr.vrf.clone(),
+                dr.prefix.to_string(),
+                dr.protocol,
+                dr.egress_if.clone(),
+            ))
+            .or_else(|| {
+                if dr.protocol == RoutingProtocol::Generate {
+                    dev.generate_route_origins.get(&(
+                        dr.vrf.clone(),
+                        dr.prefix.to_string(),
+                        dr.egress_if.clone(),
+                    ))
+                } else {
+                    None
+                }
+            });
+        let eff_vrf_opt: Option<&str> = match leaked_origin {
+            Some(orig) => orig.as_deref(),
+            None => vrf_filter.as_deref(),
+        };
         let is_mpls_vpn = dr.vrf.is_some() && !dr.mpls_push_labels.is_empty();
         let reachable = if is_mpls_vpn {
             resolve_direct_only(dev, None, dr.next_hop_ip).is_some()
                 || dev.interfaces.get(&dr.egress_if).is_some_and(|i| i.is_up())
+        } else if dr.next_hop_ip.is_unspecified() && !dr.egress_if.is_empty() {
+            dev.interfaces
+                .get(&dr.egress_if)
+                .is_some_and(|i| i.is_up() && i.routing_instance.as_deref() == eff_vrf_opt)
         } else {
-            resolve_direct_only(dev, vrf_filter.as_deref(), dr.next_hop_ip).is_some()
+            resolve_direct_only(dev, eff_vrf_opt, dr.next_hop_ip).is_some()
                 || dev
                     .interfaces
                     .get(&dr.egress_if)
-                    .is_some_and(|i| i.is_up() && i.routing_instance == vrf_filter)
+                    .is_some_and(|i| i.is_up() && i.routing_instance.as_deref() == eff_vrf_opt)
         };
         let as_note = if dr.as_path.is_empty() {
             String::new()
@@ -9017,6 +9362,9 @@ fn format_routing_table_inner(
             format!(", AS path: {} I", asns.join(" "))
         };
         let format_hop = |nh: Ipv4Addr, eif: &str, labels: &[u32]| -> String {
+            if nh.is_unspecified() && !eif.is_empty() {
+                return format!("via {eif}{as_note}");
+            }
             let (eff_nh, eff_if, eff_labels): (Ipv4Addr, &str, Vec<u32>) =
                 if labels.is_empty() && vrf_filter.is_none() && dr.protocol == RoutingProtocol::Bgp
                 {
@@ -9142,7 +9490,13 @@ fn format_routing_table_inner(
             if active_only && !is_act {
                 continue;
             }
-            if protocol_filter.is_none_or(|pf| c.proto.eq_ignore_ascii_case(pf)) {
+            if protocol_filter.is_none_or(|pf| {
+                if pf.eq_ignore_ascii_case("generate") {
+                    c.dyn_proto == Some(RoutingProtocol::Generate)
+                } else {
+                    c.proto.eq_ignore_ascii_case(pf)
+                }
+            }) {
                 if is_act {
                     active_idx_in_items = Some(items.len());
                 }
@@ -11703,6 +12057,22 @@ fn resolve_route_v6_in_vrf(
     vrf: Option<&str>,
     dst_ip: Ipv6Addr,
 ) -> Option<RouteResolutionV6> {
+    let init_tables = vec![vrf.map(str::to_string)];
+    resolve_route_v6_in_vrf_inner(dev, vrf, dst_ip, 0, 0, &init_tables, &[])
+}
+
+fn resolve_route_v6_in_vrf_inner(
+    dev: &Device,
+    vrf: Option<&str>,
+    dst_ip: Ipv6Addr,
+    resolve_depth: u8,
+    next_table_hops: u8,
+    visited_tables: &[Option<String>],
+    visited_static_prefixes: &[(Option<String>, Ipv6Cidr)],
+) -> Option<RouteResolutionV6> {
+    if resolve_depth > 8 || next_table_hops > 4 {
+        return None;
+    }
     let mut best: Option<(u8, u32, u32, RouteResolutionV6)> = None;
     let is_better = |cur: &Option<(u8, u32, u32, RouteResolutionV6)>,
                      plen: u8,
@@ -11747,7 +12117,13 @@ fn resolve_route_v6_in_vrf(
         if !r.prefix.contains(dst_ip) {
             continue;
         }
-        let cand = match r.next_hop {
+        if visited_static_prefixes
+            .iter()
+            .any(|(vv, p)| vv.as_deref() == vrf && *p == r.prefix)
+        {
+            continue;
+        }
+        let cand = match &r.next_hop {
             RouteNextHopV6::Ip(nh_ip) => {
                 let mut found = None;
                 for iface in dev.interfaces.values() {
@@ -11759,23 +12135,66 @@ fn resolve_route_v6_in_vrf(
                     if !vrf_ok {
                         continue;
                     }
-                    if let Some(cidr) = iface.ipv6.iter().find(|c| c.contains(nh_ip)) {
+                    if let Some(cidr) = iface.ipv6.iter().find(|c| c.contains(*nh_ip)) {
                         found = Some(RouteMatchV6 {
                             egress_if: iface.name.clone(),
-                            next_hop_ip: nh_ip,
+                            next_hop_ip: *nh_ip,
                             egress_vlan: iface_egress_vlan(dev, iface),
                             src_ip: cidr.addr,
                         });
                         break;
                     }
                 }
-                let Some(m) = found else {
+                if let Some(m) = found {
+                    RouteResolutionV6::Forward(m)
+                } else if r.resolve && resolve_depth < 8 {
+                    let mut next_vis = visited_static_prefixes.to_vec();
+                    next_vis.push((vrf.map(str::to_string), r.prefix));
+                    match resolve_route_v6_in_vrf_inner(
+                        dev,
+                        vrf,
+                        *nh_ip,
+                        resolve_depth + 1,
+                        next_table_hops,
+                        visited_tables,
+                        &next_vis,
+                    ) {
+                        Some(RouteResolutionV6::Forward(m)) => RouteResolutionV6::Forward(m),
+                        _ => continue,
+                    }
+                } else {
                     continue;
-                };
-                RouteResolutionV6::Forward(m)
+                }
             }
             RouteNextHopV6::Discard => RouteResolutionV6::Discard,
             RouteNextHopV6::Reject => RouteResolutionV6::Reject,
+            RouteNextHopV6::NextTable(tbl) => {
+                let Some(target_vrf) = parse_next_table_v6(dev, tbl) else {
+                    continue;
+                };
+                if next_table_hops >= 4
+                    || visited_tables
+                        .iter()
+                        .any(|vt| vt.as_deref() == target_vrf)
+                {
+                    RouteResolutionV6::Discard
+                } else {
+                    let mut next_tables = visited_tables.to_vec();
+                    next_tables.push(target_vrf.map(str::to_string));
+                    match resolve_route_v6_in_vrf_inner(
+                        dev,
+                        target_vrf,
+                        dst_ip,
+                        resolve_depth,
+                        next_table_hops + 1,
+                        &next_tables,
+                        visited_static_prefixes,
+                    ) {
+                        Some(res) => res,
+                        None => continue,
+                    }
+                }
+            }
         };
         if is_better(&best, r.prefix.prefix_len, r.preference, 0) {
             best = Some((r.prefix.prefix_len, r.preference, 0, cand));
@@ -11786,35 +12205,110 @@ fn resolve_route_v6_in_vrf(
         if dr.vrf.as_deref() != vrf || !dr.prefix.contains(dst_ip) {
             continue;
         }
-        let resolved = dev
-            .interfaces
-            .get(&dr.egress_if)
-            .filter(|i| i.is_up() && i.routing_instance.as_deref() == vrf)
-            .map(|iface| RouteMatchV6 {
-                egress_if: iface.name.clone(),
-                next_hop_ip: dr.next_hop_ip,
-                egress_vlan: iface_egress_vlan(dev, iface),
-                src_ip: iface
-                    .ipv6
-                    .iter()
-                    .find(|c| !c.addr.is_unicast_link_local())
-                    .or_else(|| iface.ipv6.first())
-                    .map(|c| c.addr)
-                    .unwrap_or(Ipv6Addr::UNSPECIFIED),
-            })
+        if matches!(
+            dr.protocol,
+            RoutingProtocol::Aggregate | RoutingProtocol::Generate
+        ) {
+            if dr.egress_if == "Discard" {
+                if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
+                    best = Some((
+                        dr.prefix.prefix_len,
+                        dr.preference,
+                        dr.metric,
+                        RouteResolutionV6::Discard,
+                    ));
+                }
+                continue;
+            }
+            if dr.egress_if == "Reject" {
+                if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
+                    best = Some((
+                        dr.prefix.prefix_len,
+                        dr.preference,
+                        dr.metric,
+                        RouteResolutionV6::Reject,
+                    ));
+                }
+                continue;
+            }
+        }
+        let leaked_origin = dev
+            .leaked_route_origins
+            .get(&(
+                dr.vrf.clone(),
+                dr.prefix.to_string(),
+                dr.protocol,
+                dr.egress_if.clone(),
+            ))
             .or_else(|| {
-                dev.interfaces.values().find_map(|iface| {
-                    if !iface.is_up() || iface.routing_instance.as_deref() != vrf {
-                        return None;
-                    }
-                    iface.ipv6.iter().find(|c| c.contains(dr.next_hop_ip)).map(|c| RouteMatchV6 {
+                if dr.protocol == RoutingProtocol::Generate {
+                    dev.generate_route_origins.get(&(
+                        dr.vrf.clone(),
+                        dr.prefix.to_string(),
+                        dr.egress_if.clone(),
+                    ))
+                } else {
+                    None
+                }
+            });
+        let eff_vrf = match leaked_origin {
+            Some(orig) => orig.as_deref(),
+            None => vrf,
+        };
+        let resolved = if dr.next_hop_ip.is_unspecified() && !dr.egress_if.is_empty() {
+            dev.interfaces
+                .get(&dr.egress_if)
+                .filter(|i| i.is_up() && i.routing_instance.as_deref() == eff_vrf)
+                .map(|iface| {
+                    let vrf_ips = dev.l3_ipv6s_in_vrf(vrf);
+                    let src_ip = vrf_ips
+                        .iter()
+                        .find(|(_, c)| !c.addr.is_unicast_link_local())
+                        .or_else(|| vrf_ips.first())
+                        .map(|(_, c)| c.addr)
+                        .or_else(|| iface.ipv6.first().map(|c| c.addr))
+                        .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                    RouteMatchV6 {
                         egress_if: iface.name.clone(),
-                        next_hop_ip: dr.next_hop_ip,
+                        next_hop_ip: dst_ip,
                         egress_vlan: iface_egress_vlan(dev, iface),
-                        src_ip: c.addr,
+                        src_ip,
+                    }
+                })
+        } else {
+            dev.interfaces
+                .get(&dr.egress_if)
+                .filter(|i| i.is_up() && i.routing_instance.as_deref() == eff_vrf)
+                .map(|iface| RouteMatchV6 {
+                    egress_if: iface.name.clone(),
+                    next_hop_ip: dr.next_hop_ip,
+                    egress_vlan: iface_egress_vlan(dev, iface),
+                    src_ip: iface
+                        .ipv6
+                        .iter()
+                        .find(|c| !c.addr.is_unicast_link_local())
+                        .or_else(|| iface.ipv6.first())
+                        .map(|c| c.addr)
+                        .unwrap_or(Ipv6Addr::UNSPECIFIED),
+                })
+                .or_else(|| {
+                    dev.interfaces.values().find_map(|iface| {
+                        if !iface.is_up() || iface.routing_instance.as_deref() != eff_vrf {
+                            return None;
+                        }
+                        iface
+                            .ipv6
+                            .iter()
+                            .find(|c| c.contains(dr.next_hop_ip))
+                            .map(|c| RouteMatchV6 {
+                                egress_if: iface.name.clone(),
+                                next_hop_ip: dr.next_hop_ip,
+                                egress_vlan: iface_egress_vlan(dev, iface),
+                                src_ip: c.addr,
+                            })
                     })
                 })
-            });
+        };
         if let Some(m) = resolved {
             if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
                 best = Some((
@@ -12439,11 +12933,13 @@ fn forwarding_instance_static_routes(dev: &Device, ri_name: &str) -> Vec<StaticR
             .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
             .and_then(|(k, _)| k.parse::<u32>().ok())
             .unwrap_or(5);
+        let route_resolve = rnode.children.get("resolve").is_some_and(|n| n.active);
         if rnode.children.get("discard").is_some_and(|n| n.active) {
             out.push(StaticRoute {
                 prefix,
                 next_hop: RouteNextHop::Discard,
                 preference: pref,
+                resolve: false,
             });
             continue;
         }
@@ -12452,14 +12948,28 @@ fn forwarding_instance_static_routes(dev: &Device, ri_name: &str) -> Vec<StaticR
                 prefix,
                 next_hop: RouteNextHop::Reject,
                 preference: pref,
+                resolve: false,
             });
             continue;
+        }
+        if let Some(nt_node) = rnode.children.get("next-table").filter(|n| n.active) {
+            if let Some((tname, _)) = nt_node.ordered_children().into_iter().find(|(_, c)| c.active)
+            {
+                out.push(StaticRoute {
+                    prefix,
+                    next_hop: RouteNextHop::NextTable(tname.clone()),
+                    preference: pref,
+                    resolve: false,
+                });
+            }
         }
         if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
             for (nh_str, c) in nh_node.ordered_children() {
                 if !c.active {
                     continue;
                 }
+                let nh_resolve =
+                    route_resolve || c.children.get("resolve").is_some_and(|n| n.active);
                 let next_hop = if let Ok(ip) = nh_str.parse::<Ipv4Addr>() {
                     RouteNextHop::Ip(ip)
                 } else {
@@ -12469,6 +12979,7 @@ fn forwarding_instance_static_routes(dev: &Device, ri_name: &str) -> Vec<StaticR
                     prefix,
                     next_hop,
                     preference: pref,
+                    resolve: nh_resolve,
                 });
             }
         }
@@ -12519,11 +13030,13 @@ fn vrf_static_routes_v6(dev: &Device, vrf: &str) -> Vec<StaticRouteV6> {
                 .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
                 .and_then(|(k, _)| k.parse::<u32>().ok())
                 .unwrap_or(5);
+            let route_resolve = rnode.children.get("resolve").is_some_and(|n| n.active);
             if rnode.children.get("discard").is_some_and(|n| n.active) {
                 out.push(StaticRouteV6 {
                     prefix,
                     next_hop: RouteNextHopV6::Discard,
                     preference: pref,
+                    resolve: false,
                 });
                 continue;
             }
@@ -12532,8 +13045,21 @@ fn vrf_static_routes_v6(dev: &Device, vrf: &str) -> Vec<StaticRouteV6> {
                     prefix,
                     next_hop: RouteNextHopV6::Reject,
                     preference: pref,
+                    resolve: false,
                 });
                 continue;
+            }
+            if let Some(nt_node) = rnode.children.get("next-table").filter(|n| n.active) {
+                if let Some((tname, _)) =
+                    nt_node.ordered_children().into_iter().find(|(_, c)| c.active)
+                {
+                    out.push(StaticRouteV6 {
+                        prefix,
+                        next_hop: RouteNextHopV6::NextTable(tname.clone()),
+                        preference: pref,
+                        resolve: false,
+                    });
+                }
             }
             if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
                 for (nh_str, c) in nh_node.ordered_children() {
@@ -12541,10 +13067,13 @@ fn vrf_static_routes_v6(dev: &Device, vrf: &str) -> Vec<StaticRouteV6> {
                         continue;
                     }
                     if let Ok(ip) = nh_str.parse::<Ipv6Addr>() {
+                        let nh_resolve =
+                            route_resolve || c.children.get("resolve").is_some_and(|n| n.active);
                         out.push(StaticRouteV6 {
                             prefix,
                             next_hop: RouteNextHopV6::Ip(ip),
                             preference: pref,
+                            resolve: nh_resolve,
                         });
                     }
                 }
@@ -12614,6 +13143,21 @@ fn resolve_all_best_egress_ifs_v4(dev: &Device, vrf: Option<&str>, ip: Ipv4Addr)
             RouteNextHop::Ip(nh) => {
                 if let Some(m) = resolve_direct_only(dev, vrf, *nh) {
                     consider(r.prefix.prefix_len, r.preference, 0, vec![m.egress_if]);
+                } else if r.resolve {
+                    let init_tables = vec![vrf.map(str::to_string)];
+                    let vis_pfx = vec![(vrf.map(str::to_string), r.prefix)];
+                    if let Some(RouteResolution::Forward(rm)) = resolve_route_with_hash_inner(
+                        dev,
+                        vrf,
+                        *nh,
+                        0,
+                        1,
+                        0,
+                        &init_tables,
+                        &vis_pfx,
+                    ) {
+                        consider(r.prefix.prefix_len, r.preference, 0, vec![rm.egress_if]);
+                    }
                 }
             }
             RouteNextHop::Interface(ifn) => {
@@ -12629,6 +13173,25 @@ fn resolve_all_best_egress_ifs_v4(dev: &Device, vrf: Option<&str>, ip: Ipv4Addr)
             }
             RouteNextHop::Discard | RouteNextHop::Reject => {
                 consider(r.prefix.prefix_len, r.preference, 0, Vec::new());
+            }
+            RouteNextHop::NextTable(tbl) => {
+                if let Some(target_vrf) = parse_next_table_v4(dev, tbl) {
+                    let init_tables = vec![vrf.map(str::to_string), target_vrf.map(str::to_string)];
+                    if target_vrf != vrf {
+                        if let Some(RouteResolution::Forward(rm)) = resolve_route_with_hash_inner(
+                            dev,
+                            target_vrf,
+                            ip,
+                            0,
+                            0,
+                            1,
+                            &init_tables,
+                            &[],
+                        ) {
+                            consider(r.prefix.prefix_len, r.preference, 0, vec![rm.egress_if]);
+                        }
+                    }
+                }
             }
         }
     }
@@ -12707,20 +13270,58 @@ fn resolve_all_best_egress_ifs_v6(dev: &Device, vrf: Option<&str>, ip: Ipv6Addr)
         if !r.prefix.contains(ip) {
             continue;
         }
-        match r.next_hop {
+        match &r.next_hop {
             RouteNextHopV6::Ip(nh) => {
+                let mut matched = false;
                 for iface in dev.interfaces.values() {
                     if iface.is_up()
                         && iface.routing_instance.as_deref() == vrf
-                        && iface.ipv6.iter().any(|c| c.contains(nh))
+                        && iface.ipv6.iter().any(|c| c.contains(*nh))
                     {
                         consider(r.prefix.prefix_len, r.preference, 0, vec![iface.name.clone()]);
+                        matched = true;
                         break;
+                    }
+                }
+                if !matched && r.resolve {
+                    let init_tables = vec![vrf.map(str::to_string)];
+                    let vis_pfx = vec![(vrf.map(str::to_string), r.prefix)];
+                    if let Some(RouteResolutionV6::Forward(rm)) = resolve_route_v6_in_vrf_inner(
+                        dev,
+                        vrf,
+                        *nh,
+                        1,
+                        0,
+                        &init_tables,
+                        &vis_pfx,
+                    ) {
+                        consider(r.prefix.prefix_len, r.preference, 0, vec![rm.egress_if]);
                     }
                 }
             }
             RouteNextHopV6::Discard | RouteNextHopV6::Reject => {
                 consider(r.prefix.prefix_len, r.preference, 0, Vec::new());
+            }
+            RouteNextHopV6::NextTable(tbl) => {
+                if let Some(target_vrf) = parse_next_table_v6(dev, tbl) {
+                    if target_vrf != vrf {
+                        let init_tables =
+                            vec![vrf.map(str::to_string), target_vrf.map(str::to_string)];
+                        if let Some(RouteResolutionV6::Forward(rm)) =
+                            resolve_route_v6_in_vrf_inner(
+                                dev,
+                                target_vrf,
+                                ip,
+                                0,
+                                1,
+                                &init_tables,
+                                &[],
+                            )
+                        {
+                            consider(r.prefix.prefix_len, r.preference, 0, vec![rm.egress_if]);
+                        }
+                    }
+                }
             }
         }
     }

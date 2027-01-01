@@ -674,6 +674,7 @@ fn test_p0_9_and_p0_10_inet0_inet3_separation_ttl_propagation_popvrf_local_and_s
             prefix: "10.88.0.0/24".parse().unwrap(),
             next_hop: junos_core::RouteNextHop::Ip("172.16.1.1".parse().unwrap()),
             preference: 5,
+            resolve: false,
         },
     );
     topo.devices.get_mut(&ce1).unwrap().static_routes.push(
@@ -681,6 +682,7 @@ fn test_p0_9_and_p0_10_inet0_inet3_separation_ttl_propagation_popvrf_local_and_s
             prefix: "10.88.0.0/24".parse().unwrap(),
             next_hop: junos_core::RouteNextHop::Discard,
             preference: 200,
+            resolve: false,
         },
     );
     let rib = format_routing_table_with_options(&topo.devices[&ce1], Some("inet.0"), Some("10.88.0.0/24"), None);

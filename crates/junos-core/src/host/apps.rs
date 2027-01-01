@@ -181,17 +181,17 @@ fn resolve_v6_route_for_probe(dev: &Device, dst_ip: Ipv6Addr) -> Option<V6RouteR
         if !r.prefix.contains(dst_ip) {
             continue;
         }
-        let cand = match r.next_hop {
+        let cand = match &r.next_hop {
             RouteNextHopV6::Ip(nh_ip) => {
                 let mut found = None;
                 for iface in dev.interfaces.values() {
                     if !iface.is_up() {
                         continue;
                     }
-                    if let Some(cidr) = iface.ipv6.iter().find(|c| c.contains(nh_ip)) {
+                    if let Some(cidr) = iface.ipv6.iter().find(|c| c.contains(*nh_ip)) {
                         found = Some(V6RouteMatch {
                             egress_if: iface.name.clone(),
-                            next_hop_ip: nh_ip,
+                            next_hop_ip: *nh_ip,
                             egress_vlan: egress_vlan_for_if(dev, &iface.name),
                             src_ip: cidr.addr,
                         });
@@ -205,6 +205,7 @@ fn resolve_v6_route_for_probe(dev: &Device, dst_ip: Ipv6Addr) -> Option<V6RouteR
             }
             RouteNextHopV6::Discard => V6RouteResolution::Discard,
             RouteNextHopV6::Reject => V6RouteResolution::Reject,
+            RouteNextHopV6::NextTable(_) => continue,
         };
         if best.as_ref().is_none_or(|(p, pref, _)| {
             r.prefix.prefix_len > *p || (r.prefix.prefix_len == *p && r.preference < *pref)

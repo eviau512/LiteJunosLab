@@ -10,8 +10,8 @@ use crate::protocols::security::SecurityState;
 use crate::protocols::types::{
     BgpPeerState, DhcpRelayConfig, Dot1xPortState, DynamicRoute, DynamicRouteV6, FirewallFilter,
     IsisAdjacency, JunosDhcpLease, JunosDhcpPool, LldpNeighbor, MplsLfibEntry, NatRule,
-    OspfNeighbor, PolicyOptions, PortSecurityConfig, RipNeighbor, RoutingInstance, StaticRouteV6,
-    StpPortState, VrrpGroupState,
+    OspfNeighbor, PolicyOptions, PortSecurityConfig, RipNeighbor, RoutingInstance, RoutingProtocol,
+    StaticRouteV6, StpPortState, VrrpGroupState,
 };
 use crate::wireless::{AcControllerState, AcStyle, ApState, WirelessSecurity, WlanProfile};
 
@@ -462,6 +462,7 @@ pub enum RouteNextHop {
     Interface(String),
     Discard,
     Reject,
+    NextTable(String),
 }
 
 impl fmt::Display for RouteNextHop {
@@ -471,6 +472,7 @@ impl fmt::Display for RouteNextHop {
             Self::Interface(ifn) => write!(f, "via {ifn}"),
             Self::Discard => write!(f, "Discard"),
             Self::Reject => write!(f, "Reject"),
+            Self::NextTable(table) => write!(f, "to table {table}"),
         }
     }
 }
@@ -480,6 +482,8 @@ pub struct StaticRoute {
     pub prefix: Ipv4Cidr,
     pub next_hop: RouteNextHop,
     pub preference: u32,
+    #[serde(default)]
+    pub resolve: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -645,6 +649,21 @@ pub struct Device {
     pub dynamic_routes: Vec<DynamicRoute>,
     #[serde(skip)]
     pub dynamic_routes_v6: Vec<DynamicRouteV6>,
+    /// Active contributing route descriptions for `aggregate` / `generate` routes,
+    /// keyed by `(table_name, prefix_str)`.
+    #[serde(skip)]
+    pub aggregate_contributors: BTreeMap<(String, String), Vec<String>>,
+    /// Origin routing-instance (`None` = master, `Some(ri)` = VR/VRF) for routes leaked via
+    /// `rib-groups` or `instance-import`/`instance-export`, keyed by `(dst_vrf, prefix_str, protocol, egress_if)`.
+    #[serde(skip)]
+    pub leaked_route_origins: BTreeMap<(Option<String>, String, RoutingProtocol, String), Option<String>>,
+    /// Origin routing-instance for `generate` routes whose primary contributor was a leaked route,
+    /// keyed by `(vrf, prefix_str, egress_if)`.
+    #[serde(skip)]
+    pub generate_route_origins: BTreeMap<(Option<String>, String, String), Option<String>>,
+    /// Communities attached to active `aggregate`/`generate` routes, keyed by `(vrf, prefix_str)`.
+    #[serde(skip)]
+    pub aggregate_communities: BTreeMap<(Option<String>, String), Vec<String>>,
     #[serde(skip)]
     pub mac_table: BTreeMap<(u16, MacAddr), MacTableEntry>,
     pub arp_table: BTreeMap<Ipv4Addr, ArpEntry>,
@@ -840,6 +859,10 @@ impl Device {
             static_routes_v6: Vec::new(),
             dynamic_routes: Vec::new(),
             dynamic_routes_v6: Vec::new(),
+            aggregate_contributors: BTreeMap::new(),
+            leaked_route_origins: BTreeMap::new(),
+            generate_route_origins: BTreeMap::new(),
+            aggregate_communities: BTreeMap::new(),
             mac_table: BTreeMap::new(),
             arp_table: BTreeMap::new(),
             arp_cache_by_if: BTreeMap::new(),

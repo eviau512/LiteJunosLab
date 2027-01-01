@@ -432,6 +432,7 @@ impl HostState {
                 prefix: r.dest,
                 next_hop: RouteNextHop::Ip(r.gateway),
                 preference: r.metric,
+                resolve: false,
             })
             .collect();
     }

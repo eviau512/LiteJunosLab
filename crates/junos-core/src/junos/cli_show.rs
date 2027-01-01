@@ -2943,7 +2943,17 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let mut forwarding_table = false;
 
     const VALID_PROTOS: &[&str] = &[
-        "bgp", "direct", "isis", "ldp", "local", "mpls", "ospf", "rip", "static",
+        "aggregate",
+        "bgp",
+        "direct",
+        "generate",
+        "isis",
+        "ldp",
+        "local",
+        "mpls",
+        "ospf",
+        "rip",
+        "static",
     ];
     const ROUTE_FLAGS: &[&str] = &[
         "brief",
@@ -3036,6 +3046,8 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                     ));
                 }
                 proto_filter = Some(match resolved_p {
+                    "aggregate" => "Aggregate".to_string(),
+                    "generate" => "Generate".to_string(),
                     "isis" => "IS-IS".to_string(),
                     "bgp" => "BGP".to_string(),
                     "ospf" => "OSPF".to_string(),
@@ -3248,9 +3260,33 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     }
 
     if detail {
+        let target_table = table.as_deref().unwrap_or(default_table);
         let mut out = String::new();
         let lines: Vec<&str> = filtered.lines().collect();
+        let mut cur_prefix = String::new();
+        let mut cur_proto = String::new();
         for (idx, line) in lines.iter().enumerate() {
+            if let Some(bpos) = line.find('[') {
+                if line[bpos..].contains('/') && line[bpos..].contains(']') {
+                    let pfx_part = line[..bpos].trim_end_matches('*').trim();
+                    if !pfx_part.is_empty() {
+                        cur_prefix = pfx_part.to_string();
+                    }
+                    if let Some(slash) = line[bpos + 1..].find('/') {
+                        cur_proto = line[bpos + 1..bpos + 1 + slash].to_string();
+                    }
+                }
+            } else if idx + 1 < lines.len()
+                && lines[idx + 1].contains('[')
+                && lines[idx + 1].contains('/')
+                && lines[idx + 1].contains(']')
+            {
+                let pfx_part = line.trim();
+                if !pfx_part.is_empty() && !pfx_part.contains(' ') {
+                    cur_prefix = pfx_part.to_string();
+                }
+            }
+
             out.push_str(line);
             out.push('\n');
             let is_hop = line.trim().starts_with('>')
@@ -3261,7 +3297,23 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                 nt.starts_with('>') || nt.starts_with("to ") || nt.starts_with("Local via ")
             });
             if is_hop && !next_is_hop {
-                out.push_str("                State: <Active Int Ext>\n                Task: RT\n");
+                if cur_proto.eq_ignore_ascii_case("Aggregate") {
+                    out.push_str("                State: <Active Int Ext>\n                Task: Aggregate\n");
+                    if let Some(contribs) = dev
+                        .aggregate_contributors
+                        .get(&(target_table.to_string(), cur_prefix.clone()))
+                    {
+                        out.push_str(&format!(
+                            "                Contributing Routes: ({})\n",
+                            contribs.len()
+                        ));
+                        for c in contribs {
+                            out.push_str(&format!("                    {c}\n"));
+                        }
+                    }
+                } else {
+                    out.push_str("                State: <Active Int Ext>\n                Task: RT\n");
+                }
             }
         }
         return CliOutput::ok(out);

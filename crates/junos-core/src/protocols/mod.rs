@@ -2,6 +2,7 @@ pub mod bgp_isis;
 pub mod firewall_policy;
 pub mod mpls_vrf;
 pub mod ospf;
+pub mod pir;
 pub mod security;
 pub mod services;
 pub mod stp_lag;
@@ -74,6 +75,8 @@ struct LfibFingerprint {
 struct DeviceControlFingerprint {
     id: DeviceId,
     routes: Vec<RouteFingerprint>,
+    v6_route_count: usize,
+    agg_contribs: Vec<((String, String), Vec<String>)>,
     lfib: Vec<LfibFingerprint>,
     ospf_count: usize,
     isis_count: usize,
@@ -169,9 +172,17 @@ fn snapshot_control_plane(topo: &Topology) -> Vec<DeviceControlFingerprint> {
                 .map(|i| (i.name.clone(), i.link_up))
                 .collect();
 
+            let agg_contribs: Vec<_> = dev
+                .aggregate_contributors
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+
             DeviceControlFingerprint {
                 id,
                 routes,
+                v6_route_count: dev.dynamic_routes_v6.len(),
+                agg_contribs,
                 lfib,
                 ospf_count: dev.ospf_neighbors.len(),
                 isis_count: dev.isis_adjacencies.len(),
@@ -208,6 +219,22 @@ pub fn recompute_control_plane(topo: &mut Topology) {
 
     for dev in topo.devices.values_mut() {
         dev.dynamic_routes.clear();
+        dev.aggregate_contributors.clear();
+        dev.generate_route_origins.clear();
+        dev.aggregate_communities.clear();
+        // Clear only PIR-generated/leaked IPv6 routes so manually seeded test v6 routes survive if any
+        let old_origins = std::mem::take(&mut dev.leaked_route_origins);
+        dev.dynamic_routes_v6.retain(|r| {
+            !matches!(
+                r.protocol,
+                RoutingProtocol::Aggregate | RoutingProtocol::Generate
+            ) && !old_origins.contains_key(&(
+                r.vrf.clone(),
+                r.prefix.to_string(),
+                r.protocol,
+                r.egress_if.clone(),
+            ))
+        });
         dev.ospf_neighbors.clear();
         dev.bgp_peers.clear();
         dev.isis_adjacencies.clear();
@@ -239,15 +266,19 @@ pub fn recompute_control_plane(topo: &mut Topology) {
     stp_lag::sync_lldp_tables(topo);
     mpls_vrf::recompute_vrrp(topo);
 
-    // Multi-round L3 + MPLS/L3VPN + IPsec fixed-point convergence (up to 6 passes,
-    // breaking immediately once control-plane state reaches a fixed point)
+    // Multi-round L3 + PIR (rib-groups / instance-import / aggregate / generate) + MPLS/L3VPN + IPsec
+    // fixed-point convergence (up to 6 passes, breaking immediately once control-plane state reaches a fixed point)
     let mut prev_fp = snapshot_control_plane(topo);
     for _round in 0..6 {
         ospf::recompute_ospf(topo);
         bgp_isis::recompute_isis(topo);
         bgp_isis::recompute_rip(topo);
+        pir::recompute_rib_groups_and_instance_leaking(topo);
+        pir::recompute_aggregate_and_generate(topo);
         bgp_isis::recompute_bgp(topo);
         mpls_vrf::recompute_ldp_mpls_and_l3vpn(topo);
+        pir::recompute_rib_groups_and_instance_leaking(topo);
+        pir::recompute_aggregate_and_generate(topo);
         security::recompute_ipsec_sas(topo);
 
         let cur_fp = snapshot_control_plane(topo);
