@@ -2915,6 +2915,71 @@ fn execute_traceroute(
     }
 }
 
+fn validate_service_probe_options(
+    topo: &Topology,
+    dev_id: DeviceId,
+    cmd_name: &str,
+    source_ip: Option<std::net::Ipv4Addr>,
+    routing_instance: Option<&str>,
+) -> Result<(), String> {
+    let Some(dev) = topo.devices.get(&dev_id) else {
+        return Err("error: device not found".to_string());
+    };
+    let vrf = match routing_instance {
+        Some("master" | "default" | "inet.0") => None,
+        other => other,
+    };
+    if let Some(ri) = vrf {
+        if !dev.routing_instances.contains_key(ri) {
+            return Err(format!("{cmd_name}: routing-instance '{ri}' not found"));
+        }
+    }
+    if let Some(sip) = source_ip {
+        let owns = dev
+            .l3_ips_in_vrf(vrf)
+            .iter()
+            .any(|(_, c)| c.addr == sip)
+            || dev.vrrp_groups.iter().any(|v| {
+                v.is_master
+                    && v.virtual_ip == sip
+                    && dev
+                        .interfaces
+                        .get(&v.interface)
+                        .is_some_and(|i| i.routing_instance.as_deref() == vrf)
+            });
+        if !owns {
+            return Err(format!(
+                "{cmd_name}: bind: Can't assign requested address ({sip})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_service_for_cli(
+    topo: &mut Topology,
+    engine: &mut SimEngine,
+    dev_id: DeviceId,
+    dst_ip: std::net::Ipv4Addr,
+    proto: ServiceProto,
+    dst_port: u16,
+    detail: &str,
+    source_ip: Option<std::net::Ipv4Addr>,
+    routing_instance: Option<&str>,
+) -> Result<(DeviceId, String), String> {
+    engine.probe_service_with_options(
+        topo,
+        dev_id,
+        dst_ip,
+        proto,
+        dst_port,
+        detail,
+        source_ip,
+        routing_instance,
+    )
+}
+
 fn execute_ssh(
     topo: &mut Topology,
     engine: &mut SimEngine,
@@ -2940,6 +3005,8 @@ fn execute_ssh(
     };
 
     let mut i = 2usize;
+    let mut source_ip: Option<std::net::Ipv4Addr> = None;
+    let mut routing_instance: Option<String> = None;
     let mut remote_cmd_parts: Vec<String> = Vec::new();
     while i < tokens.len() {
         let low = tokens[i].to_ascii_lowercase();
@@ -2949,11 +3016,20 @@ fn execute_ssh(
             };
             user = u.clone();
             i += 2;
-        } else if (matches_prefix(&low, "source")
-            && i + 1 < tokens.len()
-            && tokens[i + 1].parse::<std::net::Ipv4Addr>().is_ok())
-            || (matches_prefix(&low, "routing-instance") && i + 1 < tokens.len())
-        {
+        } else if low.len() >= 2 && matches_prefix(&low, "source") {
+            let Some(s) = tokens.get(i + 1) else {
+                return CliOutput::err(syntax_caret(tokens, i, "missing source IP address"));
+            };
+            let Ok(ip) = s.parse::<std::net::Ipv4Addr>() else {
+                return CliOutput::err(syntax_caret(tokens, i + 1, "invalid source IPv4 address"));
+            };
+            source_ip = Some(ip);
+            i += 2;
+        } else if low.len() >= 2 && matches_prefix(&low, "routing-instance") {
+            let Some(inst) = tokens.get(i + 1) else {
+                return CliOutput::err(syntax_caret(tokens, i, "missing routing-instance name"));
+            };
+            routing_instance = Some(inst.clone());
             i += 2;
         } else {
             remote_cmd_parts.extend(tokens[i..].iter().cloned());
@@ -2961,15 +3037,28 @@ fn execute_ssh(
         }
     }
 
+    if let Err(e) = validate_service_probe_options(
+        topo,
+        dev_id,
+        "ssh",
+        source_ip,
+        routing_instance.as_deref(),
+    ) {
+        return CliOutput::err(e);
+    }
+
     // Real data-plane SSH probe validates L3 reachability, target `system services ssh`,
     // SRX `host-inbound-traffic system-services ssh`, intermediate SRX policies/NAT, and `lo0` filter!
-    let (responder_id, probe_msg) = match engine.probe_service(
+    let (responder_id, probe_msg) = match probe_service_for_cli(
         topo,
+        engine,
         dev_id,
         dst_ip,
         ServiceProto::Ssh,
         22,
         &format!("ssh {user}@{dst_ip}"),
+        source_ip,
+        routing_instance.as_deref(),
     ) {
         Ok(res) => res,
         Err(e) => {
@@ -3028,6 +3117,8 @@ fn execute_telnet(
     };
 
     let mut port: u16 = 23;
+    let mut source_ip: Option<std::net::Ipv4Addr> = None;
+    let mut routing_instance: Option<String> = None;
     let mut i = 2usize;
     while i < tokens.len() {
         let low = tokens[i].to_ascii_lowercase();
@@ -3048,31 +3139,46 @@ fn execute_telnet(
                 }
                 _ => return CliOutput::err(syntax_caret(tokens, i + 1, "invalid port (1..65535)")),
             }
-        } else if matches_prefix(&low, "source") {
+        } else if low.len() >= 2 && matches_prefix(&low, "source") {
             let Some(s) = tokens.get(i + 1) else {
                 return CliOutput::err(syntax_caret(tokens, i, "missing source IP address"));
             };
-            if s.parse::<std::net::Ipv4Addr>().is_err() {
+            let Ok(ip) = s.parse::<std::net::Ipv4Addr>() else {
                 return CliOutput::err(syntax_caret(tokens, i + 1, "invalid source IPv4 address"));
-            }
+            };
+            source_ip = Some(ip);
             i += 2;
-        } else if matches_prefix(&low, "routing-instance") {
-            if tokens.get(i + 1).is_none() {
+        } else if low.len() >= 2 && matches_prefix(&low, "routing-instance") {
+            let Some(inst) = tokens.get(i + 1) else {
                 return CliOutput::err(syntax_caret(tokens, i, "missing routing-instance name"));
-            }
+            };
+            routing_instance = Some(inst.clone());
             i += 2;
         } else {
             return CliOutput::err(syntax_caret(tokens, i, "unknown telnet option"));
         }
     }
 
-    let (responder_id, probe_msg) = match engine.probe_service(
+    if let Err(e) = validate_service_probe_options(
         topo,
+        dev_id,
+        "telnet",
+        source_ip,
+        routing_instance.as_deref(),
+    ) {
+        return CliOutput::err(e);
+    }
+
+    let (responder_id, probe_msg) = match probe_service_for_cli(
+        topo,
+        engine,
         dev_id,
         dst_ip,
         ServiceProto::Telnet,
         port,
         &format!("telnet {dst_ip}:{port}"),
+        source_ip,
+        routing_instance.as_deref(),
     ) {
         Ok(res) => res,
         Err(e) => {

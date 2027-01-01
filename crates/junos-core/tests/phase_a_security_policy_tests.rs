@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use junos_core::junos::apply_junos_config;
 use junos_core::protocols::firewall_policy::{
     apply_community_actions, evaluate_export_policy, evaluate_export_policy_with_context,
     evaluate_junos_firewall_v4, evaluate_junos_firewall_v4_detailed,
@@ -1664,17 +1663,6 @@ fn test_r2_p0_7_ipv6_firewall_icmp_type_codes_and_p0_15_inline_route_filter_acti
     );
 }
 
-fn set_raw_config_lines(topo: &mut Topology, dev: DeviceId, lines: &[&str]) {
-    let d = topo.devices.get_mut(&dev).unwrap();
-    let junos = d.junos.as_mut().expect("junos device");
-    for line in lines {
-        let toks: Vec<String> = line.split_whitespace().map(String::from).collect();
-        junos.active.set(&toks);
-        junos.candidate = junos.active.clone();
-    }
-    apply_junos_config(d);
-}
-
 // ============================================================================
 // Round 3 Deliverables: ESP SPI, Packet-Mode Control Plane, Firewall Clauses,
 // Inline Route-Filter (set + hierarchical), SRX Stage 2 Security Completeness
@@ -2256,46 +2244,48 @@ fn test_r3_p0_7_firewall_address_prefix_list_dscp_icmp_code_and_inline_route_fil
 #[test]
 fn test_r3_stage2_srx_apps_address_books_functional_mgmt_junos_host_and_alg() {
     let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
     let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
 
-    set_raw_config_lines(
+    cfg_commit(
         &mut topo,
+        &mut engine,
         srx,
         &[
-            "interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
-            "interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
-            "interfaces fxp0 unit 0 family inet address 192.168.99.1/24",
-            "security zones security-zone trust interfaces ge-0/0/0.0",
-            "security zones security-zone trust host-inbound-traffic system-services ping",
-            "security zones security-zone untrust interfaces ge-0/0/1.0",
-            "security zones security-zone untrust host-inbound-traffic system-services ssh",
-            "security zones security-zone untrust host-inbound-traffic system-services ping",
-            // functional-zone management
-            "security zones functional-zone management interfaces fxp0.0 host-inbound-traffic system-services ssh",
-            "security zones functional-zone management interfaces fxp0.0 host-inbound-traffic system-services snmp",
-            "security zones functional-zone management interfaces fxp0.0 host-inbound-traffic system-services telnet except",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
+            "set interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24",
+            "set interfaces ge-0/0/2 unit 0 family inet address 192.168.99.1/24",
+            "set security zones security-zone trust interfaces ge-0/0/0.0",
+            "set security zones security-zone trust host-inbound-traffic system-services ping",
+            "set security zones security-zone untrust interfaces ge-0/0/1.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ssh",
+            "set security zones security-zone untrust host-inbound-traffic system-services ping",
+            // functional-zone management (on SRX300 using ge-0/0/2.0)
+            "set security zones functional-zone management interfaces ge-0/0/2.0 host-inbound-traffic system-services ssh",
+            "set security zones functional-zone management interfaces ge-0/0/2.0 host-inbound-traffic system-services snmp",
+            "set security zones functional-zone management interfaces ge-0/0/2.0 host-inbound-traffic system-services telnet except",
             // wildcard-address & range-address in global address-book + zone address-book
-            "security address-book global address WILD-SITES wildcard-address 10.1.0.5/255.255.0.255",
-            "security address-book global address RANGE-DMZ range-address 172.16.1.10 to 172.16.1.20",
-            "security address-book global address RANGE-V6 range-address 2001:db8:1::10 to 2001:db8:1::20",
-            "security address-book global address ADMIN-NET 203.0.113.100/32",
-            "security address-book global address-set COMBINED-SET address WILD-SITES",
-            "security address-book global address-set COMBINED-SET address RANGE-DMZ",
+            "set security address-book global address WILD-SITES wildcard-address 10.1.0.5/255.255.0.255",
+            "set security address-book global address RANGE-DMZ range-address 172.16.1.10 to 172.16.1.20",
+            "set security address-book global address RANGE-V6 range-address 2001:db8:1::10 to 2001:db8:1::20",
+            "set security address-book global address ADMIN-NET 203.0.113.100/32",
+            "set security address-book global address-set COMBINED-SET address WILD-SITES",
+            "set security address-book global address-set COMBINED-SET address RANGE-DMZ",
             // custom application with icmp-type and icmp-code
-            "applications application APP-ICMP-FRAG protocol icmp",
-            "applications application APP-ICMP-FRAG icmp-type unreachable",
-            "applications application APP-ICMP-FRAG icmp-code fragmentation-needed",
-            "applications application APP-ICMP-TERM term t1 protocol icmp",
-            "applications application APP-ICMP-TERM term t1 icmp-type 8",
-            "applications application APP-ICMP-TERM term t1 icmp-code 0",
+            "set applications application APP-ICMP-FRAG protocol icmp",
+            "set applications application APP-ICMP-FRAG icmp-type unreachable",
+            "set applications application APP-ICMP-FRAG icmp-code fragmentation-needed",
+            "set applications application APP-ICMP-TERM term t1 protocol icmp",
+            "set applications application APP-ICMP-TERM term t1 icmp-type 8",
+            "set applications application APP-ICMP-TERM term t1 icmp-code 0",
             // junos-host policy restricting untrust -> junos-host to ADMIN-NET SSH only
-            "security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH match source-address ADMIN-NET",
-            "security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH match destination-address any",
-            "security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH match application junos-ssh",
-            "security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH then permit",
+            "set security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH match source-address ADMIN-NET",
+            "set security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH match destination-address any",
+            "set security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH match application junos-ssh",
+            "set security policies from-zone untrust to-zone junos-host policy ALLOW-ADMIN-SSH then permit",
             // security alg disable
-            "security alg ftp disable",
-            "security alg sip disable",
+            "set security alg ftp disable",
+            "set security alg sip disable",
         ],
     );
 
@@ -2353,12 +2343,12 @@ fn test_r3_stage2_srx_apps_address_books_functional_mgmt_junos_host_and_alg() {
     assert!(!sec.resolve_address_match_v6("trust", "RANGE-V6", "2001:db8:1::21".parse().unwrap()));
 
     // 4. `functional-zone management` host-inbound services
-    assert!(sec.is_management_zone_interface("fxp0"));
-    assert!(sec.is_management_zone_interface("fxp0.0"));
-    assert!(sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "fxp0.0", "ssh"));
-    assert!(sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "fxp0", "snmp"));
-    assert!(!sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "fxp0.0", "telnet"));
-    assert!(!sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "fxp0.0", "http"));
+    assert!(sec.is_management_zone_interface("ge-0/0/2"));
+    assert!(sec.is_management_zone_interface("ge-0/0/2.0"));
+    assert!(sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "ge-0/0/2.0", "ssh"));
+    assert!(sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "ge-0/0/2", "snmp"));
+    assert!(!sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "ge-0/0/2.0", "telnet"));
+    assert!(!sec.allows_host_inbound_service_for_kind(DeviceKind::Srx, "ge-0/0/2.0", "http"));
 
     // 5. `junos-host` zone policy evaluation (opt-in per from-zone!)
     assert!(!sec.has_junos_host_policies("trust"));
@@ -2417,65 +2407,68 @@ fn test_r3_stage2_srx_apps_address_books_functional_mgmt_junos_host_and_alg() {
 #[test]
 fn test_r3_stage2_policy_based_ipsec_sa_and_wan_peer_lookup_helpers() {
     let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
     let srx1 = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
     let srx2 = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
     let _ = topo.connect(srx1, "ge-0/0/0", srx2, "ge-0/0/0");
 
     // Configure Policy-Based IPsec VPNs WITHOUT `bind-interface st0.x`!
-    set_raw_config_lines(
+    cfg_commit(
         &mut topo,
+        &mut engine,
         srx1,
         &[
-            "interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30",
-            "interfaces ge-0/0/1 unit 0 family inet address 10.10.0.1/24",
-            "security zones security-zone untrust interfaces ge-0/0/0.0",
-            "security zones security-zone untrust host-inbound-traffic system-services ike",
-            "security zones security-zone trust interfaces ge-0/0/1.0",
-            "security ike policy pol1 mode main",
-            "security ike policy pol1 proposal-set standard",
-            "security ike policy pol1 pre-shared-key ascii-text psk123",
-            "security ike gateway gw-b ike-policy pol1",
-            "security ike gateway gw-b address 192.0.2.2",
-            "security ike gateway gw-b external-interface ge-0/0/0.0",
-            "security ike gateway gw-b version v2-only",
-            "security ipsec policy ipol1 proposal-set standard",
-            "security ipsec vpn vpn-policy-b ike gateway gw-b",
-            "security ipsec vpn vpn-policy-b ike ipsec-policy ipol1",
-            "security ipsec vpn vpn-orphan ike gateway gw-b",
-            "security ipsec vpn vpn-orphan ike ipsec-policy ipol1",
-            "security policies from-zone trust to-zone untrust policy VPN-OUT match source-address 10.10.0.0/24",
-            "security policies from-zone trust to-zone untrust policy VPN-OUT match destination-address 10.20.0.0/24",
-            "security policies from-zone trust to-zone untrust policy VPN-OUT match application any",
-            "security policies from-zone trust to-zone untrust policy VPN-OUT then permit tunnel ipsec-vpn vpn-policy-b pair-policy VPN-IN",
-            "security policies from-zone untrust to-zone trust policy VPN-IN match source-address 10.20.0.0/24",
-            "security policies from-zone untrust to-zone trust policy VPN-IN match destination-address 10.10.0.0/24",
-            "security policies from-zone untrust to-zone trust policy VPN-IN match application any",
-            "security policies from-zone untrust to-zone trust policy VPN-IN then permit tunnel ipsec-vpn vpn-policy-b pair-policy VPN-OUT",
+            "set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.10.0.1/24",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ike",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security ike policy pol1 mode main",
+            "set security ike policy pol1 proposal-set standard",
+            "set security ike policy pol1 pre-shared-key ascii-text psk123",
+            "set security ike gateway gw-b ike-policy pol1",
+            "set security ike gateway gw-b address 192.0.2.2",
+            "set security ike gateway gw-b external-interface ge-0/0/0.0",
+            "set security ike gateway gw-b version v2-only",
+            "set security ipsec policy ipol1 proposal-set standard",
+            "set security ipsec vpn vpn-policy-b ike gateway gw-b",
+            "set security ipsec vpn vpn-policy-b ike ipsec-policy ipol1",
+            "set security ipsec vpn vpn-orphan ike gateway gw-b",
+            "set security ipsec vpn vpn-orphan ike ipsec-policy ipol1",
+            "set security policies from-zone trust to-zone untrust policy VPN-OUT match source-address 10.10.0.0/24",
+            "set security policies from-zone trust to-zone untrust policy VPN-OUT match destination-address 10.20.0.0/24",
+            "set security policies from-zone trust to-zone untrust policy VPN-OUT match application any",
+            "set security policies from-zone trust to-zone untrust policy VPN-OUT then permit tunnel ipsec-vpn vpn-policy-b pair-policy VPN-IN",
+            "set security policies from-zone untrust to-zone trust policy VPN-IN match source-address 10.20.0.0/24",
+            "set security policies from-zone untrust to-zone trust policy VPN-IN match destination-address 10.10.0.0/24",
+            "set security policies from-zone untrust to-zone trust policy VPN-IN match application any",
+            "set security policies from-zone untrust to-zone trust policy VPN-IN then permit tunnel ipsec-vpn vpn-policy-b pair-policy VPN-OUT",
         ],
     );
-    set_raw_config_lines(
+    cfg_commit(
         &mut topo,
+        &mut engine,
         srx2,
         &[
-            "interfaces ge-0/0/0 unit 0 family inet address 192.0.2.2/30",
-            "interfaces ge-0/0/1 unit 0 family inet address 10.20.0.1/24",
-            "security zones security-zone untrust interfaces ge-0/0/0.0",
-            "security zones security-zone untrust host-inbound-traffic system-services ike",
-            "security zones security-zone trust interfaces ge-0/0/1.0",
-            "security ike policy pol1 mode main",
-            "security ike policy pol1 proposal-set standard",
-            "security ike policy pol1 pre-shared-key ascii-text psk123",
-            "security ike gateway gw-a ike-policy pol1",
-            "security ike gateway gw-a address 192.0.2.1",
-            "security ike gateway gw-a external-interface ge-0/0/0.0",
-            "security ike gateway gw-a version v2-only",
-            "security ipsec policy ipol1 proposal-set standard",
-            "security ipsec vpn vpn-policy-a ike gateway gw-a",
-            "security ipsec vpn vpn-policy-a ike ipsec-policy ipol1",
-            "security policies from-zone trust to-zone untrust policy VPN-OUT match source-address 10.20.0.0/24",
-            "security policies from-zone trust to-zone untrust policy VPN-OUT match destination-address 10.10.0.0/24",
-            "security policies from-zone trust to-zone untrust policy VPN-OUT match application any",
-            "security policies from-zone trust to-zone untrust policy VPN-OUT then permit tunnel ipsec-vpn vpn-policy-a pair-policy VPN-IN",
+            "set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.20.0.1/24",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0",
+            "set security zones security-zone untrust host-inbound-traffic system-services ike",
+            "set security zones security-zone trust interfaces ge-0/0/1.0",
+            "set security ike policy pol1 mode main",
+            "set security ike policy pol1 proposal-set standard",
+            "set security ike policy pol1 pre-shared-key ascii-text psk123",
+            "set security ike gateway gw-a ike-policy pol1",
+            "set security ike gateway gw-a address 192.0.2.1",
+            "set security ike gateway gw-a external-interface ge-0/0/0.0",
+            "set security ike gateway gw-a version v2-only",
+            "set security ipsec policy ipol1 proposal-set standard",
+            "set security ipsec vpn vpn-policy-a ike gateway gw-a",
+            "set security ipsec vpn vpn-policy-a ike ipsec-policy ipol1",
+            "set security policies from-zone trust to-zone untrust policy VPN-OUT match source-address 10.20.0.0/24",
+            "set security policies from-zone trust to-zone untrust policy VPN-OUT match destination-address 10.10.0.0/24",
+            "set security policies from-zone trust to-zone untrust policy VPN-OUT match application any",
+            "set security policies from-zone trust to-zone untrust policy VPN-OUT then permit tunnel ipsec-vpn vpn-policy-a pair-policy VPN-IN",
         ],
     );
 
@@ -2563,15 +2556,17 @@ fn test_r3_stage2_policy_based_ipsec_sa_and_wan_peer_lookup_helpers() {
     );
 
     // 6. Policy-based `on-traffic` trigger helper
-    set_raw_config_lines(
+    cfg_commit(
         &mut topo,
+        &mut engine,
         srx1,
-        &["security ipsec vpn vpn-policy-b establish-tunnels on-traffic"],
+        &["set security ipsec vpn vpn-policy-b establish-tunnels on-traffic"],
     );
-    set_raw_config_lines(
+    cfg_commit(
         &mut topo,
+        &mut engine,
         srx2,
-        &["security ipsec vpn vpn-policy-a establish-tunnels on-traffic"],
+        &["set security ipsec vpn vpn-policy-a establish-tunnels on-traffic"],
     );
     recompute_ipsec_sas(&mut topo);
     assert!(!topo.devices[&srx1].security.ipsec_vpns["vpn-policy-b"].established);
@@ -2584,4 +2579,322 @@ fn test_r3_stage2_policy_based_ipsec_sa_and_wan_peer_lookup_helpers() {
     ));
     assert!(topo.devices[&srx1].security.ipsec_vpns["vpn-policy-b"].established);
     assert!(topo.devices[&srx2].security.ipsec_vpns["vpn-policy-a"].established);
+}
+
+#[test]
+fn test_r3_adv_5_from_address_except_and_icmp6_type_inference() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r,
+        &[
+            "set policy-options prefix-list PL-V4-ALL 10.0.0.0/8",
+            "set policy-options prefix-list PL-V4-EXC 10.0.1.0/24",
+            "set policy-options prefix-list PL-V6-ALL 2001:db8::/32",
+            "set policy-options prefix-list PL-V6-EXC 2001:db8:1::/48",
+            // IPv4 filter with `from address` + `except`
+            "set firewall family inet filter F-ADDR-V4 term t1 from address 10.0.0.0/8",
+            "set firewall family inet filter F-ADDR-V4 term t1 from address 10.0.1.0/24 except",
+            "set firewall family inet filter F-ADDR-V4 term t1 then accept",
+            "set firewall family inet filter F-ADDR-V4 term t2 then discard",
+            // IPv4 filter with `from prefix-list` + `except`
+            "set firewall family inet filter F-PL-V4 term t1 from prefix-list PL-V4-ALL",
+            "set firewall family inet filter F-PL-V4 term t1 from prefix-list PL-V4-EXC except",
+            "set firewall family inet filter F-PL-V4 term t1 then accept",
+            "set firewall family inet filter F-PL-V4 term t2 then discard",
+            // IPv6 filter with `from address` + `except`
+            "set firewall family inet6 filter F-ADDR-V6 term t1 from address 2001:db8::/32",
+            "set firewall family inet6 filter F-ADDR-V6 term t1 from address 2001:db8:1::/48 except",
+            "set firewall family inet6 filter F-ADDR-V6 term t1 then accept",
+            "set firewall family inet6 filter F-ADDR-V6 term t2 then discard",
+            // IPv6 filter with `from prefix-list` + `except`
+            "set firewall family inet6 filter F-PL-V6 term t1 from prefix-list PL-V6-ALL",
+            "set firewall family inet6 filter F-PL-V6 term t1 from prefix-list PL-V6-EXC except",
+            "set firewall family inet6 filter F-PL-V6 term t1 then accept",
+            "set firewall family inet6 filter F-PL-V6 term t2 then discard",
+        ],
+    );
+
+    let dev = &topo.devices[&r];
+    let ctx = FirewallEvalContext {
+        policy_options: Some(&dev.policy_options),
+        icmp_type: None,
+        tcp_is_established: None,
+        tcp_is_initial: None,
+    };
+    let mut cnt = BTreeMap::new();
+
+    // 1. IPv4 `from address 10.0.0.0/8` + `10.0.1.0/24 except` evaluates src and dst independently
+    let f4 = &dev.firewall_filters["F-ADDR-V4"];
+    assert_eq!(
+        evaluate_junos_firewall_v4_detailed(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(10, 0, 1, 5),
+            Ipv4Addr::new(10, 0, 2, 5),
+            FirewallMatchProto::Tcp,
+            Some(50000),
+            Some(443),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Accept,
+        "Excluded src (10.0.1.5) must NOT poison valid dst (10.0.2.5)"
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v4_detailed(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(10, 0, 2, 5),
+            Ipv4Addr::new(10, 0, 1, 5),
+            FirewallMatchProto::Tcp,
+            Some(443),
+            Some(50000),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Accept,
+        "Excluded dst (10.0.1.5) must NOT poison valid src (10.0.2.5)"
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v4_detailed(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(10, 0, 1, 5),
+            Ipv4Addr::new(10, 0, 1, 6),
+            FirewallMatchProto::Tcp,
+            Some(50000),
+            Some(443),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Discard,
+        "When BOTH src and dst are in excluded 10.0.1.0/24, packet must Discard"
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v4_detailed(
+            f4,
+            &mut cnt,
+            Ipv4Addr::new(10, 0, 1, 5),
+            Ipv4Addr::new(192, 168, 1, 1),
+            FirewallMatchProto::Tcp,
+            Some(50000),
+            Some(443),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Discard,
+        "Excluded src + outside-include dst must Discard"
+    );
+
+    // 2. IPv4 `from prefix-list` + `except` evaluates src and dst independently
+    let fpl4 = &dev.firewall_filters["F-PL-V4"];
+    assert_eq!(
+        evaluate_junos_firewall_v4_detailed(
+            fpl4,
+            &mut cnt,
+            Ipv4Addr::new(10, 0, 1, 5),
+            Ipv4Addr::new(10, 0, 2, 5),
+            FirewallMatchProto::Udp,
+            Some(50000),
+            Some(53),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Accept
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v4_detailed(
+            fpl4,
+            &mut cnt,
+            Ipv4Addr::new(10, 0, 1, 5),
+            Ipv4Addr::new(10, 0, 1, 6),
+            FirewallMatchProto::Udp,
+            Some(50000),
+            Some(53),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Discard
+    );
+
+    // 3. IPv6 `from address 2001:db8::/32` + `2001:db8:1::/48 except`
+    let f6 = &dev.firewall_filters_v6["F-ADDR-V6"];
+    assert_eq!(
+        evaluate_junos_firewall_v6_detailed(
+            f6,
+            &mut cnt,
+            "2001:db8:1::5".parse().unwrap(),
+            "2001:db8:2::5".parse().unwrap(),
+            FirewallMatchProto::Tcp,
+            Some(50000),
+            Some(443),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Accept,
+        "Excluded IPv6 src must NOT poison valid IPv6 dst"
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v6_detailed(
+            f6,
+            &mut cnt,
+            "2001:db8:2::5".parse().unwrap(),
+            "2001:db8:1::5".parse().unwrap(),
+            FirewallMatchProto::Tcp,
+            Some(443),
+            Some(50000),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Accept
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v6_detailed(
+            f6,
+            &mut cnt,
+            "2001:db8:1::5".parse().unwrap(),
+            "2001:db8:1::6".parse().unwrap(),
+            FirewallMatchProto::Tcp,
+            Some(50000),
+            Some(443),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Discard,
+        "When BOTH IPv6 src and dst are in excluded 2001:db8:1::/48, packet must Discard"
+    );
+
+    // 4. IPv6 `from prefix-list` + `except`
+    let fpl6 = &dev.firewall_filters_v6["F-PL-V6"];
+    assert_eq!(
+        evaluate_junos_firewall_v6_detailed(
+            fpl6,
+            &mut cnt,
+            "2001:db8:1::5".parse().unwrap(),
+            "2001:db8:2::5".parse().unwrap(),
+            FirewallMatchProto::Udp,
+            Some(50000),
+            Some(53),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Accept
+    );
+    assert_eq!(
+        evaluate_junos_firewall_v6_detailed(
+            fpl6,
+            &mut cnt,
+            "2001:db8:1::5".parse().unwrap(),
+            "2001:db8:1::6".parse().unwrap(),
+            FirewallMatchProto::Udp,
+            Some(50000),
+            Some(53),
+            &ctx,
+        )
+        .action,
+        FirewallActionKind::Discard
+    );
+
+    // 5. Application `icmp6-type echo-request` / `icmp6-code` without explicit `protocol icmp6`
+    //    auto-infers `is_v6 = true` (Type 128, NEVER ICMPv4 Type 8) and `protocol = icmp6` (58),
+    //    verified end-to-end through real CLI `cfg_commit` (zero `parse_security_state` bypass!).
+    let mut srx_topo = Topology::new();
+    let mut srx_engine = SimEngine::new();
+    let srx = srx_topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    cfg_commit(
+        &mut srx_topo,
+        &mut srx_engine,
+        srx,
+        &[
+            "set applications application APP-ICMP6-CLI protocol icmp6",
+            "set applications application APP-ICMP6-CLI icmp-type echo-request",
+            "set applications application APP-V6-INFER icmp6-type echo-request",
+            "set applications application APP-V6-TERM term t1 icmp6-type destination-unreachable",
+            "set applications application APP-V6-TERM term t1 icmp6-code port-unreachable",
+        ],
+    );
+    let cli_sec = &srx_topo.devices[&srx].security;
+    assert_eq!(cli_sec.applications["APP-ICMP6-CLI"].icmp_type, Some(128));
+    assert!(cli_sec.resolve_application_match_icmp(
+        "APP-ICMP6-CLI",
+        58,
+        0,
+        0,
+        Some(128),
+        Some(0)
+    ));
+    assert!(!cli_sec.resolve_application_match_icmp(
+        "APP-ICMP6-CLI",
+        58,
+        0,
+        0,
+        Some(8),
+        Some(0)
+    ));
+
+    let app_top = &cli_sec.applications["APP-V6-INFER"];
+    assert_eq!(app_top.protocol.as_deref(), Some("icmp6"));
+    assert_eq!(
+        app_top.icmp_type,
+        Some(128),
+        "icmp6-type echo-request must auto-infer is_v6=true -> Type 128, never ICMPv4 Type 8"
+    );
+    assert!(cli_sec.resolve_application_match_icmp(
+        "APP-V6-INFER",
+        58,
+        0,
+        0,
+        Some(128),
+        Some(0)
+    ));
+    assert!(!cli_sec.resolve_application_match_icmp(
+        "APP-V6-INFER",
+        58,
+        0,
+        0,
+        Some(8),
+        Some(0)
+    ));
+    assert!(
+        !cli_sec.resolve_application_match_icmp("APP-V6-INFER", 1, 0, 0, Some(128), Some(0)),
+        "Inferred protocol icmp6 (58) must NOT match IPv4 ICMP (1)"
+    );
+
+    let app_term = &cli_sec.applications["APP-V6-TERM"].terms[0];
+    assert_eq!(app_term.protocol.as_deref(), Some("icmp6"));
+    assert_eq!(app_term.icmp_type, Some(1));
+    assert_eq!(
+        app_term.icmp_code,
+        Some(4),
+        "ICMPv6 port-unreachable must resolve to code 4 (not IPv4 code 3)"
+    );
+    assert!(cli_sec.resolve_application_match_icmp(
+        "APP-V6-TERM",
+        58,
+        0,
+        0,
+        Some(1),
+        Some(4)
+    ));
+    assert!(!cli_sec.resolve_application_match_icmp(
+        "APP-V6-TERM",
+        58,
+        0,
+        0,
+        Some(1),
+        Some(3)
+    ));
+    assert!(!cli_sec.resolve_application_match_icmp(
+        "APP-V6-TERM",
+        1,
+        0,
+        0,
+        Some(1),
+        Some(4)
+    ));
 }

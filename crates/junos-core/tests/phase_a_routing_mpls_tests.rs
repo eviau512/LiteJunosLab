@@ -6,7 +6,8 @@ use junos_core::{execute_cli_line, CliSession};
 use junos_core::model::{DeviceId, DeviceKind, Ipv4Cidr, SwitchOsMode, Topology};
 use junos_core::protocols::mpls_vrf::vrrp_group_accepts_data;
 use junos_core::protocols::ospf::{
-    compute_ospf_interface_states, compute_ospf_lsdb, compute_ospf_route_types,
+    compute_ospf_interface_states, compute_ospf_interface_states_all_instances, compute_ospf_lsdb,
+    compute_ospf_lsdb_all_instances, compute_ospf_route_types,
 };
 use junos_core::protocols::recompute_control_plane;
 use junos_core::protocols::stp_lag::is_stp_blocking_for_vlan;
@@ -3736,5 +3737,419 @@ fn test_r3_ospf_real_dr_bdr_election_p2p_and_summary_external_lsdb() {
                 && l.external_type == Some(2)
                 && l.metric == 50
         }));
+    }
+}
+
+#[test]
+fn test_t0_06_ospf_vrf_type2_isolation_stub_asbr_block_nssa_abr_and_area_range() {
+    // Part 1: Multi-VRF overlapping Area 0 -> zero Type 2 LSA cross-VRF leakage + VRF LSDB/interface states
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let pe = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let ce_a = topo.add_device(DeviceKind::Router, [100.0, -50.0]);
+        let ce_b = topo.add_device(DeviceKind::Router, [100.0, 50.0]);
+        let _ = topo.connect(pe, "ge-0/0/0", ce_a, "ge-0/0/0");
+        let _ = topo.connect(pe, "ge-0/0/1", ce_b, "ge-0/0/0");
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe,
+            &[
+                "set routing-options router-id 10.255.0.1",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/24",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.2.0.1/24",
+                "set routing-instances VRF-A instance-type vrf",
+                "set routing-instances VRF-A interface ge-0/0/0.0",
+                "set routing-instances VRF-A route-distinguisher 65000:1",
+                "set routing-instances VRF-A vrf-target target:65000:1",
+                "set routing-instances VRF-A routing-options router-id 10.1.1.1",
+                "set routing-instances VRF-A protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set routing-instances VRF-B instance-type vrf",
+                "set routing-instances VRF-B interface ge-0/0/1.0",
+                "set routing-instances VRF-B route-distinguisher 65000:2",
+                "set routing-instances VRF-B vrf-target target:65000:2",
+                "set routing-instances VRF-B routing-options router-id 10.2.2.1",
+                "set routing-instances VRF-B protocols ospf area 0.0.0.0 interface ge-0/0/1.0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            ce_a,
+            &[
+                "set routing-options router-id 10.1.1.2",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.2/24",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            ce_b,
+            &[
+                "set routing-options router-id 10.2.2.2",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.0.2/24",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+
+        // VRF-A on PE sees CE-A's Type 2 Network LSA (10.1.0.2 / RID 10.1.1.2) and ZERO from VRF-B!
+        let lsdb_a = compute_ospf_lsdb(&topo, pe, Some("VRF-A"));
+        assert!(
+            lsdb_a.iter().any(|l| {
+                l.lsa_type == OspfLsaType::Network
+                    && l.lsa_id == Ipv4Addr::new(10, 1, 0, 2)
+                    && l.advertising_router == Ipv4Addr::new(10, 1, 1, 2)
+            }),
+            "VRF-A LSDB must contain its own Area 0 Type 2 Network LSA: {lsdb_a:?}"
+        );
+        assert!(
+            lsdb_a.iter().all(|l| {
+                !(l.lsa_type == OspfLsaType::Network && l.lsa_id == Ipv4Addr::new(10, 2, 0, 2))
+            }),
+            "VRF-A LSDB must NEVER leak VRF-B's Type 2 Network LSA: {lsdb_a:?}"
+        );
+
+        // VRF-B on PE sees CE-B's Type 2 Network LSA (10.2.0.2 / RID 10.2.2.2) and ZERO from VRF-A!
+        let lsdb_b = compute_ospf_lsdb(&topo, pe, Some("VRF-B"));
+        assert!(
+            lsdb_b.iter().any(|l| {
+                l.lsa_type == OspfLsaType::Network
+                    && l.lsa_id == Ipv4Addr::new(10, 2, 0, 2)
+                    && l.advertising_router == Ipv4Addr::new(10, 2, 2, 2)
+            }),
+            "VRF-B LSDB must contain its own Area 0 Type 2 Network LSA: {lsdb_b:?}"
+        );
+        assert!(
+            lsdb_b.iter().all(|l| {
+                !(l.lsa_type == OspfLsaType::Network && l.lsa_id == Ipv4Addr::new(10, 1, 0, 2))
+            }),
+            "VRF-B LSDB must NEVER leak VRF-A's Type 2 Network LSA: {lsdb_b:?}"
+        );
+
+        // CE-A (default VRF None) must NOT leak CE-B's Type 2 LSA either!
+        let lsdb_ce_a = compute_ospf_lsdb(&topo, ce_a, None);
+        assert!(lsdb_ce_a.iter().all(|l| {
+            !(l.lsa_type == OspfLsaType::Network && l.lsa_id == Ipv4Addr::new(10, 2, 0, 2))
+        }));
+
+        // VRF PE interface states are non-empty and carry actual Router IDs (NOT interface IPs!)
+        let ifs_a = compute_ospf_interface_states(&topo, pe, Some("VRF-A"));
+        assert_eq!(ifs_a.len(), 1);
+        assert_eq!(ifs_a[0].interface, "ge-0/0/0");
+        assert_eq!(ifs_a[0].state, "BDR");
+        assert_eq!(
+            ifs_a[0].dr_ip,
+            Some(Ipv4Addr::new(10, 1, 1, 2)),
+            "OspfInterfaceState DR ID must be DR's Router ID (10.1.1.2), not interface IP (10.1.0.2)"
+        );
+        assert_eq!(
+            ifs_a[0].bdr_ip,
+            Some(Ipv4Addr::new(10, 1, 1, 1)),
+            "OspfInterfaceState BDR ID must be BDR's Router ID (10.1.1.1), not interface IP (10.1.0.1)"
+        );
+
+        let all_lsdb = compute_ospf_lsdb_all_instances(&topo, pe);
+        assert!(all_lsdb.contains_key(&Some("VRF-A".to_string())));
+        assert!(all_lsdb.contains_key(&Some("VRF-B".to_string())));
+        let all_ifs = compute_ospf_interface_states_all_instances(&topo, pe);
+        assert!(all_ifs.contains_key(&Some("VRF-A".to_string())));
+        assert!(all_ifs.contains_key(&Some("VRF-B".to_string())));
+
+        // Real CLI E2E: `show ospf database [instance VRF-A|VRF-B]` & `show ospf interface [instance VRF-A]`
+        let cli_db_a = cli_op(&mut topo, &mut engine, pe, "show ospf database instance VRF-A");
+        assert!(
+            cli_db_a.contains("Instance: VRF-A")
+                && cli_db_a.contains("Network")
+                && cli_db_a.contains("10.1.0.2")
+                && cli_db_a.contains("10.1.1.2")
+                && !cli_db_a.contains("10.2.0.2")
+                && !cli_db_a.contains("10.2.2.2"),
+            "CLI `show ospf database instance VRF-A` must show VRF-A Network LSA with zero VRF-B leakage:\n{cli_db_a}"
+        );
+        let cli_db_all = cli_op(&mut topo, &mut engine, pe, "show ospf database");
+        assert!(
+            cli_db_all.contains("Instance: VRF-A") && cli_db_all.contains("Instance: VRF-B"),
+            "CLI `show ospf database` must display all active VRF instances:\n{cli_db_all}"
+        );
+        let cli_if_all = cli_op(&mut topo, &mut engine, pe, "show ospf interface");
+        assert!(
+            cli_if_all.contains("Instance: VRF-A")
+                && cli_if_all.contains("Instance: VRF-B")
+                && cli_if_all.contains("ge-0/0/0.0")
+                && cli_if_all.contains("10.1.1.2")
+                && cli_if_all.contains("10.1.1.1")
+                && !cli_if_all.contains("10.1.0.2")
+                && !cli_if_all.contains("10.1.0.1"),
+            "CLI `show ospf interface` must display VRF interfaces with real DR/BDR Router IDs:\n{cli_if_all}"
+        );
+        let cli_if_a = cli_op(&mut topo, &mut engine, pe, "show ospf interface instance VRF-A");
+        assert!(
+            cli_if_a.contains("ge-0/0/0.0")
+                && cli_if_a.contains("10.1.1.2")
+                && cli_if_a.contains("10.1.1.1")
+                && !cli_if_a.contains("ge-0/0/1.0"),
+            "CLI `show ospf interface instance VRF-A` must isolate VRF-A and print DR/BDR Router IDs:\n{cli_if_a}"
+        );
+    }
+
+    // Part 2: Disconnected Area 0 partitions -> zero Type 2 LSA cross-partition leakage
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, -50.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [100.0, -50.0]);
+        let r3 = topo.add_device(DeviceKind::Router, [0.0, 50.0]);
+        let r4 = topo.add_device(DeviceKind::Router, [100.0, 50.0]);
+        let _ = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0");
+        let _ = topo.connect(r3, "ge-0/0/0", r4, "ge-0/0/0");
+
+        for (dev, rid, ip) in [
+            (r1, "1.1.1.1", "10.10.0.1/24"),
+            (r2, "2.2.2.2", "10.10.0.2/24"),
+            (r3, "3.3.3.3", "10.20.0.1/24"),
+            (r4, "4.4.4.4", "10.20.0.2/24"),
+        ] {
+            cfg_commit(
+                &mut topo,
+                &mut engine,
+                dev,
+                &[
+                    &format!("set routing-options router-id {rid}"),
+                    &format!("set interfaces ge-0/0/0 unit 0 family inet address {ip}"),
+                    "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                ],
+            );
+        }
+        recompute_control_plane(&mut topo);
+
+        let lsdb_r1 = compute_ospf_lsdb(&topo, r1, None);
+        assert!(lsdb_r1.iter().any(|l| {
+            l.lsa_type == OspfLsaType::Network
+                && l.lsa_id == Ipv4Addr::new(10, 10, 0, 2)
+                && l.advertising_router == Ipv4Addr::new(2, 2, 2, 2)
+        }));
+        assert!(
+            lsdb_r1.iter().all(|l| {
+                !(l.lsa_type == OspfLsaType::Network && l.lsa_id == Ipv4Addr::new(10, 20, 0, 2))
+            }),
+            "Disconnected Area 0 partition 1 must NEVER see partition 2's Type 2 LSA: {lsdb_r1:?}"
+        );
+
+        let lsdb_r3 = compute_ospf_lsdb(&topo, r3, None);
+        assert!(lsdb_r3.iter().any(|l| {
+            l.lsa_type == OspfLsaType::Network
+                && l.lsa_id == Ipv4Addr::new(10, 20, 0, 2)
+                && l.advertising_router == Ipv4Addr::new(4, 4, 4, 4)
+        }));
+        assert!(
+            lsdb_r3.iter().all(|l| {
+                !(l.lsa_type == OspfLsaType::Network && l.lsa_id == Ipv4Addr::new(10, 10, 0, 2))
+            }),
+            "Disconnected Area 0 partition 2 must NEVER see partition 1's Type 2 LSA: {lsdb_r3:?}"
+        );
+    }
+
+    // Part 3: Pure Stub internal router with `export` policy -> ZERO Type 5 LSA injected into Area 0
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r_stub = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let abr = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let r_bb = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+        let _ = topo.connect(r_stub, "ge-0/0/0", abr, "ge-0/0/0");
+        let _ = topo.connect(abr, "ge-0/0/1", r_bb, "ge-0/0/0");
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_stub,
+            &[
+                "set routing-options router-id 1.1.1.1",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.1/30",
+                "set routing-options static route 198.51.200.0/24 discard",
+                "set policy-options policy-statement EXP-STUB term 1 from protocol static",
+                "set policy-options policy-statement EXP-STUB term 1 then accept",
+                "set protocols ospf export EXP-STUB",
+                "set protocols ospf area 10 stub",
+                "set protocols ospf area 10 interface ge-0/0/0.0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            abr,
+            &[
+                "set routing-options router-id 2.2.2.2",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.2/30",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.1/30",
+                "set protocols ospf area 10 stub",
+                "set protocols ospf area 10 interface ge-0/0/0.0",
+                "set protocols ospf area 0 interface ge-0/0/1.0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_bb,
+            &[
+                "set routing-options router-id 3.3.3.3",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.2/30",
+                "set protocols ospf area 0 interface ge-0/0/0.0",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+
+        for (label, dev_id) in [("R_STUB", r_stub), ("ABR", abr), ("R_BB", r_bb)] {
+            let lsdb = compute_ospf_lsdb(&topo, dev_id, None);
+            assert!(
+                lsdb.iter().all(|l| {
+                    !(l.lsa_type == OspfLsaType::External
+                        && l.lsa_id == Ipv4Addr::new(198, 51, 200, 0))
+                }),
+                "{label} must NOT have Type 5 External LSA originated by pure Stub internal router: {lsdb:?}"
+            );
+        }
+        assert!(
+            topo.devices[&r_bb]
+                .dynamic_routes
+                .iter()
+                .all(|r| r.prefix != "198.51.200.0/24".parse().unwrap()),
+            "Area 0 router must NOT install external route exported by pure Stub internal router"
+        );
+    }
+
+    // Part 4: NSSA ABR Type 7 LSAs + ABR `area-range` Summary suppression (normal + `restrict`)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r_nssa = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let abr = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+        let r_bb = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+        let _ = topo.connect(r_nssa, "ge-0/0/0", abr, "ge-0/0/0");
+        let _ = topo.connect(abr, "ge-0/0/1", r_bb, "ge-0/0/0");
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_nssa,
+            &[
+                "set routing-options router-id 5.5.5.5",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.60.0.1/30",
+                "set interfaces lo0 unit 0 family inet address 10.60.1.1/32",
+                "set routing-options static route 203.0.113.0/24 discard",
+                "set policy-options policy-statement EXP-NSSA term 1 from protocol static",
+                "set policy-options policy-statement EXP-NSSA term 1 then accept",
+                "set protocols ospf export EXP-NSSA",
+                "set protocols ospf area 20 nssa",
+                "set protocols ospf area 20 interface ge-0/0/0.0",
+                "set protocols ospf area 20 interface lo0.0 passive",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            abr,
+            &[
+                "set routing-options router-id 4.4.4.4",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.60.0.2/30",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.1/30",
+                "set interfaces ge-0/0/2 unit 0 family inet address 10.70.1.1/24",
+                "set protocols ospf area 20 nssa default-lsa default-metric 7",
+                "set protocols ospf area 20 area-range 10.60.0.0/16",
+                "set protocols ospf area 20 interface ge-0/0/0.0",
+                "set protocols ospf area 30 area-range 10.70.0.0/16 restrict",
+                "set protocols ospf area 30 interface ge-0/0/2.0 passive",
+                "set protocols ospf area 0 interface ge-0/0/1.0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_bb,
+            &[
+                "set routing-options router-id 3.3.3.3",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.2/30",
+                "set protocols ospf area 0 interface ge-0/0/0.0",
+            ],
+        );
+        recompute_control_plane(&mut topo);
+
+        let lsdb_abr = compute_ospf_lsdb(&topo, abr, None);
+        // NSSA ABR sees Type 7 NssaExternal from R_NSSA in Area 0.0.0.20
+        assert!(
+            lsdb_abr.iter().any(|l| {
+                l.lsa_type == OspfLsaType::NssaExternal
+                    && l.area.as_deref() == Some("0.0.0.20")
+                    && l.lsa_id == Ipv4Addr::new(203, 0, 113, 0)
+                    && l.advertising_router == Ipv4Addr::new(5, 5, 5, 5)
+            }),
+            "NSSA ABR LSDB must retain Type 7 NssaExternal LSA in Area 20: {lsdb_abr:?}"
+        );
+        // NSSA ABR self-originates Type 7 default-lsa (0.0.0.0) into Area 0.0.0.20
+        assert!(
+            lsdb_abr.iter().any(|l| {
+                l.lsa_type == OspfLsaType::NssaExternal
+                    && l.area.as_deref() == Some("0.0.0.20")
+                    && l.lsa_id == Ipv4Addr::UNSPECIFIED
+                    && l.advertising_router == Ipv4Addr::new(4, 4, 4, 4)
+                    && l.metric == 7
+            }),
+            "NSSA ABR LSDB must include self-originated Type 7 default-lsa in Area 20: {lsdb_abr:?}"
+        );
+        // NSSA ABR translates Type 7 into AS-wide Type 5 External LSA with ABR Router ID
+        assert!(
+            lsdb_abr.iter().any(|l| {
+                l.lsa_type == OspfLsaType::External
+                    && l.area.is_none()
+                    && l.lsa_id == Ipv4Addr::new(203, 0, 113, 0)
+                    && l.advertising_router == Ipv4Addr::new(4, 4, 4, 4)
+            }),
+            "NSSA ABR LSDB must contain translated Type 5 External LSA: {lsdb_abr:?}"
+        );
+        // ABR `area-range 10.60.0.0/16` originates /16 Summary in Area 0 and suppresses 10.60.1.1/32
+        assert!(
+            lsdb_abr.iter().any(|l| {
+                l.lsa_type == OspfLsaType::Summary
+                    && l.area.as_deref() == Some("0.0.0.0")
+                    && l.lsa_id == Ipv4Addr::new(10, 60, 0, 0)
+                    && l.prefix_len == Some(16)
+            }),
+            "ABR LSDB must originate 10.60.0.0/16 Summary LSA into Area 0: {lsdb_abr:?}"
+        );
+        assert!(
+            lsdb_abr.iter().all(|l| {
+                !(l.lsa_type == OspfLsaType::Summary
+                    && l.area.as_deref() == Some("0.0.0.0")
+                    && (l.lsa_id == Ipv4Addr::new(10, 60, 1, 1)
+                        || (l.lsa_id == Ipv4Addr::new(10, 60, 0, 0) && l.prefix_len == Some(30))))
+            }),
+            "ABR `area-range` must suppress component Summary LSAs inside Area 0: {lsdb_abr:?}"
+        );
+        // ABR `area-range 10.70.0.0/16 restrict` suppresses BOTH /16 and component 10.70.1.0/24!
+        assert!(
+            lsdb_abr.iter().all(|l| {
+                !(l.lsa_type == OspfLsaType::Summary
+                    && l.area.as_deref() == Some("0.0.0.0")
+                    && (l.lsa_id == Ipv4Addr::new(10, 70, 0, 0)
+                        || l.lsa_id == Ipv4Addr::new(10, 70, 1, 0)))
+            }),
+            "ABR `area-range ... restrict` must suppress both aggregate and component Summary LSAs: {lsdb_abr:?}"
+        );
+
+        // Backbone router R_BB sees translated Type 5 External LSA from ABR (4.4.4.4)
+        let lsdb_bb = compute_ospf_lsdb(&topo, r_bb, None);
+        assert!(
+            lsdb_bb.iter().any(|l| {
+                l.lsa_type == OspfLsaType::External
+                    && l.area.is_none()
+                    && l.lsa_id == Ipv4Addr::new(203, 0, 113, 0)
+                    && l.advertising_router == Ipv4Addr::new(4, 4, 4, 4)
+            }),
+            "Area 0 router must see ABR-translated Type 5 External LSA: {lsdb_bb:?}"
+        );
     }
 }

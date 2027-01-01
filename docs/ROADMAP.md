@@ -56,6 +56,23 @@
 - **Comprehensive Automated Test Pyramid**:
   - P1 Chaos/Failover Matrix (OSPF ABR, BGP RR withdrawal, VSTP root link, VRRP `preempt`/`no-preempt`, LACP `minimum-links`, multi-hop IPsec `on-traffic` reset/re-trigger), P3 real `SimEngine -> Inspector` + `.pcap` wire roundtrip tests, P4 all-10-labs & stateful `.jlab` roundtrip tests, and P5 headless `egui` GUI + 24-device (`DeviceId >= 100`) MPLS L3VPN scale + >2,050 mixed IPv4/IPv6 trace eviction stress tests.
 
+## Sprint 4.0 (Track 0) — Hardening, Protocol Isolation & Packet/GUI Fidelity (Completed)
+- **Data-Plane, IPsec & SRX Hardening (`T0-01`..`T0-04`)**:
+  - `T0-01`: Added serde-backwards-compatible `InnerEspMeta` snapshot/restore on `EthernetFrame`/`FrameMetaV4`, preserving inner `tcp_flags`, `icmp_embedded_v4`/`v6`, `icmp_code`, `df`, `dscp`, and `l3_data_bytes` across IPsec ESP encapsulation/decapsulation for multi-hop encrypted traceroute and PMTUD.
+  - `T0-02`: Skipped WAN ingress stateless firewall filter & Screen re-checks on policy-based IPsec decapsulation re-entry (`from_ipsec_decap = true`) while keeping unencrypted WAN plaintext strictly blocked.
+  - `T0-03`: Enforced SRX `from-zone <z> to-zone junos-host` policy on IPv6 `probe_ipv6_l4` local traffic (respecting explicit `packet-mode` and logging `RT_FLOW_SESSION_CREATE`/`DENY`).
+  - `T0-04`: Fixed `from address`/`from prefix-list` + `except` independent per-IP evaluation in IPv4/IPv6 stateless firewall filters; added CLI `icmp6-type`/`icmp6-code` aliases & auto-inference (`is_v6 = true`, `protocol = icmp6`, Type 128) and converted all security policy tests to real CLI `cfg_commit`.
+- **CLI, VRF & OSPF Isolation (`T0-05`..`T0-07`)**:
+  - `T0-05`: Wired operational `ssh` & `telnet` `[source <ip>] [routing-instance <name>]` end-to-end through `SimEngine::probe_service_with_options`, with strict syntax/VRF/source-bind validation and CLI completions.
+  - `T0-06`: Isolated OSPF Type 2 Network LSAs by `(vrf, area)` and reachable partition, blocked pure Stub internal routers from injecting Type 5 LSAs, fixed NSSA ABR Type 7 / translated Type 5 / `area-range [restrict]` LSDB fidelity, reported true DR/BDR Router IDs in `OspfInterfaceState`, and added `show ospf <subcmd> [instance <name>]` powered by single-pass `_all_instances` helpers.
+  - `T0-07`: Aligned IPsec SA arrow direction (`<` inbound / `>` outbound) and restricted `interfaces st0` strictly to `DeviceKind::Srx`.
+- **`.pcap`, Inspector, Canvas & Terminal Parity (`T0-08`..`T0-12`)**:
+  - `T0-08`: Fixed `.pcap` ESP gating (`proto == 50` only), authentic ICMPv6/ICMPv4 embedded error headers, BPDU 802.3 length (`0x0027`), EAPoL RFC 3748 framing, NDP RA PIO, and DHCP options.
+  - `T0-09`: Eliminated false `SNAT`/`DNAT`/`PAT` OSI diff tags on ESP encap/decap & ICMP/local replies, switched `LAG Member` lookup to authoritative `dev.lag_members`, displayed `DSCP`/`DF`, and aligned `Copy Trace` with `inspector_selected_output_idx`.
+  - `T0-10`: Fixed canvas forwarded-envelope focus highlighting, parallel LAG normal-vector alignment & per-link stacking, and stable packet-envelope `egui::Id`s.
+  - `T0-11`: Added `TraceFilterCache` on `LabApp` to eliminate per-frame trace filtering allocations and extended Inspector search to cover `rec.outputs`.
+  - `T0-12`: Wired `swallow_non_pager_text_events` into PC SSH and RS-232 serial terminal pagers so pager navigation never leaks keystrokes into command input.
+
 ## Stage 3 — JNCIS-ENT & JNCIS-SP Core Protocols (Upcoming)
 - [ ] **IPv6 Dynamic Routing**: `OSPFv3` (`protocols ospf3`), full MP-BGP `family inet6 unicast` (IPv6 neighbors & `dynamic_routes_v6` RIB/FIB installation), IPv6 IS-IS (`family inet6`), and `6PE`/`6VPE` (`family inet6-vpn` / `ipv6-tunneling`).
 - [ ] **Protocol-Independent Routing**: `routing-options aggregate` & `generate` routes, `rib-groups` cross-table leaking (`inet.0`/`inet6.0`/`<ri>.inet.0`), `instance-import`/`instance-export`, and static `resolve` / `next-table` redirection.

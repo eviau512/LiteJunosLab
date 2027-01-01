@@ -2687,19 +2687,38 @@ fn parse_policy_rule(
     }
 }
 
+fn node_has_active_icmp6(node: &ConfigNode) -> bool {
+    node.children.get("icmp6-type").is_some_and(|n| n.active)
+        || node.children.get("icmp6-code").is_some_and(|n| n.active)
+}
+
 fn parse_app_icmp_type(node: &ConfigNode, is_v6: bool) -> Option<u8> {
+    if let Some(s) = node
+        .children
+        .get("icmp6-type")
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+    {
+        return parse_icmp_type_token(s, true);
+    }
     node.children
         .get("icmp-type")
-        .or_else(|| node.children.get("icmp6-type"))
         .filter(|n| n.active)
         .and_then(first_active_key)
         .and_then(|s| parse_icmp_type_token(s, is_v6))
 }
 
 fn parse_app_icmp_code(node: &ConfigNode, is_v6: bool) -> Option<u8> {
+    if let Some(s) = node
+        .children
+        .get("icmp6-code")
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+    {
+        return parse_icmp_code_token(s, true);
+    }
     node.children
         .get("icmp-code")
-        .or_else(|| node.children.get("icmp6-code"))
         .filter(|n| n.active)
         .and_then(first_active_key)
         .and_then(|s| parse_icmp_code_token(s, is_v6))
@@ -2771,15 +2790,20 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                 if !anode.active {
                     continue;
                 }
-                let protocol = anode
+                let has_icmp6 = node_has_active_icmp6(anode);
+                let mut protocol = anode
                     .children
                     .get("protocol")
                     .filter(|n| n.active)
                     .and_then(first_active_key)
                     .cloned();
-                let is_v6 = protocol
-                    .as_deref()
-                    .is_some_and(|p| matches!(p.to_ascii_lowercase().as_str(), "icmp6" | "icmpv6" | "58"));
+                let is_v6 = has_icmp6
+                    || protocol.as_deref().is_some_and(|p| {
+                        matches!(p.to_ascii_lowercase().as_str(), "icmp6" | "icmpv6" | "58")
+                    });
+                if protocol.is_none() && has_icmp6 {
+                    protocol = Some("icmp6".to_string());
+                }
                 let destination_port = anode
                     .children
                     .get("destination-port")
@@ -2800,15 +2824,20 @@ pub fn parse_security_state(active: &ConfigNode) -> SecurityState {
                         if !tnode.active {
                             continue;
                         }
-                        let t_proto = tnode
+                        let t_has_icmp6 = node_has_active_icmp6(tnode);
+                        let mut t_proto = tnode
                             .children
                             .get("protocol")
                             .filter(|n| n.active)
                             .and_then(first_active_key)
                             .cloned();
-                        let t_v6 = t_proto.as_deref().is_some_and(|p| {
-                            matches!(p.to_ascii_lowercase().as_str(), "icmp6" | "icmpv6" | "58")
-                        });
+                        let t_v6 = t_has_icmp6
+                            || t_proto.as_deref().is_some_and(|p| {
+                                matches!(p.to_ascii_lowercase().as_str(), "icmp6" | "icmpv6" | "58")
+                            });
+                        if t_proto.is_none() && t_has_icmp6 {
+                            t_proto = Some("icmp6".to_string());
+                        }
                         terms.push(ApplicationTerm {
                             name: tname.clone(),
                             protocol: t_proto,

@@ -183,11 +183,12 @@ fn test_p0_1_and_p2_16_compound_set_splitting_and_bracket_ops() {
 
 #[test]
 fn test_p0_2_and_p2_24_platform_commit_validation_all_six_profiles() {
-    // Router rejects switching, SVI, poe, switch-options, ethernet-switching-options, stp/dot1x
+    // Router rejects switching, SVI, st0, poe, switch-options, ethernet-switching-options, stp/dot1x
     for cmd in [
         "interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode access",
         "interfaces irb unit 10 family inet address 10.0.0.1/24",
         "interfaces vlan unit 10 family inet address 10.0.0.1/24",
+        "interfaces st0 unit 0 family inet address 10.255.0.1/30",
         "vlans V1 vlan-id 10",
         "poe interface all disable",
         "switch-options interface ge-0/0/0 interface-mac-limit 5",
@@ -205,9 +206,8 @@ fn test_p0_2_and_p2_24_platform_commit_validation_all_six_profiles() {
         );
     }
 
-    // Router allows st0, security, lacp
+    // Router allows lacp (st0 is SRX-only)
     let mut r_ok = ConfigNode::new();
-    r_ok.set(&toks("interfaces st0 unit 0 family inet address 10.255.0.1/30"));
     r_ok.set(&toks("protocols lacp interface ge-0/0/0 periodic fast"));
     assert!(JunosConfigState::validate_node_for_kind(&r_ok, SwitchOsMode::Els, DeviceKind::Router).is_ok());
 
@@ -472,12 +472,13 @@ fn test_p1_8_9_10_11_12_13_help_and_execution_consistency() {
         let nh = help_keys(dev, &cfg_sess, "set routing-options static route 10.0.0.0/24 next-hop ");
         assert_eq!(
             nh.contains(&"st0.0".into()),
-            matches!(kind, DeviceKind::Router | DeviceKind::Srx),
+            kind == DeviceKind::Srx,
             "{label}: {nh:?}"
         );
 
-        // P1 #10: st0 hides ether-options, arp-resp, proxy-arp on Router & Srx
-        if matches!(kind, DeviceKind::Router | DeviceKind::Srx) {
+        // T0-07 / P1 #10: st0 is SRX-only; on SRX st0 hides ether-options, arp-resp, proxy-arp
+        assert_eq!(if_top.contains(&"st0".into()), kind == DeviceKind::Srx, "{label}: {if_top:?}");
+        if kind == DeviceKind::Srx {
             let st0_opts = help_keys(dev, &cfg_sess, "set interfaces st0 ");
             assert!(!st0_opts.contains(&"ether-options".into()), "{label}: {st0_opts:?}");
             assert!(help_keys(dev, &cfg_sess, "set interfaces st0 ether-options ").is_empty(), "{label}");

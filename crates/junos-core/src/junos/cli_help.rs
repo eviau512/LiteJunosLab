@@ -1314,6 +1314,24 @@ pub fn operational_candidates(
             if depth == 1 {
                 return vec![opt("<host|user@host>", "Remote host IP or user@host")];
             }
+            if let Some(prev) = tokens.get(depth.saturating_sub(1)) {
+                let plow = prev.to_ascii_lowercase();
+                if plow.len() >= 2 && matches_prefix(&plow, "source") {
+                    return vec![opt("<ip-address>", "Source IPv4 address for SSH connection")];
+                }
+                if plow.len() >= 2 && matches_prefix(&plow, "routing-instance") && dev.kind.is_l3_capable() {
+                    let mut v: Vec<_> = dev
+                        .routing_instances
+                        .keys()
+                        .map(|ri| opt(ri, "Routing-instance name"))
+                        .collect();
+                    v.push(opt("<instance-name>", "Routing instance for SSH connection"));
+                    return v;
+                }
+                if plow == "-l" {
+                    return vec![opt("<username>", "Remote login username")];
+                }
+            }
             let mut opts = vec![
                 opt("[Enter]", "Connect via SSH"),
                 opt("source", "Source IP address for SSH connection"),
@@ -1328,21 +1346,33 @@ pub fn operational_candidates(
             if depth == 1 {
                 return vec![opt("<host>", "Remote host IP address")];
             }
-            if depth == 2 {
-                let mut opts = vec![
-                    opt("[Enter]", "Connect via Telnet (port 23)"),
-                    opt("port", "Remote TCP port number"),
-                    opt("source", "Source IP address for Telnet connection"),
-                ];
-                if dev.kind.is_l3_capable() {
-                    opts.push(opt("routing-instance", "Routing instance for Telnet connection"));
+            if let Some(prev) = tokens.get(depth.saturating_sub(1)) {
+                let plow = prev.to_ascii_lowercase();
+                if matches_prefix(&plow, "port") {
+                    return vec![opt("<1..65535>", "TCP port number")];
                 }
-                return opts;
+                if plow.len() >= 2 && matches_prefix(&plow, "source") {
+                    return vec![opt("<ip-address>", "Source IPv4 address for Telnet connection")];
+                }
+                if plow.len() >= 2 && matches_prefix(&plow, "routing-instance") && dev.kind.is_l3_capable() {
+                    let mut v: Vec<_> = dev
+                        .routing_instances
+                        .keys()
+                        .map(|ri| opt(ri, "Routing-instance name"))
+                        .collect();
+                    v.push(opt("<instance-name>", "Routing instance for Telnet connection"));
+                    return v;
+                }
             }
-            if depth == 3 && tokens.get(2).is_some_and(|s| matches_prefix(s, "port")) {
-                return vec![opt("<1..65535>", "TCP port number")];
+            let mut opts = vec![
+                opt("[Enter]", "Connect via Telnet (port 23)"),
+                opt("port", "Remote TCP port number"),
+                opt("source", "Source IP address for Telnet connection"),
+            ];
+            if dev.kind.is_l3_capable() {
+                opts.push(opt("routing-instance", "Routing instance for Telnet connection"));
             }
-            vec![opt("[Enter]", "Connect via Telnet")]
+            opts
         }
         "configure" | "edit" => {
             if depth == 1 {
@@ -1799,16 +1829,54 @@ fn show_candidates(
         if depth == 2 {
             return ospf_opts;
         }
+        let s2 = tokens.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        let r2 = match match_subcommand(&s2, &ospf_opts) {
+            SubMatch::Exact(r) | SubMatch::Unique(r) => r,
+            SubMatch::Ambiguous(m) => return if depth == 3 { m } else { Vec::new() },
+            SubMatch::None => return Vec::new(),
+        };
+        let supports_instance = matches!(
+            r2,
+            "database"
+                | "interface"
+                | "io-statistics"
+                | "log"
+                | "neighbor"
+                | "overview"
+                | "route"
+                | "statistics"
+        );
         if depth == 3 {
-            let s2 = tokens.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            return match match_subcommand(&s2, &ospf_opts) {
-                SubMatch::Exact(_) | SubMatch::Unique(_) => {
-                    vec![opt("[Enter]", "Execute this command")]
-                }
-                SubMatch::Ambiguous(m) => m,
-                SubMatch::None => Vec::new(),
-            };
+            let mut opts = vec![opt("[Enter]", "Execute this command")];
+            if supports_instance {
+                opts.push(opt(
+                    "instance",
+                    "Show OSPF information for specific routing-instance",
+                ));
+            }
+            return opts;
         }
+        if supports_instance
+            && tokens
+                .get(3)
+                .is_some_and(|s| matches_prefix(&s.to_ascii_lowercase(), "instance"))
+        {
+            if depth == 4 {
+                let mut v = vec![
+                    opt("all", "Show OSPF information for all routing-instances"),
+                    opt("master", "Show OSPF information for master routing-instance"),
+                ];
+                for ri in dev.routing_instances.keys() {
+                    v.push(opt(ri, "Routing-instance name"));
+                }
+                v.push(opt("<instance-name>", "Routing-instance name"));
+                return v;
+            }
+            if depth == 5 {
+                return vec![opt("[Enter]", "Execute this command")];
+            }
+        }
+        return Vec::new();
     }
     if resolved_sub == "bgp" && is_l3 {
         let bgp_opts = vec![
@@ -4509,7 +4577,7 @@ fn interfaces_candidates(
                 ifs.push(opt("vlan", "Routed VLAN Interface (Legacy Non-ELS)"));
             }
         }
-        if is_l3 && matches!(dev.kind, DeviceKind::Router | DeviceKind::Srx) {
+        if dev.kind == DeviceKind::Srx {
             ifs.push(opt("st0", "Secure Tunnel interface"));
         }
         ifs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -4519,7 +4587,7 @@ fn interfaces_candidates(
     let if_name = rel[1].as_str();
     if (!is_l3 && matches!(if_name, "irb" | "vlan" | "st0"))
         || (!is_switch && matches!(if_name, "irb" | "vlan"))
-        || (if_name == "st0" && !matches!(dev.kind, DeviceKind::Router | DeviceKind::Srx))
+        || (if_name == "st0" && dev.kind != DeviceKind::Srx)
         || (is_els && if_name == "vlan")
         || (is_legacy && if_name == "irb")
     {
@@ -6926,6 +6994,8 @@ fn applications_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)
                 opt("destination-port", "Match TCP/UDP destination port"),
                 opt("icmp-code", "Match ICMP message code"),
                 opt("icmp-type", "Match ICMP message type"),
+                opt("icmp6-code", "Match ICMPv6 message code"),
+                opt("icmp6-type", "Match ICMPv6 message type"),
                 opt("inactivity-timeout", "Application-specific inactivity timeout"),
                 opt("protocol", "Match IP protocol type"),
                 opt("source-port", "Match TCP/UDP source port"),
@@ -6940,6 +7010,8 @@ fn applications_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)
                 opt("destination-port", "Match TCP/UDP destination port"),
                 opt("icmp-code", "Match ICMP message code"),
                 opt("icmp-type", "Match ICMP message type"),
+                opt("icmp6-code", "Match ICMPv6 message code"),
+                opt("icmp6-type", "Match ICMPv6 message type"),
                 opt("protocol", "Match IP protocol type"),
                 opt("source-port", "Match TCP/UDP source port"),
             ];
@@ -6956,10 +7028,81 @@ fn applications_candidates(dev: &Device, rel: &[String]) -> Vec<(String, String)
             return vec![opt("<description>", "Text description of application")];
         }
         if rel.last().is_some_and(|s| s == "icmp-type") {
-            return vec![opt("<0..255>", "ICMP message type number")];
+            return vec![
+                opt("<0..255>", "ICMP message type number"),
+                opt("destination-unreachable", "ICMP destination unreachable (3)"),
+                opt("echo-reply", "ICMP echo reply (0)"),
+                opt("echo-request", "ICMP echo request (8)"),
+                opt("parameter-problem", "ICMP parameter problem (12)"),
+                opt("redirect", "ICMP redirect (5)"),
+                opt("router-advertisement", "ICMP router advertisement (9)"),
+                opt("router-solicit", "ICMP router solicitation (10)"),
+                opt("router-solicitation", "ICMP router solicitation (10)"),
+                opt("source-quench", "ICMP source quench (4)"),
+                opt("time-exceeded", "ICMP time exceeded (11)"),
+                opt("timestamp", "ICMP timestamp request (13)"),
+                opt("timestamp-reply", "ICMP timestamp reply (14)"),
+                opt("unreachable", "ICMP destination unreachable (3)"),
+            ];
         }
         if rel.last().is_some_and(|s| s == "icmp-code") {
-            return vec![opt("<0..255>", "ICMP message code number")];
+            return vec![
+                opt("<0..255>", "ICMP message code number"),
+                opt("communication-prohibited", "Communication administratively prohibited (13)"),
+                opt("fragmentation-needed", "Fragmentation needed and DF set (4)"),
+                opt("host-prohibited", "Destination host administratively prohibited (10)"),
+                opt("host-unreachable", "Host unreachable (1)"),
+                opt("network-prohibited", "Destination network administratively prohibited (9)"),
+                opt("network-unreachable", "Network unreachable (0)"),
+                opt("port-unreachable", "Port unreachable (3)"),
+                opt("protocol-unreachable", "Protocol unreachable (2)"),
+                opt("ttl-eq-zero-during-reassembly", "TTL equal to zero during reassembly (1)"),
+                opt("ttl-eq-zero-during-transit", "TTL equal to zero during transit (0)"),
+            ];
+        }
+        if rel.last().is_some_and(|s| s == "icmp6-type") {
+            return vec![
+                opt("<0..255>", "ICMPv6 message type number"),
+                opt("destination-unreachable", "ICMPv6 destination unreachable (1)"),
+                opt("echo-reply", "ICMPv6 echo reply (129)"),
+                opt("echo-request", "ICMPv6 echo request (128)"),
+                opt("membership-query", "ICMPv6 multicast listener query (130)"),
+                opt("membership-report", "ICMPv6 multicast listener report (131)"),
+                opt("membership-termination", "ICMPv6 multicast listener done (132)"),
+                opt("neighbor-advertisement", "ICMPv6 neighbor advertisement (136)"),
+                opt("neighbor-solicit", "ICMPv6 neighbor solicitation (135)"),
+                opt("neighbor-solicitation", "ICMPv6 neighbor solicitation (135)"),
+                opt("packet-too-big", "ICMPv6 packet too big (2)"),
+                opt("parameter-problem", "ICMPv6 parameter problem (4)"),
+                opt("redirect", "ICMPv6 redirect (137)"),
+                opt("router-advertisement", "ICMPv6 router advertisement (134)"),
+                opt("router-solicit", "ICMPv6 router solicitation (133)"),
+                opt("router-solicitation", "ICMPv6 router solicitation (133)"),
+                opt("time-exceeded", "ICMPv6 time exceeded (3)"),
+                opt("unreachable", "ICMPv6 destination unreachable (1)"),
+            ];
+        }
+        if rel.last().is_some_and(|s| s == "icmp6-code") {
+            return vec![
+                opt("<0..255>", "ICMPv6 message code number"),
+                opt("address-unreachable", "Address unreachable (3)"),
+                opt("admin-prohibited", "Communication administratively prohibited (1)"),
+                opt("beyond-scope", "Beyond scope of source address (2)"),
+                opt("beyond-scope-of-source-address", "Beyond scope of source address (2)"),
+                opt("communication-prohibited", "Communication administratively prohibited (1)"),
+                opt("erroneous-header-field", "Erroneous header field encountered (0)"),
+                opt("fragment-reassembly-time-exceeded", "Fragment reassembly time exceeded (1)"),
+                opt("hop-limit-exceeded", "Hop limit exceeded in transit (0)"),
+                opt("no-route", "No route to destination (0)"),
+                opt("no-route-to-destination", "No route to destination (0)"),
+                opt("port-unreachable", "Port unreachable (4)"),
+                opt("reject-route-to-destination", "Reject route to destination (6)"),
+                opt("source-address-failed-policy", "Source address failed ingress/egress policy (5)"),
+                opt("ttl-eq-zero-during-reassembly", "Fragment reassembly time exceeded (1)"),
+                opt("ttl-eq-zero-during-transit", "Hop limit exceeded in transit (0)"),
+                opt("unrecognized-ipv6-option", "Unrecognized IPv6 option encountered (2)"),
+                opt("unrecognized-next-header", "Unrecognized next header type encountered (1)"),
+            ];
         }
         if rel.last().is_some_and(|s| s == "inactivity-timeout") {
             return vec![opt("<4..86400>", "Inactivity timeout in seconds")];
@@ -8614,9 +8757,7 @@ fn routing_options_candidates(dev: &Device, rel: &[String], is_l3: bool) -> Vec<
                         v.push(opt(k, "Next-hop tunnel interface"));
                     }
                 }
-                if !dev.interfaces.contains_key("st0.0")
-                    && matches!(dev.kind, DeviceKind::Router | DeviceKind::Srx)
-                {
+                if !dev.interfaces.contains_key("st0.0") && dev.kind == DeviceKind::Srx {
                     v.push(opt("st0.0", "Secure tunnel interface next-hop"));
                 }
                 v

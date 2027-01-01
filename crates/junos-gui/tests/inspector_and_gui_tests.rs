@@ -6,23 +6,28 @@ use std::time::{Duration, Instant};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use junos_core::labs::{all_labs, build_lab, verify_lab};
 use junos_core::{
-    execute_cli_line, recompute_control_plane, CliSession, DeviceId, DeviceKind, DnsOp, DnsPacket,
-    EspHeader, EthernetFrame, HostState, IcmpPacket, Ipv4Cidr, Ipv4Packet, Ipv6Packet, L2Payload,
-    L3Payload, MacAddr, PacketTraceRecord, SimEngine, SimMode, SwitchOsMode, Topology,
+    execute_cli_line, recompute_control_plane, CliSession, DeviceId, DeviceKind, DhcpOp,
+    DhcpPacket, DnsOp, DnsPacket, EmbeddedFlowV4, EmbeddedFlowV6, EspHeader, EthernetFrame,
+    HostState, IcmpPacket, InFlightPacket, Ipv4Cidr, Ipv4Packet, Ipv6Cidr, Ipv6Packet, L2Payload,
+    L3Payload, MacAddr, PacketTraceRecord, ServiceProto, SimEngine, SimMode, SwitchOsMode,
+    Topology,
 };
 use junos_gui::app_state::{sim_auto_step_interval, LabApp, PendingDiscardAction};
 use junos_gui::canvas::{
     compute_envelope_rect, draw_canvas, format_envelope_badge, format_envelope_endpoints,
-    hit_test_envelope, EnvelopeVisual,
+    hit_test_envelope, is_envelope_focused, resolve_trace_id_for_inflight, EnvelopeVisual,
 };
 use junos_gui::theme::apply_theme;
 use junos_gui::windows::cli_window::{show_cli_window, CliWindowState};
 use junos_gui::windows::inspector::{
-    build_osi_layer_comparison, draw_packet_inspector_panel, encode_ethernet_frame_bytes,
-    export_traces_to_pcap, filter_trace_records, format_frame_details_lines,
-    format_trace_summary_for_clipboard, navigate_trace_selection, OsiLayerRow, TraceFilterState,
+    build_osi_layer_comparison, build_osi_layer_comparison_for_output_with_device,
+    draw_packet_inspector_panel, encode_ethernet_frame_bytes, export_traces_to_pcap,
+    filter_trace_records, format_frame_details_lines, format_trace_summary_for_clipboard,
+    format_trace_summary_for_clipboard_for_output, navigate_trace_selection, OsiLayerRow,
+    TraceFilterState,
 };
 use junos_gui::windows::lab_browser::show_lab_browser_window;
+use junos_gui::windows::pc::{show_pc_window, PcApp, PcWindowState};
 use junos_gui::windows::properties::{compute_srx_security_summary, draw_properties_panel};
 
 fn find_dev(topo: &Topology, name: &str) -> DeviceId {
@@ -1905,4 +1910,1207 @@ fn r3_audit_pcap_dns_rr_icmp_code_dscp_df_and_outer_esp_masking() {
         let dec_rows = build_osi_layer_comparison(&dec_rec);
         assert!(layer_row(&dec_rows, "Layer 3").inbound.contains("Echo Request"));
     }
+}
+
+// ============================================================================
+// Sprint 4.0 Track 0 Regression Tests (T0-08 .. T0-12)
+// ============================================================================
+
+fn verify_rfc1071(data: &[u8]) -> bool {
+    let mut sum: u32 = 0;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    }
+    if let Some(&rem) = chunks.remainder().first() {
+        sum += u32::from(u16::from_be_bytes([rem, 0]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    (sum as u16) == 0xffff
+}
+
+fn verify_v4_pseudo_l4_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> bool {
+    let mut buf = Vec::with_capacity(12 + l4.len());
+    buf.extend_from_slice(&src.octets());
+    buf.extend_from_slice(&dst.octets());
+    buf.push(0);
+    buf.push(proto);
+    buf.extend_from_slice(&(l4.len() as u16).to_be_bytes());
+    buf.extend_from_slice(l4);
+    verify_rfc1071(&buf)
+}
+
+fn verify_v6_pseudo_l4_checksum(src: Ipv6Addr, dst: Ipv6Addr, next_hdr: u8, l4: &[u8]) -> bool {
+    let mut buf = Vec::with_capacity(40 + l4.len());
+    buf.extend_from_slice(&src.octets());
+    buf.extend_from_slice(&dst.octets());
+    buf.extend_from_slice(&(l4.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&[0, 0, 0, next_hdr]);
+    buf.extend_from_slice(l4);
+    verify_rfc1071(&buf)
+}
+
+#[test]
+fn t0_08_pcap_wire_format_fixes_and_rfc1071_l4_checksums() {
+    let mac_a = MacAddr([0x02, 0x00, 0x00, 0x00, 0x01, 0x01]);
+    let mac_b = MacAddr([0x02, 0x00, 0x00, 0x00, 0x01, 0x02]);
+
+    // 1. ESP check: decrypted `st0.0` plaintext frame (protocol != 50, frame.esp = Some(...))
+    //    must encode as its real inner L3/L4 protocol & inner IPs, NOT outer ESP!
+    {
+        let inner_src = Ipv4Addr::new(10, 100, 1, 10);
+        let inner_dst = Ipv4Addr::new(10, 200, 1, 10);
+        let mut st0_plain = EthernetFrame::new(
+            401,
+            mac_a,
+            mac_b,
+            None,
+            0x0800,
+            L2Payload::Ipv4(Ipv4Packet::new(
+                inner_src,
+                inner_dst,
+                63,
+                1,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x1122, seq: 3 }),
+            )),
+        );
+        st0_plain.esp = Some(EspHeader {
+            spi: 0xdead_beef,
+            seq: 9,
+            outer_src: Some(Ipv4Addr::new(203, 0, 113, 1)),
+            outer_dst: Some(Ipv4Addr::new(198, 51, 100, 2)),
+            encryption: "aes-256-cbc".into(),
+            authentication: "hmac-sha-256-128".into(),
+        });
+        let wire = encode_ethernet_frame_bytes(&st0_plain);
+        let ip = &wire[14..34];
+        assert!(verify_ipv4_header_checksum(ip));
+        assert_eq!(ip[9], 1, "decrypted st0.0 frame must remain ICMP (proto=1), not ESP (50)");
+        assert_eq!(&ip[12..16], &inner_src.octets(), "must keep inner src IP");
+        assert_eq!(&ip[16..20], &inner_dst.octets(), "must keep inner dst IP");
+        let icmp = &wire[34..];
+        assert_eq!(icmp[0], 8); // Echo Request
+        assert!(verify_rfc1071(icmp), "decrypted st0.0 ICMPv4 checksum invalid");
+
+        // Decrypted IPv6 frame with residual `frame.esp = Some(...)` stays ICMPv6 (nh=58)
+        let v6_src: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+        let v6_dst: Ipv6Addr = "2001:db8:2::10".parse().unwrap();
+        let mut st0_v6 = EthernetFrame::new(
+            402,
+            mac_a,
+            mac_b,
+            None,
+            0x86dd,
+            L2Payload::Ipv6(Ipv6Packet::new(
+                v6_src,
+                v6_dst,
+                63,
+                58,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: 7, seq: 1 }),
+            )),
+        );
+        st0_v6.esp = st0_plain.esp.clone();
+        let wire6 = encode_ethernet_frame_bytes(&st0_v6);
+        assert_eq!(wire6[14 + 6], 58, "decrypted IPv6 must stay NextHdr=58");
+        assert!(
+            verify_v6_pseudo_l4_checksum(v6_src, v6_dst, 58, &wire6[14 + 40..]),
+            "decrypted IPv6 ICMPv6 checksum invalid"
+        );
+
+        // Outer ESP (`protocol == 50`) still encodes outer tunnel IPs & SPI
+        let mut outer_esp = st0_plain.clone();
+        if let L2Payload::Ipv4(ref mut ip4) = outer_esp.payload {
+            ip4.protocol = 50;
+        }
+        let wire_esp = encode_ethernet_frame_bytes(&outer_esp);
+        assert!(verify_ipv4_header_checksum(&wire_esp[14..34]));
+        assert_eq!(wire_esp[14 + 9], 50);
+        assert_eq!(&wire_esp[14 + 12..14 + 16], &[203, 0, 113, 1]);
+        assert_eq!(&wire_esp[14 + 16..14 + 20], &[198, 51, 100, 2]);
+        assert_eq!(u32::from_be_bytes(wire_esp[34..38].try_into().unwrap()), 0xdead_beef);
+    }
+
+    // 2. ICMPv6 embedded header (40B IPv6 + 8B L4/ICMPv6 instead of b"LJLV6PNG")
+    {
+        let r_src: Ipv6Addr = "2001:db8:10::1".parse().unwrap();
+        let h_dst: Ipv6Addr = "2001:db8:10::10".parse().unwrap();
+        let orig_dst: Ipv6Addr = "2001:db8:20::20".parse().unwrap();
+        let mut err6 = EthernetFrame::new(
+            403,
+            mac_a,
+            mac_b,
+            None,
+            0x86dd,
+            L2Payload::Ipv6(Ipv6Packet::new(
+                r_src,
+                h_dst,
+                64,
+                58,
+                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+            )),
+        );
+        err6.icmp_embedded_v6 = Some(EmbeddedFlowV6 {
+            orig_src: h_dst,
+            orig_dst,
+            orig_proto: 58,
+            orig_src_port: 0x3344,
+            orig_dst_port: 0x0009,
+        });
+        let wire = encode_ethernet_frame_bytes(&err6);
+        let icmp6 = &wire[14 + 40..];
+        assert_eq!(icmp6[0], 3); // Time Exceeded
+        assert_eq!(icmp6.len(), 8 + 40 + 8, "ICMPv6 error must embed 40B IPv6 + 8B L4");
+        assert!(verify_v6_pseudo_l4_checksum(r_src, h_dst, 58, icmp6));
+        let inner_ip6 = &icmp6[8..48];
+        assert_eq!(inner_ip6[0] >> 4, 6);
+        assert_eq!(inner_ip6[6], 58);
+        assert_eq!(&inner_ip6[8..24], &h_dst.octets());
+        assert_eq!(&inner_ip6[24..40], &orig_dst.octets());
+        let inner_l4 = &icmp6[48..56];
+        assert_eq!(inner_l4[0], 128);
+        assert_eq!(u16::from_be_bytes([inner_l4[4], inner_l4[5]]), 0x3344);
+        assert_eq!(u16::from_be_bytes([inner_l4[6], inner_l4[7]]), 0x0009);
+
+        // ICMPv6 error with `icmp_embedded_v6 == None` still writes valid 40B IPv6 + 8B payload
+        err6.icmp_embedded_v6 = None;
+        let wire_min = encode_ethernet_frame_bytes(&err6);
+        let icmp6_min = &wire_min[14 + 40..];
+        assert_eq!(icmp6_min.len(), 8 + 40 + 8);
+        assert_ne!(&icmp6_min[8..16], b"LJLV6PNG");
+        assert!(verify_v6_pseudo_l4_checksum(r_src, h_dst, 58, icmp6_min));
+    }
+
+    // 3. ICMPv4 embedded offset: orig_proto==1 writes ICMP ID at offset 4..6 (not 0..2);
+    //    when icmp_embedded_v4 is None on error type, writes valid 20B IPv4 + 8B payload.
+    {
+        let r_src = Ipv4Addr::new(10, 0, 12, 1);
+        let h_dst = Ipv4Addr::new(10, 1, 0, 10);
+        let mut err4 = EthernetFrame::new(
+            404,
+            mac_a,
+            mac_b,
+            None,
+            0x0800,
+            L2Payload::Ipv4(Ipv4Packet::new(
+                r_src,
+                h_dst,
+                64,
+                1,
+                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+            )),
+        );
+        err4.icmp_embedded_v4 = Some(EmbeddedFlowV4 {
+            orig_src: h_dst,
+            orig_dst: Ipv4Addr::new(10, 3, 0, 20),
+            orig_proto: 1,
+            orig_src_port: 0x5566,
+            orig_dst_port: 0x0004,
+        });
+        let wire = encode_ethernet_frame_bytes(&err4);
+        assert!(verify_ipv4_header_checksum(&wire[14..34]));
+        let icmp4 = &wire[34..];
+        assert_eq!(icmp4[0], 11); // Time Exceeded
+        assert!(verify_rfc1071(icmp4), "outer ICMPv4 checksum invalid");
+        let inner_ip = &icmp4[8..28];
+        assert!(verify_ipv4_header_checksum(inner_ip), "inner IPv4 checksum invalid");
+        assert_eq!(inner_ip[9], 1);
+        let inner_icmp = &icmp4[28..36];
+        assert_eq!(inner_icmp[0], 8, "inner ICMP Type must be 8 at offset 0");
+        assert_eq!(inner_icmp[1], 0, "inner ICMP Code must be 0 at offset 1");
+        assert_eq!(
+            u16::from_be_bytes([inner_icmp[4], inner_icmp[5]]),
+            0x5566,
+            "inner ICMP ID must be at offset 4..6 (not 0..2)"
+        );
+        assert_eq!(u16::from_be_bytes([inner_icmp[6], inner_icmp[7]]), 0x0004);
+        assert!(verify_rfc1071(inner_icmp), "inner ICMPv4 checksum invalid");
+
+        // Error type with `icmp_embedded_v4 == None` writes valid 20B IPv4 + 8B payload (not LJLPING!)
+        err4.icmp_embedded_v4 = None;
+        let wire_none = encode_ethernet_frame_bytes(&err4);
+        let icmp4_none = &wire_none[34..];
+        assert_eq!(icmp4_none.len(), 8 + 20 + 8);
+        assert_ne!(&icmp4_none[8..16], b"LJLPING!");
+        assert!(verify_ipv4_header_checksum(&icmp4_none[8..28]));
+        assert!(verify_rfc1071(icmp4_none));
+    }
+
+    // 4. BPDU 802.3 length is strictly 0x0027 (3B LLC + 36B RSTP BPDU) regardless of frame.ethertype
+    {
+        let bpdu = EthernetFrame::new(
+            405,
+            mac_a,
+            MacAddr([0x01, 0x80, 0xc2, 0x00, 0x00, 0x00]),
+            None,
+            0x0800, // Even if a caller passes >= 0x0600, wire length must still be 0x0027!
+            L2Payload::Bpdu {
+                root_id: "32768.024a.0000.0001".into(),
+                root_cost: 20000,
+                bridge_id: "32768.024a.0000.0002".into(),
+                port_id: 0x8001,
+            },
+        );
+        let wire = encode_ethernet_frame_bytes(&bpdu);
+        assert_eq!(u16::from_be_bytes([wire[12], wire[13]]), 0x0027);
+        assert_eq!(wire.len() - 14, 0x0027);
+        assert_eq!(&wire[14..17], &[0x42, 0x42, 0x03]); // LLC
+        assert_eq!(wire.len() - 17, 36); // 36-byte RSTP BPDU
+    }
+
+    // 5. EAPoL RFC 3748 Type/Length + NDP RA Prefix Option (Type 3) + DHCP Options 1/3/6/54
+    {
+        let eap_resp = EthernetFrame::new(
+            406,
+            mac_a,
+            MacAddr([0x01, 0x80, 0xc2, 0x00, 0x00, 0x03]),
+            None,
+            0x888e,
+            L2Payload::Eapol {
+                username: "alice".into(),
+                password: "secret".into(),
+                success: None,
+            },
+        );
+        let w_resp = encode_ethernet_frame_bytes(&eap_resp);
+        assert_eq!(u16::from_be_bytes([w_resp[12], w_resp[13]]), 0x888e);
+        assert_eq!(w_resp[14], 2); // EAPOL v2
+        assert_eq!(w_resp[15], 0); // EAP-Packet
+        assert_eq!(u16::from_be_bytes([w_resp[16], w_resp[17]]), 10); // 4 + 1(Type) + 5("alice")
+        assert_eq!(w_resp[18], 2); // EAP Response
+        assert_eq!(u16::from_be_bytes([w_resp[20], w_resp[21]]), 10);
+        assert_eq!(w_resp[22], 1, "EAP Response must include Type=1 (Identity)");
+        assert_eq!(&w_resp[23..], b"alice");
+
+        for (ok, expected_code) in [(true, 3u8), (false, 4u8)] {
+            let eap_done = EthernetFrame::new(
+                407,
+                mac_b,
+                mac_a,
+                None,
+                0x888e,
+                L2Payload::Eapol {
+                    username: "alice".into(),
+                    password: String::new(),
+                    success: Some(ok),
+                },
+            );
+            let w_done = encode_ethernet_frame_bytes(&eap_done);
+            assert_eq!(u16::from_be_bytes([w_done[16], w_done[17]]), 4);
+            assert_eq!(w_done[18], expected_code);
+            assert_eq!(u16::from_be_bytes([w_done[20], w_done[21]]), 4);
+            assert_eq!(w_done.len(), 14 + 4 + 4, "EAP Success/Failure must have zero payload");
+        }
+
+        // NDP RA with Prefix Information Option (Type 3)
+        let ra_src: Ipv6Addr = "fe80::1".parse().unwrap();
+        let ra_dst: Ipv6Addr = "ff02::1".parse().unwrap();
+        let ra_pfx: Ipv6Cidr = "2001:db8:42::/64".parse().unwrap();
+        let ra_frame = EthernetFrame::new(
+            408,
+            mac_a,
+            mac_b,
+            None,
+            0x86dd,
+            L2Payload::Ipv6(Ipv6Packet::new(
+                ra_src,
+                ra_dst,
+                255,
+                58,
+                L3Payload::Ndp {
+                    is_ra: true,
+                    is_rs: false,
+                    is_ns: false,
+                    is_na: false,
+                    target: ra_src,
+                    prefix: Some(ra_pfx),
+                    mac: Some(mac_a),
+                },
+            )),
+        );
+        let w_ra = encode_ethernet_frame_bytes(&ra_frame);
+        let icmp6_ra = &w_ra[14 + 40..];
+        assert_eq!(icmp6_ra[0], 134); // RA
+        assert!(verify_v6_pseudo_l4_checksum(ra_src, ra_dst, 58, icmp6_ra));
+        // Header (16B) + SLLAO (8B) = offset 24 -> Prefix Information Option (32B)
+        let pio = &icmp6_ra[24..];
+        assert_eq!(pio.len(), 32);
+        assert_eq!(pio[0], 3, "Option Type must be 3 (Prefix Information)");
+        assert_eq!(pio[1], 4, "Option Length must be 4 (32 bytes)");
+        assert_eq!(pio[2], 64, "Prefix Length must be 64");
+        assert_eq!(&pio[16..32], &ra_pfx.addr.octets());
+
+        // DHCP Offer with Options 1, 3, 6, 54
+        let dhcp_src = Ipv4Addr::new(192, 168, 50, 1);
+        let dhcp_dst = Ipv4Addr::new(192, 168, 50, 100);
+        let dhcp_frame = EthernetFrame::new(
+            409,
+            mac_a,
+            mac_b,
+            None,
+            0x0800,
+            L2Payload::Ipv4(Ipv4Packet::new(
+                dhcp_src,
+                dhcp_dst,
+                64,
+                17,
+                L3Payload::Dhcp(DhcpPacket {
+                    op: DhcpOp::Offer,
+                    client_mac: mac_b,
+                    offered_ip: Some(dhcp_dst),
+                    prefix_len: 24,
+                    gateway: Some(dhcp_src),
+                    dns: Some(Ipv4Addr::new(8, 8, 8, 8)),
+                    server_ip: Some(dhcp_src),
+                }),
+            )),
+        );
+        let w_dhcp = encode_ethernet_frame_bytes(&dhcp_frame);
+        assert!(verify_ipv4_header_checksum(&w_dhcp[14..34]));
+        let udp = &w_dhcp[34..];
+        assert!(verify_v4_pseudo_l4_checksum(dhcp_src, dhcp_dst, 17, udp));
+        let opts = &udp[8 + 240..];
+        assert!(opts.windows(3).any(|w| w == [53, 1, 2]), "missing DHCP Opt53");
+        assert!(
+            opts.windows(6).any(|w| w == [1, 4, 255, 255, 255, 0]),
+            "missing DHCP Opt1 subnet mask"
+        );
+        assert!(
+            opts.windows(6).any(|w| w == [3, 4, 192, 168, 50, 1]),
+            "missing DHCP Opt3 router"
+        );
+        assert!(
+            opts.windows(6).any(|w| w == [6, 4, 8, 8, 8, 8]),
+            "missing DHCP Opt6 DNS"
+        );
+        assert!(
+            opts.windows(6).any(|w| w == [54, 4, 192, 168, 50, 1]),
+            "missing DHCP Opt54 server"
+        );
+        assert_eq!(*opts.last().unwrap(), 255);
+    }
+
+    // 6. Full RFC 1071 L4 checksum verification across IPv4/IPv6 TCP, UDP, ICMPv4, ICMPv6
+    {
+        let s4 = Ipv4Addr::new(10, 1, 2, 3);
+        let d4 = Ipv4Addr::new(10, 4, 5, 6);
+        let s6: Ipv6Addr = "2001:db8:a::1".parse().unwrap();
+        let d6: Ipv6Addr = "2001:db8:b::2".parse().unwrap();
+
+        let tcp4 = EthernetFrame::new(
+            410,
+            mac_a,
+            mac_b,
+            None,
+            0x0800,
+            L2Payload::Ipv4(Ipv4Packet::new(
+                s4,
+                d4,
+                64,
+                6,
+                L3Payload::HttpProbe {
+                    src_port: 50001,
+                    dst_port: 80,
+                    is_reply: false,
+                    path: "/index.html".into(),
+                    status_code: 0,
+                },
+            )),
+        );
+        let w_tcp4 = encode_ethernet_frame_bytes(&tcp4);
+        assert!(verify_ipv4_header_checksum(&w_tcp4[14..34]));
+        assert!(verify_v4_pseudo_l4_checksum(s4, d4, 6, &w_tcp4[34..]));
+
+        let udp4 = EthernetFrame::new(
+            411,
+            mac_a,
+            mac_b,
+            None,
+            0x0800,
+            L2Payload::Ipv4(Ipv4Packet::new(
+                s4,
+                d4,
+                64,
+                17,
+                L3Payload::ServiceProbe {
+                    proto: ServiceProto::Udp,
+                    src_port: 40000,
+                    dst_port: 514,
+                    is_reply: false,
+                    detail: "syslog-msg".into(),
+                    ok: true,
+                },
+            )),
+        );
+        let w_udp4 = encode_ethernet_frame_bytes(&udp4);
+        assert!(verify_ipv4_header_checksum(&w_udp4[14..34]));
+        assert!(verify_v4_pseudo_l4_checksum(s4, d4, 17, &w_udp4[34..]));
+
+        let tcp6 = EthernetFrame::new(
+            412,
+            mac_a,
+            mac_b,
+            None,
+            0x86dd,
+            L2Payload::Ipv6(Ipv6Packet::new(
+                s6,
+                d6,
+                64,
+                6,
+                L3Payload::HttpProbe {
+                    src_port: 50002,
+                    dst_port: 443,
+                    is_reply: true,
+                    path: "/api".into(),
+                    status_code: 200,
+                },
+            )),
+        );
+        let w_tcp6 = encode_ethernet_frame_bytes(&tcp6);
+        assert!(verify_v6_pseudo_l4_checksum(s6, d6, 6, &w_tcp6[14 + 40..]));
+
+        let udp6 = EthernetFrame::new(
+            413,
+            mac_a,
+            mac_b,
+            None,
+            0x86dd,
+            L2Payload::Ipv6(Ipv6Packet::new(
+                s6,
+                d6,
+                64,
+                17,
+                L3Payload::ServiceProbe {
+                    proto: ServiceProto::Udp,
+                    src_port: 41000,
+                    dst_port: 161,
+                    is_reply: false,
+                    detail: "snmp-get".into(),
+                    ok: true,
+                },
+            )),
+        );
+        let w_udp6 = encode_ethernet_frame_bytes(&udp6);
+        assert!(verify_v6_pseudo_l4_checksum(s6, d6, 17, &w_udp6[14 + 40..]));
+    }
+}
+
+#[test]
+fn t0_09_inspector_osi_diff_no_false_nat_lag_member_dscp_df_and_copy_trace() {
+    let mac_a = MacAddr([0x02, 0x00, 0x00, 0x00, 0x02, 0x01]);
+    let mac_b = MacAddr([0x02, 0x00, 0x00, 0x00, 0x02, 0x02]);
+
+    // 1. Real Ping reply (PC2 replying to PC1) -> Local Reply, ZERO SNAT/DNAT/PAT
+    {
+        let (mut topo, pc1, _, _, pc2) = build_vlan_trunk_topology();
+        let mut eng = SimEngine::new();
+        eng.mode = SimMode::Simulation;
+        eng.start_quick_ping_pdu(&mut topo, pc1, pc2).unwrap();
+        step_sim_to_completion(&mut eng, &mut topo, 32);
+
+        let reply_rec = eng
+            .trace_log
+            .iter()
+            .find(|r| {
+                matches!(
+                    &r.inbound_frame.payload,
+                    L2Payload::Ipv4(ip) if matches!(ip.payload, L3Payload::Icmp(IcmpPacket::EchoRequest { .. }))
+                ) && r.outputs.iter().any(|(_, f)| {
+                    matches!(
+                        &f.payload,
+                        L2Payload::Ipv4(ip) if matches!(ip.payload, L3Payload::Icmp(IcmpPacket::EchoReply { .. }))
+                    )
+                })
+            })
+            .expect("must capture PC2 Ping Echo Request -> Echo Reply trace");
+
+        let rows = build_osi_layer_comparison(reply_rec);
+        let l3 = layer_row(&rows, "Layer 3");
+        let l4 = layer_row(&rows, "Layer 4");
+        let l3_note = l3.change_note.as_deref().unwrap_or("");
+        let l4_note = l4.change_note.as_deref().unwrap_or("");
+        assert!(l3_note.contains("Local Reply"), "Ping reply L3 note: {l3_note}");
+        assert!(
+            !l3_note.contains("SNAT") && !l3_note.contains("DNAT"),
+            "Ping reply falsely tagged NAT: {l3_note}"
+        );
+        assert!(
+            !l4_note.contains("PAT") && !l4_note.contains("DNAT"),
+            "Ping reply L4 falsely tagged PAT/DNAT: {l4_note}"
+        );
+    }
+
+    // 2. Real HTTP reply (Web-DMZ replying to HTTP GET) -> Local Reply, ZERO SNAT/DNAT/PAT
+    {
+        let mut topo = build_lab("jncia-sec-srx-zones-nat").unwrap();
+        recompute_control_plane(&mut topo);
+        let pc_untrust = find_dev(&topo, "PC-Untrust");
+        let mut eng = SimEngine::new();
+        eng.mode = SimMode::Simulation;
+        let _ = eng.probe_http(&mut topo, pc_untrust, Ipv4Addr::new(203, 0, 113, 80), 80, "/");
+        step_sim_to_completion(&mut eng, &mut topo, 32);
+
+        let http_reply_rec = eng
+            .trace_log
+            .iter()
+            .find(|r| {
+                r.device_name == "Web-DMZ"
+                    && matches!(
+                        &r.inbound_frame.payload,
+                        L2Payload::Ipv4(ip) if matches!(ip.payload, L3Payload::HttpProbe { is_reply: false, .. })
+                    )
+                    && r.outputs.iter().any(|(_, f)| {
+                        matches!(
+                            &f.payload,
+                            L2Payload::Ipv4(ip) if matches!(ip.payload, L3Payload::HttpProbe { is_reply: true, .. })
+                        )
+                    })
+            })
+            .expect("must capture Web-DMZ HTTP GET -> 200 OK trace");
+
+        let rows = build_osi_layer_comparison(http_reply_rec);
+        let l3_note = layer_row(&rows, "Layer 3").change_note.as_deref().unwrap_or("");
+        let l4_note = layer_row(&rows, "Layer 4").change_note.as_deref().unwrap_or("");
+        assert!(l3_note.contains("Local Reply"), "HTTP reply L3 note: {l3_note}");
+        assert!(!l3_note.contains("SNAT") && !l3_note.contains("DNAT"), "{l3_note}");
+        assert!(l4_note.contains("Local Reply"), "HTTP reply L4 note: {l4_note}");
+        assert!(!l4_note.contains("PAT") && !l4_note.contains("DNAT"), "{l4_note}");
+    }
+
+    // 3. Real IPsec ESP encap -> `IPsec ESP Encap`, ZERO SNAT/DNAT/PAT, ZERO false `LAG Member` from "aes-256-cbc"
+    {
+        let mut topo = build_lab("jncis-sec-ipsec-vpn").unwrap();
+        recompute_control_plane(&mut topo);
+        let pc_hq = find_dev(&topo, "PC-HQ");
+        let mut eng = SimEngine::new();
+        eng.mode = SimMode::Simulation;
+        let _ = eng.run_ping(&mut topo, pc_hq, Ipv4Addr::new(10, 200, 1, 10), 1);
+        step_sim_to_completion(&mut eng, &mut topo, 32);
+
+        let esp_encap_rec = eng
+            .trace_log
+            .iter()
+            .find(|r| {
+                matches!(&r.inbound_frame.payload, L2Payload::Ipv4(ip) if ip.protocol != 50)
+                    && r.outputs
+                        .iter()
+                        .any(|(_, f)| matches!(&f.payload, L2Payload::Ipv4(ip) if ip.protocol == 50))
+            })
+            .expect("must capture SRX ESP encapsulation trace");
+
+        let dev = topo.devices.get(&esp_encap_rec.device_id);
+        let rows = build_osi_layer_comparison_for_output_with_device(esp_encap_rec, 0, dev);
+        let l1 = layer_row(&rows, "Layer 1");
+        let l3 = layer_row(&rows, "Layer 3");
+        let l4 = layer_row(&rows, "Layer 4");
+        assert!(
+            !l1.inbound.contains("LAG Member") && !l1.outbound.contains("LAG Member"),
+            "aes-256-cbc must NOT trigger false LAG Member: in='{}' out='{}'",
+            l1.inbound,
+            l1.outbound
+        );
+        let l3_note = l3.change_note.as_deref().unwrap_or("");
+        assert!(l3_note.contains("IPsec ESP Encap"), "ESP L3 note: {l3_note}");
+        assert!(!l3_note.contains("SNAT") && !l3_note.contains("DNAT"), "{l3_note}");
+        let l4_note = l4.change_note.as_deref().unwrap_or("");
+        assert!(!l4_note.contains("PAT") && !l4_note.contains("DNAT"), "{l4_note}");
+    }
+
+    // 4. Real ICMP Error (Time Exceeded) -> `ICMP Error`, ZERO SNAT/DNAT/PAT
+    {
+        let mut topo = build_lab("jncis-ospf").unwrap();
+        recompute_control_plane(&mut topo);
+        let pc1 = find_dev(&topo, "PC1");
+        let mut eng = SimEngine::new();
+        eng.mode = SimMode::Simulation;
+        let _ = eng.run_ping_with_ttl(&mut topo, pc1, Ipv4Addr::new(10, 3, 0, 20), 1, 1);
+        step_sim_to_completion(&mut eng, &mut topo, 32);
+
+        let err_gen = eng
+            .trace_log
+            .iter()
+            .find(|r| {
+                matches!(
+                    &r.inbound_frame.payload,
+                    L2Payload::Ipv4(ip) if matches!(ip.payload, L3Payload::Icmp(IcmpPacket::EchoRequest { .. }))
+                ) && r.outputs.iter().any(|(_, f)| {
+                    matches!(
+                        &f.payload,
+                        L2Payload::Ipv4(ip) if matches!(ip.payload, L3Payload::Icmp(IcmpPacket::TimeExceeded))
+                    )
+                })
+            })
+            .expect("must capture router generating ICMP Time Exceeded");
+
+        let rows = build_osi_layer_comparison(err_gen);
+        let l3_note = layer_row(&rows, "Layer 3").change_note.as_deref().unwrap_or("");
+        let l4_note = layer_row(&rows, "Layer 4").change_note.as_deref().unwrap_or("");
+        assert!(l3_note.contains("ICMP Error"), "ICMP error L3 note: {l3_note}");
+        assert!(!l3_note.contains("SNAT") && !l3_note.contains("DNAT"), "{l3_note}");
+        assert!(!l4_note.contains("PAT") && !l4_note.contains("DNAT"), "{l4_note}");
+    }
+
+    // 5. Independent ingress/egress LAG Member lookup, DSCP/DF rendering, & Copy Trace output_idx
+    {
+        let mut topo = Topology::new();
+        let sw = topo.add_device(DeviceKind::L2Switch, [100.0, 100.0]);
+        topo.devices
+            .get_mut(&sw)
+            .unwrap()
+            .lag_members
+            .insert("ge-0/0/1".into(), "ae0".into());
+
+        let mut f_in = EthernetFrame::new(
+            501,
+            mac_a,
+            mac_b,
+            None,
+            0x0800,
+            L2Payload::Ipv4(Ipv4Packet::new(
+                Ipv4Addr::new(10, 0, 1, 10),
+                Ipv4Addr::new(10, 0, 2, 20),
+                64,
+                1,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: 1, seq: 1 }),
+            )),
+        );
+        f_in.dscp = 46;
+        f_in.df = true;
+
+        let mut f_out2 = f_in.clone();
+        f_out2.id = 502;
+        let rec = PacketTraceRecord {
+            id: 50,
+            tick: 100,
+            frame_id: 501,
+            device_id: sw,
+            device_name: "SW-LAG".into(),
+            ingress_if: "ge-0/0/0".into(),
+            inbound_frame: f_in.clone(),
+            decisions: vec!["ESP algo aes-256-cbc unrelated text on ge-0/0/0".into()],
+            outputs: vec![
+                ("ge-0/0/1".into(), f_in.clone()),
+                ("ge-0/0/2".into(), f_out2),
+            ],
+            dropped_reason: None,
+        };
+
+        let dev = topo.devices.get(&sw);
+        let rows0 = build_osi_layer_comparison_for_output_with_device(&rec, 0, dev);
+        let l1_0 = layer_row(&rows0, "Layer 1");
+        assert!(
+            !l1_0.inbound.contains("LAG Member"),
+            "non-LAG ingress ge-0/0/0 must not be tagged LAG Member: {}",
+            l1_0.inbound
+        );
+        assert!(
+            l1_0.outbound.contains("LAG Member (ae0)"),
+            "LAG egress ge-0/0/1 must be tagged LAG Member (ae0): {}",
+            l1_0.outbound
+        );
+
+        let l3_0 = layer_row(&rows0, "Layer 3");
+        assert!(l3_0.inbound.contains("DSCP=46"), "L3 missing DSCP: {}", l3_0.inbound);
+        assert!(l3_0.inbound.contains("| DF"), "L3 missing DF: {}", l3_0.inbound);
+        let det = format_frame_details_lines(&f_in).join("\n");
+        assert!(det.contains("DSCP=46") && det.contains("| DF"), "details missing DSCP/DF: {det}");
+
+        // Copy Trace honors selected output_idx == 1 (ge-0/0/2) rather than always output 0 (ge-0/0/1)
+        let clip_out1 = format_trace_summary_for_clipboard_for_output(&rec, 1, dev);
+        assert!(clip_out1.contains("Egress Port: ge-0/0/2"), "clipboard: {clip_out1}");
+        assert!(
+            !clip_out1.contains("Egress Port: ge-0/0/1"),
+            "clipboard must honor output_idx=1: {clip_out1}"
+        );
+    }
+}
+
+#[test]
+fn t0_10_canvas_forwarded_envelope_focus_and_parallel_lag_offset() {
+    let (ctx, mut app) = make_headless_ctx_and_app();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+    // 1. Hop-2 forwarded envelope retains focus highlight when its originating trace record is selected
+    {
+        let (topo, pc1, _, _, pc2) = build_vlan_trunk_topology();
+        app.reset_topology("T0-10 Focus".into(), topo, "Loaded".into());
+        app.pan = Vec2::new(40.0, 40.0);
+        app.zoom = 1.0;
+        app.engine.mode = SimMode::Simulation;
+        app.engine
+            .start_quick_ping_pdu(&mut app.topology, pc1, pc2)
+            .unwrap();
+        let produced = app.engine.step_simulation(&mut app.topology);
+        assert!(!produced.is_empty());
+        assert!(!app.engine.active_animations.is_empty());
+
+        // Simulate distinct forwarded frame ID in `outputs` (as happens on L3 routing / NAT / MPLS hops)
+        let forwarded_id = 999_001u64;
+        let orig_rec_id = produced[0].id;
+        app.engine.trace_log[0].outputs[0].1.id = forwarded_id;
+        app.engine.active_animations[0].frame.id = forwarded_id;
+        assert_ne!(app.engine.trace_log[0].frame_id, forwarded_id);
+
+        let anim_clone = app.engine.active_animations[0].clone();
+        assert_eq!(
+            resolve_trace_id_for_inflight(&app.engine.trace_log, &anim_clone),
+            Some(orig_rec_id)
+        );
+        app.selected_trace_id = Some(orig_rec_id);
+        app.selected_inflight_frame = None;
+        assert!(
+            is_envelope_focused(
+                &anim_clone,
+                app.selected_inflight_frame.as_ref(),
+                app.selected_trace_id,
+                &app.engine.trace_log
+            ),
+            "forwarded hop-2+ envelope must remain focused via trace.outputs frame_id match"
+        );
+
+        // Render canvas with focused hop-2 envelope (headless)
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_canvas(ui, &mut app);
+                });
+            },
+        );
+        assert_eq!(app.selected_trace_id, Some(orig_rec_id));
+    }
+
+    // 2. Parallel LAG links align envelopes with `slot * 14.0 * zoom` and stack along link normal
+    {
+        let mut topo = Topology::new();
+        // Horizontal parallel LAG pair: SW1 (100, 200) <-> SW2 (400, 200)
+        let sw1 = topo.add_device(DeviceKind::L2Switch, [100.0, 200.0]);
+        let sw2 = topo.add_device(DeviceKind::L2Switch, [400.0, 200.0]);
+        let lid1 = topo.connect(sw1, "ge-0/0/1", sw2, "ge-0/0/1").unwrap();
+        let lid2 = topo.connect(sw1, "ge-0/0/2", sw2, "ge-0/0/2").unwrap();
+
+        // Vertical parallel LAG pair: R1 (600, 100) <-> R2 (600, 400)
+        let r1 = topo.add_device(DeviceKind::Router, [600.0, 100.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [600.0, 400.0]);
+        let vlid1 = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+        let vlid2 = topo.connect(r1, "ge-0/0/1", r2, "ge-0/0/1").unwrap();
+
+        let mk_anim = |fid: u64, lid, from_dev, to_dev| InFlightPacket {
+            frame: EthernetFrame::new(
+                fid,
+                MacAddr([0x02, 0, 0, 0, 0, 1]),
+                MacAddr([0x02, 0, 0, 0, 0, 2]),
+                None,
+                0x0800,
+                L2Payload::Ipv4(Ipv4Packet::new(
+                    Ipv4Addr::new(10, 0, 0, 1),
+                    Ipv4Addr::new(10, 0, 0, 2),
+                    64,
+                    1,
+                    L3Payload::Icmp(IcmpPacket::EchoRequest { id: 1, seq: 1 }),
+                )),
+            ),
+            link_id: lid,
+            from_dev,
+            to_dev,
+            to_if: "ge-0/0/1".into(),
+            progress: 0.5,
+        };
+
+        let a1 = mk_anim(1, lid1, sw1, sw2);
+        let a2 = mk_anim(2, lid2, sw1, sw2);
+        let canvas_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+        let pan = Vec2::ZERO;
+        let zoom = 1.5;
+        let badge = Vec2::new(36.0, 10.0);
+
+        let r_h1 = compute_envelope_rect(&topo, &a1, canvas_rect, pan, zoom, true, badge, 0, 1)
+            .unwrap();
+        let r_h2 = compute_envelope_rect(&topo, &a2, canvas_rect, pan, zoom, true, badge, 0, 1)
+            .unwrap();
+        assert!((r_h1.center().x - r_h2.center().x).abs() < 1e-3);
+        assert!(
+            (r_h2.center().y - r_h1.center().y).abs() - 14.0 * zoom < 1e-2
+                && (r_h2.center().y - r_h1.center().y).abs() > 13.9 * zoom,
+            "horizontal parallel LAG envelopes must separate by 14.0*zoom along Y normal: {r_h1:?} vs {r_h2:?}"
+        );
+        assert!(
+            !r_h1.intersects(r_h2),
+            "parallel LAG envelopes at zoom=1.5 must not overlap: {r_h1:?} vs {r_h2:?}"
+        );
+
+        // Vertical parallel links separate along X normal (not Y!)
+        let v1 = mk_anim(3, vlid1, r1, r2);
+        let v2 = mk_anim(4, vlid2, r1, r2);
+        let r_v1 = compute_envelope_rect(&topo, &v1, canvas_rect, pan, zoom, true, badge, 0, 1)
+            .unwrap();
+        let r_v2 = compute_envelope_rect(&topo, &v2, canvas_rect, pan, zoom, true, badge, 0, 1)
+            .unwrap();
+        assert!((r_v1.center().y - r_v2.center().y).abs() < 1e-3);
+        assert!(
+            ((r_v2.center().x - r_v1.center().x).abs() - 14.0 * zoom).abs() < 1e-2,
+            "vertical parallel LAG envelopes must separate by 14.0*zoom along X normal: {r_v1:?} vs {r_v2:?}"
+        );
+
+        // Multiple envelopes on the SAME vertical link stack along X normal (not Y!)
+        let s_v1 = compute_envelope_rect(&topo, &v1, canvas_rect, pan, 1.0, true, badge, 0, 2)
+            .unwrap();
+        let s_v2 = compute_envelope_rect(&topo, &v1, canvas_rect, pan, 1.0, true, badge, 1, 2)
+            .unwrap();
+        assert!((s_v1.center().y - s_v2.center().y).abs() < 1e-3);
+        assert!(
+            (s_v2.center().x - s_v1.center().x).abs() >= 19.9,
+            "same-link stacked envelopes on vertical link must separate along X normal"
+        );
+    }
+}
+
+#[test]
+fn t0_11_inspector_filtered_indices_cache_2000_entries_and_output_search() {
+    let (ctx, mut app) = make_headless_ctx_and_app();
+    let (topo, pc1, _, _, pc2) = build_vlan_trunk_topology();
+    app.reset_topology("T0-11 Cache Test".into(), topo, "Loaded".into());
+    app.engine.mode = SimMode::Realtime;
+    let _ = app.engine.start_quick_ping_pdu(&mut app.topology, pc1, pc2);
+    let seed = app.engine.trace_log.clone();
+    assert!(!seed.is_empty());
+
+    app.engine.trace_log.clear();
+    for i in 0..2000u64 {
+        let mut rec = seed[(i as usize) % seed.len()].clone();
+        rec.id = i + 1;
+        rec.tick = i + 1;
+        rec.frame_id = i + 1;
+        app.engine.trace_log.push(rec);
+    }
+    app.inspector_filter.search_query = "SW1".into();
+    app.inspector_filter_cache.invalidate();
+    app.inspector_filter_cache.rebuild_count = 0;
+
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    let render_once = |app: &mut LabApp| {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("packet_inspector_t0_11")
+                    .default_height(280.0)
+                    .show(ctx, |ui| {
+                        draw_packet_inspector_panel(ui, app);
+                    });
+            },
+        );
+    };
+
+    // Frame 1 builds cache once; Frames 2..6 reuse cached `filtered_indices` with zero rebuilds!
+    render_once(&mut app);
+    assert_eq!(app.inspector_filter_cache.rebuild_count, 1);
+    let first_count = app.inspector_filter_cache.filtered_indices.len();
+    assert!(first_count > 0 && first_count < 2000);
+
+    for _ in 0..5 {
+        render_once(&mut app);
+    }
+    assert_eq!(
+        app.inspector_filter_cache.rebuild_count, 1,
+        "repeated frames with unchanged trace_log & filter must hit cache without rebuilding"
+    );
+
+    // Adding a new record invalidates immediately
+    let mut extra = seed[0].clone();
+    extra.id = 2001;
+    extra.device_name = "SW1".into();
+    app.engine.trace_log.push(extra);
+    render_once(&mut app);
+    assert_eq!(app.inspector_filter_cache.rebuild_count, 2);
+    assert_eq!(app.inspector_filter_cache.filtered_indices.len(), first_count + 1);
+
+    // Toggling a protocol chip invalidates immediately
+    app.inspector_filter.vlan = true;
+    render_once(&mut app);
+    assert_eq!(app.inspector_filter_cache.rebuild_count, 3);
+
+    // Changing search query invalidates immediately and matches fields in `rec.outputs`
+    let mut out_rec = seed[0].clone();
+    out_rec.id = 2002;
+    out_rec.device_name = "SRX-OUT-SEARCH".into();
+    out_rec.inbound_frame = EthernetFrame::new(
+        7001,
+        MacAddr([0x02, 0, 0, 0, 0, 1]),
+        MacAddr([0x02, 0, 0, 0, 0, 2]),
+        None,
+        0x0800,
+        L2Payload::Ipv4(Ipv4Packet::new(
+            Ipv4Addr::new(10, 10, 1, 10),
+            Ipv4Addr::new(198, 51, 100, 50),
+            64,
+            6,
+            L3Payload::HttpProbe {
+                src_port: 54321,
+                dst_port: 80,
+                is_reply: false,
+                path: "/".into(),
+                status_code: 0,
+            },
+        )),
+    );
+    let out_frame = EthernetFrame::new(
+        7002,
+        MacAddr([0x02, 0, 0, 0, 0, 3]),
+        MacAddr([0x02, 0, 0, 0, 0, 4]),
+        None,
+        0x0800,
+        L2Payload::Ipv4(Ipv4Packet::new(
+            Ipv4Addr::new(203, 0, 113, 99),
+            Ipv4Addr::new(198, 51, 100, 50),
+            63,
+            6,
+            L3Payload::HttpProbe {
+                src_port: 49152,
+                dst_port: 80,
+                is_reply: false,
+                path: "/".into(),
+                status_code: 0,
+            },
+        )),
+    );
+    out_rec.outputs = vec![("ge-0/0/1".into(), out_frame)];
+    app.engine.trace_log.push(out_rec);
+
+    app.inspector_filter.clear_chips();
+    app.inspector_filter.search_query = "49152".into();
+    render_once(&mut app);
+    assert_eq!(app.inspector_filter_cache.rebuild_count, 4);
+    assert_eq!(
+        app.inspector_filter_cache.filtered_indices.len(),
+        1,
+        "search must match translated PAT port inside rec.outputs"
+    );
+
+    // Clearing trace_log invalidates immediately
+    app.engine.clear_traces();
+    render_once(&mut app);
+    assert_eq!(app.inspector_filter_cache.rebuild_count, 5);
+    assert!(app.inspector_filter_cache.filtered_indices.is_empty());
+}
+
+#[test]
+fn t0_12_pc_ssh_and_serial_pager_swallows_non_pager_keys() {
+    let ctx = egui::Context::default();
+    let mut topo = Topology::new();
+    let pc = topo.add_device(DeviceKind::Pc, [100.0, 100.0]);
+    let r1 = topo.add_device(DeviceKind::Router, [300.0, 100.0]);
+    let mut engine = SimEngine::new();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+    let mut pc_win = PcWindowState::new_for_device(&topo.devices[&pc]);
+    pc_win.open = true;
+
+    let run_pc = |pc_win: &mut PcWindowState,
+                  topo: &mut Topology,
+                  engine: &mut SimEngine,
+                  events: Vec<Event>| {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = show_pc_window(ctx, pc, pc_win, topo, engine);
+            },
+        );
+    };
+
+    // --- 1. PC SSH pager ---
+    pc_win.active_app = PcApp::CommandPrompt;
+    pc_win.remote_target = Some((r1, ServiceProto::Ssh, "lab".into()));
+    pc_win.term_needs_focus = true;
+    let sl = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        r1,
+        &mut pc_win.remote_session,
+        "set cli screen-length 3",
+    );
+    assert!(!sl.is_error);
+
+    // Focus input, trigger `show interfaces` -> enters paging
+    run_pc(&mut pc_win, &mut topo, &mut engine, vec![]);
+    pc_win.term_input = "show interfaces".into();
+    run_pc(
+        &mut pc_win,
+        &mut topo,
+        &mut engine,
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(pc_win.remote_session.is_paging());
+    assert_eq!(pc_win.remote_session.pager_offset, 3);
+
+    // Press 'x' during active paging -> must NOT pollute term_input or lock paging!
+    run_pc(
+        &mut pc_win,
+        &mut topo,
+        &mut engine,
+        vec![
+            Event::Key {
+                key: Key::X,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text("x".into()),
+        ],
+    );
+    assert!(
+        pc_win.term_input.is_empty(),
+        "PC SSH pager leaked 'x' into term_input: {:?}",
+        pc_win.term_input
+    );
+    assert!(pc_win.remote_session.is_paging());
+    assert_eq!(pc_win.remote_session.pager_offset, 3);
+
+    // Subsequent Space advances page cleanly
+    run_pc(
+        &mut pc_win,
+        &mut topo,
+        &mut engine,
+        vec![
+            Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text(" ".into()),
+        ],
+    );
+    assert_eq!(pc_win.remote_session.pager_offset, 6);
+    assert!(pc_win.term_input.is_empty());
+
+    // Subsequent 'q' exits paging cleanly
+    run_pc(
+        &mut pc_win,
+        &mut topo,
+        &mut engine,
+        vec![
+            Event::Key {
+                key: Key::Q,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text("q".into()),
+        ],
+    );
+    assert!(!pc_win.remote_session.is_paging());
+    assert!(pc_win.term_input.is_empty());
+
+    // --- 2. PC RS-232 Serial pager ---
+    pc_win.active_app = PcApp::SerialTerminal;
+    pc_win.serial_target_dev = Some(r1);
+    pc_win.serial_connected = true;
+    pc_win.serial_needs_focus = true;
+    let sl2 = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        r1,
+        &mut pc_win.serial_session,
+        "set cli screen-length 3",
+    );
+    assert!(!sl2.is_error);
+
+    run_pc(&mut pc_win, &mut topo, &mut engine, vec![]);
+    pc_win.serial_input = "show interfaces".into();
+    run_pc(
+        &mut pc_win,
+        &mut topo,
+        &mut engine,
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(pc_win.serial_session.is_paging());
+    assert_eq!(pc_win.serial_session.pager_offset, 3);
+
+    // Press 'x' during active paging -> must NOT pollute serial_input or lock paging!
+    run_pc(
+        &mut pc_win,
+        &mut topo,
+        &mut engine,
+        vec![
+            Event::Key {
+                key: Key::X,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text("x".into()),
+        ],
+    );
+    assert!(
+        pc_win.serial_input.is_empty(),
+        "PC Serial pager leaked 'x' into serial_input: {:?}",
+        pc_win.serial_input
+    );
+    assert!(pc_win.serial_session.is_paging());
+    assert_eq!(pc_win.serial_session.pager_offset, 3);
+
+    // Subsequent Space advances cleanly
+    run_pc(
+        &mut pc_win,
+        &mut topo,
+        &mut engine,
+        vec![
+            Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text(" ".into()),
+        ],
+    );
+    assert_eq!(pc_win.serial_session.pager_offset, 6);
+    assert!(pc_win.serial_input.is_empty());
+
+    // Subsequent 'q' exits paging cleanly
+    run_pc(
+        &mut pc_win,
+        &mut topo,
+        &mut engine,
+        vec![
+            Event::Key {
+                key: Key::Q,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text("q".into()),
+        ],
+    );
+    assert!(!pc_win.serial_session.is_paging());
+    assert!(pc_win.serial_input.is_empty());
 }

@@ -470,6 +470,22 @@ enum OspfRouteRank {
     ExternalE2 = 3,
 }
 
+fn is_pure_stub_router(cfg: &OspfDeviceCfg) -> bool {
+    !cfg.areas.is_empty()
+        && cfg
+            .areas
+            .values()
+            .all(|a| a.area_type == OspfAreaType::Stub)
+}
+
+fn is_pure_nssa_router(cfg: &OspfDeviceCfg) -> bool {
+    !cfg.areas.is_empty()
+        && cfg
+            .areas
+            .values()
+            .all(|a| a.area_type == OspfAreaType::Nssa)
+}
+
 fn device_has_active_backbone(dev: &Device, cfg: &OspfDeviceCfg, vrf: Option<&str>) -> bool {
     cfg.areas.iter().any(|(area, acfg)| {
         is_backbone_area(area)
@@ -619,8 +635,11 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
     let mut adj: BTreeMap<OspfNode, Vec<OspfEdge>> = BTreeMap::new();
     let mut neigh_map: BTreeMap<DeviceId, Vec<OspfNeighbor>> = BTreeMap::new();
     let mut iface_states: BTreeMap<OspfNode, Vec<OspfInterfaceState>> = BTreeMap::new();
-    // Track broadcast Network LSAs per area: (area, dr_ip) -> dr_router_id
-    let mut network_lsas_by_area: BTreeMap<String, BTreeMap<Ipv4Addr, Ipv4Addr>> = BTreeMap::new();
+    type OspfAreaKey = (Option<String>, String);
+    type OspfNetworkLsaInfo = (Ipv4Addr, Ipv4Addr, OspfNode);
+    // Track broadcast Network LSAs per (dr_vrf, area): (dr_vrf, area) -> {(dr_ip, dr_rid, dr_node)}
+    let mut network_lsas_by_area: BTreeMap<OspfAreaKey, BTreeSet<OspfNetworkLsaInfo>> =
+        BTreeMap::new();
 
     if cfgs.is_empty() {
         return OspfSolved {
@@ -698,7 +717,7 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                                 "DROther".into()
                             },
                             priority: uic.priority,
-                            dr_ip: (!uic.is_p2p && uic.priority > 0).then_some(local_ip),
+                            dr_ip: (!uic.is_p2p && uic.priority > 0).then_some(ucfg.router_id),
                             bdr_ip: None,
                             neighbor_count: 0,
                         },
@@ -809,28 +828,34 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                     // RFC 2328 broadcast multi-access DR/BDR election:
                     // Eligible routers have priority > 0; highest (priority, router_id) is DR,
                     // second highest is BDR, all others are DROther.
-                    let mut participants: Vec<(u8, Ipv4Addr, Ipv4Addr)> = Vec::new();
-                    participants.push((uic.priority, ucfg.router_id, local_ip));
+                    let mut participants: Vec<(u8, Ipv4Addr, Ipv4Addr, OspfNode)> = Vec::new();
+                    participants.push((uic.priority, ucfg.router_id, local_ip, unode.clone()));
                     for mp in &matched_peers {
                         if !participants
                             .iter()
-                            .any(|&(_, rid, ip)| rid == mp.router_id && ip == mp.peer_ip)
+                            .any(|(_, rid, ip, _)| *rid == mp.router_id && *ip == mp.peer_ip)
                         {
-                            participants.push((mp.priority, mp.router_id, mp.peer_ip));
+                            participants.push((
+                                mp.priority,
+                                mp.router_id,
+                                mp.peer_ip,
+                                mp.vnode.clone(),
+                            ));
                         }
                     }
-                    let mut eligible: Vec<(u8, Ipv4Addr, Ipv4Addr)> = participants
+                    let mut eligible: Vec<(u8, Ipv4Addr, Ipv4Addr, OspfNode)> = participants
                         .into_iter()
-                        .filter(|&(prio, _, _)| prio > 0)
+                        .filter(|(prio, _, _, _)| *prio > 0)
                         .collect();
                     eligible.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
-                    let dr = eligible.first().copied();
-                    let bdr = eligible.get(1).copied();
-                    let dr_ip = dr.map(|p| p.2);
-                    let bdr_ip = bdr.map(|p| p.2);
-                    let dr_rid = dr.map(|p| p.1);
-                    let bdr_rid = bdr.map(|p| p.1);
+                    let dr = eligible.first().cloned();
+                    let bdr = eligible.get(1).cloned();
+                    let dr_ip = dr.as_ref().map(|p| p.2);
+                    let bdr_ip = bdr.as_ref().map(|p| p.2);
+                    let dr_rid = dr.as_ref().map(|p| p.1);
+                    let bdr_rid = bdr.as_ref().map(|p| p.1);
+                    let dr_node = dr.as_ref().map(|p| p.3.clone());
 
                     let role_of = |rid: Ipv4Addr| -> &'static str {
                         if dr_rid == Some(rid) {
@@ -843,12 +868,12 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                     };
                     let local_role = role_of(ucfg.router_id);
 
-                    if let (Some(dip), Some(drid)) = (dr_ip, dr_rid) {
+                    if let (Some(dip), Some(drid), Some(dnode)) = (dr_ip, dr_rid, dr_node) {
                         if !matched_peers.is_empty() {
                             network_lsas_by_area
-                                .entry(area.clone())
+                                .entry((dnode.1.clone(), area.clone()))
                                 .or_default()
-                                .insert(dip, drid);
+                                .insert((dip, drid, dnode));
                         }
                     }
 
@@ -858,8 +883,8 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                             area: area.clone(),
                             state: local_role.into(),
                             priority: uic.priority,
-                            dr_ip,
-                            bdr_ip,
+                            dr_ip: dr_rid,
+                            bdr_ip: bdr_rid,
                             neighbor_count: matched_peers.len(),
                         },
                     );
@@ -1087,7 +1112,7 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
             }
         };
 
-        // Self Router LSAs + intra-area Network LSAs in each configured area
+        // Self Router LSAs + intra-area Network LSAs strictly within same (vrf/connected partition, area)
         for area in root_cfg.areas.keys() {
             push_lsa(OspfLsaEntry {
                 area: Some(area.clone()),
@@ -1098,17 +1123,35 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                 prefix_len: None,
                 external_type: None,
             });
-            if let Some(net_lsas) = network_lsas_by_area.get(area) {
-                for (&dr_ip, &dr_rid) in net_lsas {
-                    push_lsa(OspfLsaEntry {
-                        area: Some(area.clone()),
-                        lsa_type: OspfLsaType::Network,
-                        lsa_id: dr_ip,
-                        advertising_router: dr_rid,
-                        metric: 0,
-                        prefix_len: None,
-                        external_type: None,
-                    });
+            let mut intra_area_nodes: BTreeSet<&OspfNode> = BTreeSet::new();
+            intra_area_nodes.insert(root);
+            for (dest_node, states) in &by_dest {
+                if states
+                    .iter()
+                    .any(|(p, _, _)| matches!(p, OspfPathPhase::IntraArea(a) if a == area))
+                {
+                    intra_area_nodes.insert(dest_node);
+                }
+            }
+            let intra_vrfs: BTreeSet<&Option<String>> =
+                intra_area_nodes.iter().map(|n| &n.1).collect();
+            for vrf_opt in intra_vrfs {
+                if let Some(net_lsas) =
+                    network_lsas_by_area.get(&(vrf_opt.clone(), area.clone()))
+                {
+                    for (dr_ip, dr_rid, dr_node) in net_lsas {
+                        if intra_area_nodes.contains(dr_node) {
+                            push_lsa(OspfLsaEntry {
+                                area: Some(area.clone()),
+                                lsa_type: OspfLsaType::Network,
+                                lsa_id: *dr_ip,
+                                advertising_router: *dr_rid,
+                                metric: 0,
+                                prefix_len: None,
+                                external_type: None,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1322,8 +1365,9 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                             if let Some(ar_list) = area_ranges_by_area.get(area) {
                                 let matching: Vec<_> = ar_list
                                     .iter()
-                                    .filter(|(_, ar)| {
-                                        ar.prefix.contains(net.addr)
+                                    .filter(|(abr_node, ar)| {
+                                        (abr_node == root || by_dest.contains_key(abr_node))
+                                            && ar.prefix.contains(net.addr)
                                             && net.prefix_len >= ar.prefix.prefix_len
                                     })
                                     .collect();
@@ -1388,7 +1432,9 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
             }
 
             // 3. OSPF External routes (Type 5 / NSSA Type 7) from `protocols ospf export <policy>`
-            if !dest_cfg.export_policies.is_empty() {
+            // RFC 2328: an internal router attached purely to Stub area(s) CANNOT act as an ASBR
+            // or originate Type 5 External LSAs!
+            if !dest_cfg.export_policies.is_empty() && !is_pure_stub_router(dest_cfg) {
                 // Stub areas block ALL external routes (Type 5).
                 // NSSA areas block Type 5 external routes from OUTSIDE the NSSA, but ALLOW
                 // Type 7 external routes originated by ASBRs inside the SAME NSSA area!
@@ -1523,16 +1569,90 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                         let ext_seed = pol_metric.unwrap_or(0);
                         let is_type1 = external_type == Some(1);
                         let ext_kind = if is_type1 { 1 } else { 2 };
-                        let in_same_nssa = root_special_area.as_ref().and_then(|(na, nt)| {
-                            (*nt == OspfAreaType::Nssa && dest_cfg.areas.contains_key(na))
-                                .then(|| na.clone())
-                        });
-                        if let Some(nssa_area) = in_same_nssa {
+                        let shared_nssa_area = root_cfg
+                            .areas
+                            .iter()
+                            .find(|(aname, acfg)| {
+                                acfg.area_type == OspfAreaType::Nssa
+                                    && dest_cfg.areas.contains_key(*aname)
+                                    && states.iter().any(|(p, _, _)| {
+                                        matches!(p, OspfPathPhase::IntraArea(a) if a == *aname)
+                                    })
+                            })
+                            .map(|(aname, _)| aname.clone());
+                        if let Some(nssa_area) = shared_nssa_area {
                             push_lsa(OspfLsaEntry {
                                 area: Some(nssa_area),
                                 lsa_type: OspfLsaType::NssaExternal,
                                 lsa_id: prefix.addr,
                                 advertising_router: dest_cfg.router_id,
+                                metric: ext_seed,
+                                prefix_len: Some(prefix.prefix_len),
+                                external_type: Some(ext_kind),
+                            });
+                            // RFC 3101: NSSA ABR also translates Type 7 into AS-wide Type 5 External LSA
+                            if root_is_abr {
+                                let ext_adv = if dest_is_abr {
+                                    dest_cfg.router_id
+                                } else {
+                                    root_cfg.router_id
+                                };
+                                push_lsa(OspfLsaEntry {
+                                    area: None,
+                                    lsa_type: OspfLsaType::External,
+                                    lsa_id: prefix.addr,
+                                    advertising_router: ext_adv,
+                                    metric: ext_seed,
+                                    prefix_len: Some(prefix.prefix_len),
+                                    external_type: Some(ext_kind),
+                                });
+                            }
+                        } else if is_pure_nssa_router(dest_cfg) {
+                            // Translated Type 7 -> Type 5 originated by the reachable NSSA ABR
+                            // (highest Router ID per RFC 3101 Section 3.1).
+                            let translator_abr = active_abrs
+                                .iter()
+                                .filter(|abr| {
+                                    by_dest.contains_key(*abr)
+                                        && cfgs.get(*abr).is_some_and(|ac| {
+                                            ac.areas.iter().any(|(aname, a)| {
+                                                a.area_type == OspfAreaType::Nssa
+                                                    && dest_cfg.areas.contains_key(aname)
+                                            })
+                                        })
+                                })
+                                .max_by_key(|abr| cfgs[*abr].router_id);
+                            let translator_rid = translator_abr
+                                .map(|abr| cfgs[abr].router_id)
+                                .unwrap_or(dest_cfg.router_id);
+                            let translator_in_same_area = translator_abr.is_some_and(|abr| {
+                                root_cfg
+                                    .areas
+                                    .keys()
+                                    .any(|a| cfgs[abr].areas.contains_key(a))
+                            });
+                            if !translator_in_same_area {
+                                if let Some(lsa_area) = root_cfg.areas.keys().next() {
+                                    let adv_rtr = area_abr_rid
+                                        .get(lsa_area)
+                                        .copied()
+                                        .unwrap_or(translator_rid);
+                                    push_lsa(OspfLsaEntry {
+                                        area: Some(lsa_area.clone()),
+                                        lsa_type: OspfLsaType::AsbrSummary,
+                                        lsa_id: translator_rid,
+                                        advertising_router: adv_rtr,
+                                        metric: total_cost,
+                                        prefix_len: None,
+                                        external_type: None,
+                                    });
+                                }
+                            }
+                            push_lsa(OspfLsaEntry {
+                                area: None,
+                                lsa_type: OspfLsaType::External,
+                                lsa_id: prefix.addr,
+                                advertising_router: translator_rid,
                                 metric: ext_seed,
                                 prefix_len: Some(prefix.prefix_len),
                                 external_type: Some(ext_kind),
@@ -1649,40 +1769,157 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
             }
         }
 
-        // Self-originated Summary LSAs when `root` is an ABR connecting multiple areas
+        // Self-originated Summary LSAs & Stub/NSSA default LSAs when `root` is an ABR
         if root_is_abr && root_cfg.areas.len() > 1 {
+            // 1. Self-originated default LSAs into attached Stub / NSSA areas
+            for (area, acfg) in &root_cfg.areas {
+                match acfg.area_type {
+                    OspfAreaType::Stub => {
+                        push_lsa(OspfLsaEntry {
+                            area: Some(area.clone()),
+                            lsa_type: OspfLsaType::Summary,
+                            lsa_id: Ipv4Addr::UNSPECIFIED,
+                            advertising_router: root_cfg.router_id,
+                            metric: acfg.default_metric,
+                            prefix_len: Some(0),
+                            external_type: None,
+                        });
+                    }
+                    OspfAreaType::Nssa => {
+                        if acfg.no_summaries {
+                            push_lsa(OspfLsaEntry {
+                                area: Some(area.clone()),
+                                lsa_type: OspfLsaType::Summary,
+                                lsa_id: Ipv4Addr::UNSPECIFIED,
+                                advertising_router: root_cfg.router_id,
+                                metric: acfg.default_metric,
+                                prefix_len: Some(0),
+                                external_type: None,
+                            });
+                        } else if acfg.nssa_default_lsa {
+                            push_lsa(OspfLsaEntry {
+                                area: Some(area.clone()),
+                                lsa_type: OspfLsaType::NssaExternal,
+                                lsa_id: Ipv4Addr::UNSPECIFIED,
+                                advertising_router: root_cfg.router_id,
+                                metric: acfg.default_metric,
+                                prefix_len: Some(0),
+                                external_type: Some(2),
+                            });
+                        }
+                    }
+                    OspfAreaType::Normal => {}
+                }
+            }
+
+            // 2. Inter-area Type 3 Summary LSAs honoring `area-range` summarization & `restrict`
             for (src_area, src_acfg) in &root_cfg.areas {
+                // Collect all active intra-area prefixes in `src_area` (self + intra-area peers)
+                let mut src_prefixes: BTreeMap<Ipv4Cidr, u32> = BTreeMap::new();
+                for ic in &src_acfg.interfaces {
+                    if let Some(iface) = root_dev.interfaces.get(&ic.if_name) {
+                        if !iface.is_up()
+                            || iface.routing_instance.as_deref() != root_vrf.as_deref()
+                        {
+                            continue;
+                        }
+                        for cidr in &iface.ipv4 {
+                            let net = cidr.network_cidr();
+                            let entry = src_prefixes.entry(net).or_insert(ic.cost);
+                            *entry = (*entry).min(ic.cost);
+                        }
+                    }
+                }
+                for (dest_node, states) in &by_dest {
+                    let (dest_id, dest_vrf) = dest_node;
+                    let dest_dev = &topo.devices[dest_id];
+                    let dest_cfg = &cfgs[dest_node];
+                    let Some(intra_cost) = states
+                        .iter()
+                        .filter(|(p, _, _)| matches!(p, OspfPathPhase::IntraArea(a) if a == src_area))
+                        .map(|(_, c, _)| *c)
+                        .min()
+                    else {
+                        continue;
+                    };
+                    if let Some(dacfg) = dest_cfg.areas.get(src_area) {
+                        for ic in &dacfg.interfaces {
+                            if let Some(iface) = dest_dev.interfaces.get(&ic.if_name) {
+                                if !iface.is_up()
+                                    || iface.routing_instance.as_deref() != dest_vrf.as_deref()
+                                {
+                                    continue;
+                                }
+                                let total = intra_cost.saturating_add(ic.cost);
+                                for cidr in &iface.ipv4 {
+                                    let net = cidr.network_cidr();
+                                    let entry = src_prefixes.entry(net).or_insert(total);
+                                    *entry = (*entry).min(total);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Partition `src_prefixes` into unsummarized specifics vs active `area-range` aggregates
+                let mut unsummarized: Vec<(Ipv4Cidr, u32)> = Vec::new();
+                let mut active_ranges: BTreeMap<Ipv4Cidr, (bool, Option<u32>, u32)> =
+                    BTreeMap::new();
+                for (net, cost) in src_prefixes {
+                    let matching_ranges: Vec<&OspfAreaRange> = src_acfg
+                        .ranges
+                        .iter()
+                        .filter(|ar| {
+                            ar.prefix.contains(net.addr) && net.prefix_len >= ar.prefix.prefix_len
+                        })
+                        .collect();
+                    if matching_ranges.is_empty() {
+                        unsummarized.push((net, cost));
+                    } else {
+                        for ar in matching_ranges {
+                            let entry = active_ranges
+                                .entry(ar.prefix)
+                                .or_insert((ar.restrict, ar.override_metric, 0));
+                            entry.2 = entry.2.max(cost);
+                        }
+                    }
+                }
+
                 for (dst_area, dst_acfg) in &root_cfg.areas {
                     if src_area == dst_area || dst_acfg.no_summaries {
                         continue;
                     }
-                    for ic in &src_acfg.interfaces {
-                        if let Some(iface) = root_dev.interfaces.get(&ic.if_name) {
-                            if !iface.is_up()
-                                || iface.routing_instance.as_deref() != root_vrf.as_deref()
-                            {
-                                continue;
-                            }
-                            for cidr in &iface.ipv4 {
-                                let net = cidr.network_cidr();
-                                push_lsa(OspfLsaEntry {
-                                    area: Some(dst_area.clone()),
-                                    lsa_type: OspfLsaType::Summary,
-                                    lsa_id: net.addr,
-                                    advertising_router: root_cfg.router_id,
-                                    metric: ic.cost,
-                                    prefix_len: Some(net.prefix_len),
-                                    external_type: None,
-                                });
-                            }
+                    for &(net, cost) in &unsummarized {
+                        push_lsa(OspfLsaEntry {
+                            area: Some(dst_area.clone()),
+                            lsa_type: OspfLsaType::Summary,
+                            lsa_id: net.addr,
+                            advertising_router: root_cfg.router_id,
+                            metric: cost,
+                            prefix_len: Some(net.prefix_len),
+                            external_type: None,
+                        });
+                    }
+                    for (&range_pfx, &(restrict, override_metric, max_cost)) in &active_ranges {
+                        if restrict {
+                            continue;
                         }
+                        push_lsa(OspfLsaEntry {
+                            area: Some(dst_area.clone()),
+                            lsa_type: OspfLsaType::Summary,
+                            lsa_id: range_pfx.addr,
+                            advertising_router: root_cfg.router_id,
+                            metric: override_metric.unwrap_or(max_cost),
+                            prefix_len: Some(range_pfx.prefix_len),
+                            external_type: None,
+                        });
                     }
                 }
             }
         }
 
         // Self-originated External (Type 5 / NSSA Type 7) LSAs when `root` is an ASBR
-        if !root_cfg.export_policies.is_empty() {
+        if !root_cfg.export_policies.is_empty() && !is_pure_stub_router(root_cfg) {
             let mut self_candidates: Vec<(Ipv4Cidr, RoutingProtocol, Option<String>)> = Vec::new();
             let self_statics: &[StaticRoute] = if let Some(vname) = root_vrf.as_deref() {
                 root_dev
@@ -1776,7 +2013,20 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                             prefix_len: Some(prefix.prefix_len),
                             external_type: Some(ext_kind),
                         });
-                    } else if !matches!(root_special_area, Some((_, OspfAreaType::Stub))) {
+                    } else if !is_pure_stub_router(root_cfg) {
+                        for (aname, acfg) in &root_cfg.areas {
+                            if acfg.area_type == OspfAreaType::Nssa {
+                                push_lsa(OspfLsaEntry {
+                                    area: Some(aname.clone()),
+                                    lsa_type: OspfLsaType::NssaExternal,
+                                    lsa_id: prefix.addr,
+                                    advertising_router: root_cfg.router_id,
+                                    metric: ext_seed,
+                                    prefix_len: Some(prefix.prefix_len),
+                                    external_type: Some(ext_kind),
+                                });
+                            }
+                        }
                         push_lsa(OspfLsaEntry {
                             area: None,
                             lsa_type: OspfLsaType::External,
@@ -1828,7 +2078,8 @@ pub fn recompute_ospf(topo: &mut Topology) {
 }
 
 /// Computes the real OSPF Link-State Database (Type 1 Router, Type 2 Network, Type 3 Summary,
-/// Type 4 ASBR Summary, Type 5 External, and Type 7 NSSA External LSAs) for `dev_id`.
+/// Type 4 ASBR Summary, Type 5 External, and Type 7 NSSA External LSAs) for `dev_id` in `vrf`
+/// (`None` for the master/default routing instance, `Some(name)` for a VRF/virtual-router).
 pub fn compute_ospf_lsdb(
     topo: &Topology,
     dev_id: DeviceId,
@@ -1840,6 +2091,21 @@ pub fn compute_ospf_lsdb(
         .get(&(dev_id, vrf.map(String::from)))
         .cloned()
         .unwrap_or_default()
+}
+
+/// Computes the OSPF Link-State Database for `dev_id` across ALL active OSPF instances
+/// (`None` for master + `Some(vrf_name)` for each routing-instance running OSPF).
+pub fn compute_ospf_lsdb_all_instances(
+    topo: &Topology,
+    dev_id: DeviceId,
+) -> BTreeMap<Option<String>, Vec<OspfLsaEntry>> {
+    let solved = solve_ospf(topo);
+    solved
+        .lsdb_by_node
+        .into_iter()
+        .filter(|((id, _), _)| *id == dev_id)
+        .map(|((_, vrf), entries)| (vrf, entries))
+        .collect()
 }
 
 /// Computes the exact OSPF route classification (`Intra` / `Inter` / `Ext1` / `Ext2`)
@@ -1862,7 +2128,8 @@ pub fn compute_ospf_route_types(
 }
 
 /// Computes real OSPF per-interface states (`DR`, `BDR`, `DROther`, `PtToPt`, `Passive`, `Down`)
-/// along with priority, elected DR/BDR IP, and neighbor count for `dev_id`.
+/// along with priority, elected DR/BDR Router IDs (`dr_ip`/`bdr_ip`), and neighbor count for
+/// `dev_id` in `vrf`.
 pub fn compute_ospf_interface_states(
     topo: &Topology,
     dev_id: DeviceId,
@@ -1874,6 +2141,21 @@ pub fn compute_ospf_interface_states(
         .get(&(dev_id, vrf.map(String::from)))
         .cloned()
         .unwrap_or_default()
+}
+
+/// Computes real OSPF per-interface states for `dev_id` across ALL active OSPF instances
+/// (`None` for master + `Some(vrf_name)` for each routing-instance running OSPF).
+pub fn compute_ospf_interface_states_all_instances(
+    topo: &Topology,
+    dev_id: DeviceId,
+) -> BTreeMap<Option<String>, Vec<OspfInterfaceState>> {
+    let solved = solve_ospf(topo);
+    solved
+        .iface_states
+        .into_iter()
+        .filter(|((id, _), _)| *id == dev_id)
+        .map(|((_, vrf), states)| (vrf, states))
+        .collect()
 }
 
 fn effective_l2_port_mode<'a>(dev: &'a Device, ifn: &str) -> Option<&'a SwitchPortMode> {

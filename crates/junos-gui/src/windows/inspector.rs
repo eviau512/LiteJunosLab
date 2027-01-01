@@ -2,8 +2,9 @@ use std::net::Ipv4Addr;
 
 use egui::{Color32, RichText};
 use junos_core::{
-    ArpOp, DhcpOp, DnsOp, DnsPacket, EmbeddedFlowV4, EmbeddedFlowV6, EthernetFrame, IcmpPacket,
-    InFlightPacket, Ipv4Cidr, L2Payload, L3Payload, PacketTraceRecord, SimMode, TcpFlags,
+    ArpOp, Device, DhcpOp, DnsOp, DnsPacket, EmbeddedFlowV4, EmbeddedFlowV6, EthernetFrame,
+    IcmpPacket, InFlightPacket, Ipv4Cidr, L2Payload, L3Payload, PacketTraceRecord, SimMode,
+    TcpFlags,
 };
 
 use crate::app_state::LabApp;
@@ -56,6 +57,28 @@ impl TraceFilterState {
         self.search_query.clear();
     }
 
+    /// Compact bitmask representing all boolean filter chips for O(1) cache key comparisons.
+    pub fn chip_filter_bits(&self) -> u16 {
+        u16::from(self.icmp)
+            | (u16::from(self.arp_ndp) << 1)
+            | (u16::from(self.tcp_udp) << 2)
+            | (u16::from(self.dhcp_dns) << 3)
+            | (u16::from(self.mpls) << 4)
+            | (u16::from(self.esp) << 5)
+            | (u16::from(self.vlan) << 6)
+            | (u16::from(self.dropped_only) << 7)
+    }
+
+    /// Deterministic FNV-1a hash of the normalized (trimmed, ASCII-lowercased) search query.
+    pub fn search_query_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in self.search_query.trim().as_bytes() {
+            h ^= u64::from(b.to_ascii_lowercase());
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
     pub fn matches_record(&self, rec: &PacketTraceRecord) -> bool {
         if self.dropped_only && rec.dropped_reason.is_none() {
             return false;
@@ -86,6 +109,66 @@ impl TraceFilterState {
             return false;
         }
         true
+    }
+}
+
+/// Cache invalidation key for the Packet Inspector filtered trace index list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceFilterCacheKey {
+    pub trace_len: usize,
+    pub first_trace_id: Option<u64>,
+    pub last_trace_id: Option<u64>,
+    pub chip_filter_bits: u16,
+    pub search_query_hash: u64,
+    pub search_query_len: usize,
+}
+
+impl TraceFilterCacheKey {
+    pub fn compute(trace_log: &[PacketTraceRecord], filter: &TraceFilterState) -> Self {
+        Self {
+            trace_len: trace_log.len(),
+            first_trace_id: trace_log.first().map(|r| r.id),
+            last_trace_id: trace_log.last().map(|r| r.id),
+            chip_filter_bits: filter.chip_filter_bits(),
+            search_query_hash: filter.search_query_hash(),
+            search_query_len: filter.search_query.trim().len(),
+        }
+    }
+}
+
+/// Cached `filtered_indices` for the Packet Inspector to avoid 60-FPS full-log scans & allocations.
+#[derive(Debug, Default, Clone)]
+pub struct TraceFilterCache {
+    pub key: Option<TraceFilterCacheKey>,
+    pub filtered_indices: Vec<usize>,
+    pub rebuild_count: u64,
+}
+
+impl TraceFilterCache {
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.filtered_indices.clear();
+    }
+
+    pub fn ensure_updated(
+        &mut self,
+        trace_log: &[PacketTraceRecord],
+        filter: &TraceFilterState,
+    ) -> &[usize] {
+        let key = TraceFilterCacheKey::compute(trace_log, filter);
+        if self.key.as_ref() != Some(&key) {
+            self.filtered_indices.clear();
+            self.filtered_indices.extend(
+                trace_log
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| filter.matches_record(r))
+                    .map(|(idx, _)| idx),
+            );
+            self.key = Some(key);
+            self.rebuild_count = self.rebuild_count.saturating_add(1);
+        }
+        &self.filtered_indices
     }
 }
 
@@ -204,16 +287,26 @@ fn record_matches_query(rec: &PacketTraceRecord, q_lower: &str) -> bool {
     }
     for (out_if, out_f) in &rec.outputs {
         if out_if.to_ascii_lowercase().contains(q_lower)
+            || out_f.id.to_string().contains(q_lower)
             || out_f.protocol_label().to_ascii_lowercase().contains(q_lower)
             || out_f.summary().to_ascii_lowercase().contains(q_lower)
         {
             return true;
         }
     }
-    // Check full formatted inbound details (MACs, IPs, ports, SPI, embedded flow)
-    format_frame_details_lines(&rec.inbound_frame)
+    // Check full formatted inbound details (MACs, IPs, ports, SPI, DSCP/DF, embedded flow)
+    if format_frame_details_lines(&rec.inbound_frame)
         .iter()
         .any(|l| l.to_ascii_lowercase().contains(q_lower))
+    {
+        return true;
+    }
+    // Also check key fields of outbound frames (e.g. translated SNAT/DNAT IPs, PAT ports, MPLS, ESP, MACs)
+    rec.outputs.iter().any(|(_, out_f)| {
+        format_frame_details_lines(out_f)
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains(q_lower))
+    })
 }
 
 /// Filters `records` according to the active `TraceFilterState`, preserving chronological order.
@@ -266,13 +359,23 @@ pub struct OsiLayerRow {
 /// Builds the canonical OSI Layer 1–7 side-by-side (`In Layers` vs `Out Layers`) table
 /// for a `PacketTraceRecord` (comparing Inbound against primary Outbound frame 0, or Dropped/Local).
 pub fn build_osi_layer_comparison(rec: &PacketTraceRecord) -> Vec<OsiLayerRow> {
-    build_osi_layer_comparison_for_output(rec, 0)
+    build_osi_layer_comparison_for_output_with_device(rec, 0, None)
 }
 
 /// Builds the OSI Layer 1–7 side-by-side table comparing Inbound against `rec.outputs[output_idx]`.
 pub fn build_osi_layer_comparison_for_output(
     rec: &PacketTraceRecord,
     output_idx: usize,
+) -> Vec<OsiLayerRow> {
+    build_osi_layer_comparison_for_output_with_device(rec, output_idx, None)
+}
+
+/// Builds the OSI Layer 1–7 side-by-side table comparing Inbound against `rec.outputs[output_idx]`,
+/// optionally using the actual `Device` metadata (e.g. `lag_members`) for authoritative L1 LAG reporting.
+pub fn build_osi_layer_comparison_for_output_with_device(
+    rec: &PacketTraceRecord,
+    output_idx: usize,
+    dev: Option<&Device>,
 ) -> Vec<OsiLayerRow> {
     let in_f = &rec.inbound_frame;
     let selected_out = rec
@@ -283,7 +386,8 @@ pub fn build_osi_layer_comparison_for_output(
     let mut rows = Vec::with_capacity(6);
 
     // Layer 1 (Physical)
-    let in_l1 = format_l1_side(&rec.ingress_if, in_f, &rec.decisions, false, None);
+    let in_lag_parent = device_lag_parent(dev, &rec.ingress_if);
+    let in_l1 = format_l1_side(&rec.ingress_if, in_f, in_lag_parent, false, None);
     let (out_l1, l1_changed, l1_note) = if let Some((out_if, out_f)) = selected_out {
         let extra_ports = rec.outputs.len().saturating_sub(1);
         let suffix = if extra_ports > 0 {
@@ -291,7 +395,8 @@ pub fn build_osi_layer_comparison_for_output(
         } else {
             None
         };
-        let out_str = format_l1_side(out_if, out_f, &rec.decisions, true, suffix.as_deref());
+        let out_lag_parent = device_lag_parent(dev, out_if);
+        let out_str = format_l1_side(out_if, out_f, out_lag_parent, true, suffix.as_deref());
         let changed = out_if != &rec.ingress_if;
         let note = if changed {
             Some(format!("{} -> {}", rec.ingress_if, out_if))
@@ -467,10 +572,19 @@ pub fn build_osi_layer_comparison_for_inflight(
     ]
 }
 
+fn device_lag_parent<'a>(dev: Option<&'a Device>, port: &str) -> Option<&'a str> {
+    let dev = dev?;
+    if let Some(ae) = dev.lag_members.get(port) {
+        return Some(ae.as_str());
+    }
+    let base = port.split('.').next().unwrap_or(port);
+    dev.lag_members.get(base).map(String::as_str)
+}
+
 fn format_l1_side(
     port: &str,
     frame: &EthernetFrame,
-    decisions: &[String],
+    lag_parent: Option<&str>,
     is_egress: bool,
     extra: Option<&str>,
 ) -> String {
@@ -480,11 +594,8 @@ fn format_l1_side(
     }
     if port.starts_with("ae") {
         notes.push("LAG Bundle".to_string());
-    } else if decisions
-        .iter()
-        .any(|d| d.contains("LAG") || (d.contains("ae") && d.contains(port)))
-    {
-        notes.push("LAG Member".to_string());
+    } else if let Some(ae) = lag_parent {
+        notes.push(format!("LAG Member ({ae})"));
     }
     if port.starts_with("st0") {
         notes.push("IPsec Tunnel IF".to_string());
@@ -747,6 +858,12 @@ fn format_l3_layer(frame: &EthernetFrame) -> String {
         .l3_data_bytes
         .map(|sz| format!(" | Len={sz}B"))
         .unwrap_or_default();
+    let dscp_str = if frame.dscp != 0 {
+        format!(" | DSCP={}", frame.dscp)
+    } else {
+        String::new()
+    };
+    let df_str = if frame.df { " | DF" } else { "" };
     match &frame.payload {
         L2Payload::Arp(a) => {
             lines.push(format!(
@@ -757,7 +874,7 @@ fn format_l3_layer(frame: &EthernetFrame) -> String {
         L2Payload::Ipv4(ip) => {
             let proto_name = ip_protocol_name(ip.protocol);
             lines.push(format!(
-                "IPv4: {} -> {} | TTL={} | Proto={} ({proto_name}){len_str}",
+                "IPv4: {} -> {} | TTL={} | Proto={} ({proto_name}){dscp_str}{df_str}{len_str}",
                 ip.src_ip, ip.dst_ip, ip.ttl, ip.protocol
             ));
             if ip.protocol != 50 {
@@ -772,7 +889,7 @@ fn format_l3_layer(frame: &EthernetFrame) -> String {
         L2Payload::Ipv6(ip6) => {
             let nh_name = ip_protocol_name(ip6.next_header);
             lines.push(format!(
-                "IPv6: {} -> {} | HopLimit={} | NextHdr={} ({nh_name}){len_str}",
+                "IPv6: {} -> {} | HopLimit={} | NextHdr={} ({nh_name}){dscp_str}{len_str}",
                 ip6.src_ip, ip6.dst_ip, ip6.hop_limit, ip6.next_header
             ));
             if ip6.next_header != 50 {
@@ -824,8 +941,124 @@ fn format_l3_layer(frame: &EthernetFrame) -> String {
     lines.join("\n")
 }
 
+fn is_icmp_error_frame(frame: &EthernetFrame) -> bool {
+    if frame_is_outer_esp(frame) {
+        return false;
+    }
+    match &frame.payload {
+        L2Payload::Ipv4(ip) => matches!(
+            ip.payload,
+            L3Payload::Icmp(IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable)
+        ),
+        L2Payload::Ipv6(ip6) => matches!(
+            ip6.payload,
+            L3Payload::Icmp(IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable)
+        ),
+        _ => false,
+    }
+}
+
+fn is_icmp_error_transition(in_f: &EthernetFrame, out_f: &EthernetFrame) -> bool {
+    !is_icmp_error_frame(in_f) && is_icmp_error_frame(out_f)
+}
+
+fn is_local_reply_transition(in_f: &EthernetFrame, out_f: &EthernetFrame) -> bool {
+    if frame_is_outer_esp(in_f) || frame_is_outer_esp(out_f) {
+        return false;
+    }
+    match (&in_f.payload, &out_f.payload) {
+        (L2Payload::Ipv4(a), L2Payload::Ipv4(b)) => {
+            is_l3_request_to_reply(&a.payload, &b.payload)
+                || (a.src_ip != a.dst_ip && a.src_ip == b.dst_ip && a.dst_ip == b.src_ip)
+        }
+        (L2Payload::Ipv6(a), L2Payload::Ipv6(b)) => {
+            is_l3_request_to_reply(&a.payload, &b.payload)
+                || (a.src_ip != a.dst_ip && a.src_ip == b.dst_ip && a.dst_ip == b.src_ip)
+        }
+        (L2Payload::Arp(a), L2Payload::Arp(b)) => {
+            matches!(a.op, ArpOp::Request) && matches!(b.op, ArpOp::Reply)
+        }
+        _ => false,
+    }
+}
+
+fn is_l3_request_to_reply(in_p: &L3Payload, out_p: &L3Payload) -> bool {
+    matches!(
+        (in_p, out_p),
+        (
+            L3Payload::Icmp(IcmpPacket::EchoRequest { .. }),
+            L3Payload::Icmp(IcmpPacket::EchoReply { .. })
+        ) | (
+            L3Payload::HttpProbe {
+                is_reply: false, ..
+            },
+            L3Payload::HttpProbe { is_reply: true, .. }
+        ) | (
+            L3Payload::ServiceProbe {
+                is_reply: false, ..
+            },
+            L3Payload::ServiceProbe { is_reply: true, .. }
+        ) | (
+            L3Payload::Dns(DnsPacket {
+                op: DnsOp::Query | DnsOp::Register,
+                ..
+            }),
+            L3Payload::Dns(DnsPacket {
+                op: DnsOp::Response,
+                ..
+            })
+        ) | (
+            L3Payload::Dhcp(junos_core::DhcpPacket {
+                op: DhcpOp::Discover | DhcpOp::Request,
+                ..
+            }),
+            L3Payload::Dhcp(junos_core::DhcpPacket {
+                op: DhcpOp::Offer | DhcpOp::Ack,
+                ..
+            })
+        ) | (
+            L3Payload::Ndp { is_ns: true, .. },
+            L3Payload::Ndp { is_na: true, .. }
+        ) | (
+            L3Payload::Ndp { is_rs: true, .. },
+            L3Payload::Ndp { is_ra: true, .. }
+        ) | (
+            L3Payload::Capwap { ok: false, .. },
+            L3Payload::Capwap { ok: true, .. }
+        )
+    )
+}
+
 fn diff_l3_layers(in_f: &EthernetFrame, out_f: &EthernetFrame) -> Option<String> {
     let mut notes = Vec::new();
+    let in_outer_esp = frame_is_outer_esp(in_f);
+    let out_outer_esp = frame_is_outer_esp(out_f);
+
+    if !in_outer_esp && out_outer_esp {
+        if let Some(esp) = &out_f.esp {
+            notes.push(format!("IPsec ESP Encap (SPI=0x{:08x})", esp.spi));
+        } else {
+            notes.push("IPsec ESP Encap".to_string());
+        }
+        return Some(notes.join(" | "));
+    }
+    if in_outer_esp && !out_outer_esp {
+        if let Some(esp) = &in_f.esp {
+            notes.push(format!("IPsec ESP Decap (SPI=0x{:08x})", esp.spi));
+        } else {
+            notes.push("IPsec ESP Decap".to_string());
+        }
+        return Some(notes.join(" | "));
+    }
+    if is_icmp_error_transition(in_f, out_f) {
+        notes.push("ICMP Error".to_string());
+        return Some(notes.join(" | "));
+    }
+    if is_local_reply_transition(in_f, out_f) {
+        notes.push("Local Reply".to_string());
+        return Some(notes.join(" | "));
+    }
+
     match (&in_f.payload, &out_f.payload) {
         (L2Payload::Ipv4(a), L2Payload::Ipv4(b)) => {
             if a.src_ip != b.src_ip {
@@ -860,14 +1093,15 @@ fn diff_l3_layers(in_f: &EthernetFrame, out_f: &EthernetFrame) -> Option<String>
         }
         _ => {}
     }
-    match (&in_f.esp, &out_f.esp) {
-        (None, Some(esp)) => {
-            notes.push(format!("IPsec ESP Encapsulate (SPI=0x{:08x})", esp.spi));
-        }
-        (Some(esp), None) => {
-            notes.push(format!("IPsec ESP Decapsulate (SPI=0x{:08x})", esp.spi));
-        }
-        _ => {}
+    if in_f.dscp != out_f.dscp {
+        notes.push(format!("DSCP {} -> {}", in_f.dscp, out_f.dscp));
+    }
+    if in_f.df != out_f.df {
+        notes.push(format!(
+            "DF {} -> {}",
+            if in_f.df { 1 } else { 0 },
+            if out_f.df { 1 } else { 0 }
+        ));
     }
     if notes.is_empty() {
         None
@@ -1010,21 +1244,37 @@ fn format_l4_layer(frame: &EthernetFrame) -> String {
 
 fn diff_l4_layers(in_f: &EthernetFrame, out_f: &EthernetFrame) -> Option<String> {
     let mut notes = Vec::new();
-    if let (Some((p1, s1, d1)), Some((p2, s2, d2))) =
-        (extract_l4_ports(in_f), extract_l4_ports(out_f))
-    {
-        if p1 == p2 {
-            if s1 != s2 {
-                notes.push(format!("PAT Src Port ({s1} -> {s2})"));
-            }
-            if d1 != d2 {
-                notes.push(format!("DNAT Dst Port ({d1} -> {d2})"));
+    let in_outer_esp = frame_is_outer_esp(in_f);
+    let out_outer_esp = frame_is_outer_esp(out_f);
+    if !in_outer_esp && out_outer_esp {
+        return Some("IPsec ESP Encap".to_string());
+    }
+    if in_outer_esp && !out_outer_esp {
+        return Some("IPsec ESP Decap".to_string());
+    }
+    if is_icmp_error_transition(in_f, out_f) {
+        return Some("ICMP Error".to_string());
+    }
+    let local_reply = is_local_reply_transition(in_f, out_f);
+    if local_reply {
+        notes.push("Local Reply".to_string());
+    } else {
+        if let (Some((p1, s1, d1)), Some((p2, s2, d2))) =
+            (extract_l4_ports(in_f), extract_l4_ports(out_f))
+        {
+            if p1 == p2 {
+                if s1 != s2 {
+                    notes.push(format!("PAT Src Port ({s1} -> {s2})"));
+                }
+                if d1 != d2 {
+                    notes.push(format!("DNAT Dst Port ({d1} -> {d2})"));
+                }
             }
         }
-    }
-    if let (Some(id1), Some(id2)) = (extract_icmp_id(in_f), extract_icmp_id(out_f)) {
-        if id1 != id2 {
-            notes.push(format!("PAT ICMP ID ({id1} -> {id2})"));
+        if let (Some(id1), Some(id2)) = (extract_icmp_id(in_f), extract_icmp_id(out_f)) {
+            if id1 != id2 {
+                notes.push(format!("PAT ICMP ID ({id1} -> {id2})"));
+            }
         }
     }
     if in_f.tcp_flags != out_f.tcp_flags {
@@ -1134,12 +1384,36 @@ fn format_l7_from_l3(payload: &L3Payload) -> String {
 
 /// Formats a complete human-readable OSI Layer 1–7 + Processing Decisions report for clipboard copy.
 pub fn format_trace_summary_for_clipboard(rec: &PacketTraceRecord) -> String {
+    format_trace_summary_for_clipboard_for_output(rec, 0, None)
+}
+
+/// Formats a complete human-readable OSI Layer 1–7 + Processing Decisions report for a specific
+/// selected egress output index and optional device metadata.
+pub fn format_trace_summary_for_clipboard_for_output(
+    rec: &PacketTraceRecord,
+    output_idx: usize,
+    dev: Option<&Device>,
+) -> String {
     let mut out = Vec::new();
+    let egress_tag = if rec.outputs.len() > 1 {
+        let clamped = if output_idx < rec.outputs.len() {
+            output_idx
+        } else {
+            0
+        };
+        format!(
+            " | Egress View: #{} ({})",
+            clamped + 1,
+            rec.outputs[clamped].0
+        )
+    } else {
+        String::new()
+    };
     out.push(format!(
-        "=== Trace #{} | Frame #{} | Device: {} | Ingress: {} | Tick: {} ===",
-        rec.id, rec.frame_id, rec.device_name, rec.ingress_if, rec.tick
+        "=== Trace #{} | Frame #{} | Device: {} | Ingress: {} | Tick: {}{} ===",
+        rec.id, rec.frame_id, rec.device_name, rec.ingress_if, rec.tick, egress_tag
     ));
-    for row in build_osi_layer_comparison(rec) {
+    for row in build_osi_layer_comparison_for_output_with_device(rec, output_idx, dev) {
         let delta = row
             .change_note
             .as_deref()
@@ -1321,11 +1595,15 @@ fn encode_l3_payload_v4(
     payload: &L3Payload,
     frame: &EthernetFrame,
 ) -> (u8, Vec<u8>) {
-    if frame.esp.is_some() || protocol == 50 {
+    if protocol == 50 {
         return (50, encode_esp_payload(frame));
     }
     match payload {
         L3Payload::Icmp(icmp) => {
+            let is_error = matches!(
+                icmp,
+                IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable
+            );
             let (icmp_type, icmp_code, rest_hdr) = match icmp {
                 IcmpPacket::EchoRequest { id, seq } => {
                     let mut r = [0u8; 4];
@@ -1348,7 +1626,7 @@ fn encode_l3_payload_v4(
             body.extend_from_slice(&[0, 0]); // checksum placeholder
             body.extend_from_slice(&rest_hdr);
             if let Some(emb) = frame.icmp_embedded_v4 {
-                // Embed synthetic 20-byte IPv4 header + 8-byte original L4 header
+                // Embed valid 20-byte IPv4 header + 8-byte original L4/ICMP header
                 let mut inner_ip = vec![
                     0x45,
                     0x00,
@@ -1368,9 +1646,33 @@ fn encode_l3_payload_v4(
                 let csum = rfc1071_checksum(&inner_ip);
                 inner_ip[10..12].copy_from_slice(&csum.to_be_bytes());
                 body.extend_from_slice(&inner_ip);
-                body.extend_from_slice(&emb.orig_src_port.to_be_bytes());
-                body.extend_from_slice(&emb.orig_dst_port.to_be_bytes());
-                body.extend_from_slice(&[0, 8, 0, 0]);
+                if emb.orig_proto == 1 {
+                    // RFC 792: ICMP header has Type(1), Code(1), Checksum(2), ID(2 at 4..6), Seq(2 at 6..8)
+                    let mut inner_icmp = [8u8, 0, 0, 0, 0, 0, 0, 0];
+                    inner_icmp[4..6].copy_from_slice(&emb.orig_src_port.to_be_bytes());
+                    inner_icmp[6..8].copy_from_slice(&emb.orig_dst_port.to_be_bytes());
+                    let icsum = rfc1071_checksum(&inner_icmp);
+                    inner_icmp[2..4].copy_from_slice(&icsum.to_be_bytes());
+                    body.extend_from_slice(&inner_icmp);
+                } else {
+                    body.extend_from_slice(&emb.orig_src_port.to_be_bytes());
+                    body.extend_from_slice(&emb.orig_dst_port.to_be_bytes());
+                    body.extend_from_slice(&[0, 8, 0, 0]);
+                }
+            } else if is_error {
+                // Valid minimal 20-byte IPv4 header + 8-byte original ICMP payload
+                let mut inner_ip = vec![
+                    0x45, 0x00, 0x00, 28, 0x00, 0x01, 0x00, 0x00, 0x01, 1, 0x00, 0x00,
+                ];
+                inner_ip.extend_from_slice(&dst_ip.octets());
+                inner_ip.extend_from_slice(&src_ip.octets());
+                let csum = rfc1071_checksum(&inner_ip);
+                inner_ip[10..12].copy_from_slice(&csum.to_be_bytes());
+                body.extend_from_slice(&inner_ip);
+                let mut inner_icmp = [8u8, 0, 0, 0, 0, 0, 0, 0];
+                let icsum = rfc1071_checksum(&inner_icmp);
+                inner_icmp[2..4].copy_from_slice(&icsum.to_be_bytes());
+                body.extend_from_slice(&inner_icmp);
             } else {
                 body.extend_from_slice(b"LJLPING!");
             }
@@ -1441,8 +1743,8 @@ fn encode_l3_payload_v4(
                 DhcpOp::Ack => (67, 68, 2u8, 5u8),
                 DhcpOp::Release => (68, 67, 1u8, 7u8),
             };
-            // Minimal BOOTP/DHCP header (240B + magic cookie + Opt53 + End)
-            let mut dhcp = vec![0u8; 244];
+            // Standard BOOTP/DHCP header (240B) + DHCP magic cookie + Options 53/1/3/6/54 + End(255)
+            let mut dhcp = vec![0u8; 240];
             dhcp[0] = op_code;
             dhcp[1] = 1; // Ethernet
             dhcp[2] = 6; // HLEN
@@ -1454,10 +1756,39 @@ fn encode_l3_payload_v4(
             }
             dhcp[28..34].copy_from_slice(&d.client_mac.0);
             dhcp[236..240].copy_from_slice(&[99, 130, 83, 99]); // DHCP magic cookie
-            dhcp[240] = 53;
-            dhcp[241] = 1;
-            dhcp[242] = msg_type;
-            dhcp[243] = 255;
+            // Option 53: DHCP Message Type
+            dhcp.extend_from_slice(&[53, 1, msg_type]);
+            // Option 1: Subnet Mask
+            if let Some(yiaddr) = d.offered_ip {
+                let mask = Ipv4Cidr {
+                    addr: yiaddr,
+                    prefix_len: d.prefix_len,
+                }
+                .mask();
+                dhcp.push(1);
+                dhcp.push(4);
+                dhcp.extend_from_slice(&Ipv4Addr::from(mask).octets());
+            }
+            // Option 3: Router
+            if let Some(gw) = d.gateway {
+                dhcp.push(3);
+                dhcp.push(4);
+                dhcp.extend_from_slice(&gw.octets());
+            }
+            // Option 6: Domain Name Server
+            if let Some(dns) = d.dns {
+                dhcp.push(6);
+                dhcp.push(4);
+                dhcp.extend_from_slice(&dns.octets());
+            }
+            // Option 54: Server Identifier
+            if let Some(srv) = d.server_ip {
+                dhcp.push(54);
+                dhcp.push(4);
+                dhcp.extend_from_slice(&srv.octets());
+            }
+            // Option 255: End
+            dhcp.push(255);
             let mut dg = encode_udp_datagram(sp, dp, &dhcp);
             let csum = pseudo_checksum_v4(src_ip, dst_ip, 17, &dg);
             let final_csum = if csum == 0 { 0xffff } else { csum };
@@ -1491,11 +1822,15 @@ fn encode_l3_payload_v6(
     payload: &L3Payload,
     frame: &EthernetFrame,
 ) -> (u8, Vec<u8>) {
-    if frame.esp.is_some() || next_header == 50 {
+    if next_header == 50 {
         return (50, encode_esp_payload(frame));
     }
     match payload {
         L3Payload::Icmp(icmp) => {
+            let is_error = matches!(
+                icmp,
+                IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable
+            );
             let (t, c, rest) = match icmp {
                 IcmpPacket::EchoRequest { id, seq } => {
                     let mut r = [0u8; 4];
@@ -1512,12 +1847,46 @@ fn encode_l3_payload_v6(
                 IcmpPacket::TimeExceeded => (3u8, frame.icmp_code.unwrap_or(0), [0u8; 4]),
                 IcmpPacket::DestUnreachable => (1u8, frame.icmp_code.unwrap_or(0), [0u8; 4]),
             };
-            let mut body = Vec::with_capacity(16);
+            let mut body = Vec::with_capacity(56);
             body.push(t);
             body.push(c);
             body.extend_from_slice(&[0, 0]);
             body.extend_from_slice(&rest);
-            body.extend_from_slice(b"LJLV6PNG");
+            if let Some(emb) = frame.icmp_embedded_v6 {
+                // Embed valid 40-byte IPv6 header + 8-byte original L4/ICMPv6 header
+                body.extend_from_slice(&0x6000_0000u32.to_be_bytes()); // Version=6, TC=0, FL=0
+                body.extend_from_slice(&8u16.to_be_bytes()); // Payload length = 8
+                body.push(emb.orig_proto);
+                body.push(1); // Hop Limit = 1
+                body.extend_from_slice(&emb.orig_src.octets());
+                body.extend_from_slice(&emb.orig_dst.octets());
+                if emb.orig_proto == 58 {
+                    let mut inner_icmp6 = [128u8, 0, 0, 0, 0, 0, 0, 0];
+                    inner_icmp6[4..6].copy_from_slice(&emb.orig_src_port.to_be_bytes());
+                    inner_icmp6[6..8].copy_from_slice(&emb.orig_dst_port.to_be_bytes());
+                    let icsum = pseudo_checksum_v6(emb.orig_src, emb.orig_dst, 58, &inner_icmp6);
+                    inner_icmp6[2..4].copy_from_slice(&icsum.to_be_bytes());
+                    body.extend_from_slice(&inner_icmp6);
+                } else {
+                    body.extend_from_slice(&emb.orig_src_port.to_be_bytes());
+                    body.extend_from_slice(&emb.orig_dst_port.to_be_bytes());
+                    body.extend_from_slice(&[0, 8, 0, 0]);
+                }
+            } else if is_error {
+                // Valid minimal 40-byte IPv6 header + 8-byte ICMPv6 Echo header
+                body.extend_from_slice(&0x6000_0000u32.to_be_bytes());
+                body.extend_from_slice(&8u16.to_be_bytes());
+                body.push(58);
+                body.push(1);
+                body.extend_from_slice(&dst_ip.octets());
+                body.extend_from_slice(&src_ip.octets());
+                let mut inner_icmp6 = [128u8, 0, 0, 0, 0, 0, 0, 0];
+                let icsum = pseudo_checksum_v6(dst_ip, src_ip, 58, &inner_icmp6);
+                inner_icmp6[2..4].copy_from_slice(&icsum.to_be_bytes());
+                body.extend_from_slice(&inner_icmp6);
+            } else {
+                body.extend_from_slice(b"LJLV6PNG");
+            }
             let csum = pseudo_checksum_v6(src_ip, dst_ip, 58, &body);
             body[2..4].copy_from_slice(&csum.to_be_bytes());
             (58, body)
@@ -1528,8 +1897,8 @@ fn encode_l3_payload_v6(
             is_ns,
             is_na,
             target,
+            prefix,
             mac,
-            ..
         } => {
             let ndp_type = if *is_rs {
                 133u8
@@ -1542,7 +1911,7 @@ fn encode_l3_payload_v6(
             } else {
                 135u8
             };
-            let mut body = Vec::with_capacity(32);
+            let mut body = Vec::with_capacity(64);
             body.push(ndp_type);
             body.push(0); // code
             body.extend_from_slice(&[0, 0]); // checksum
@@ -1563,6 +1932,17 @@ fn encode_l3_payload_v6(
                     body.push(1);
                     body.push(1);
                     body.extend_from_slice(&m.0);
+                }
+                if let Some(pfx) = prefix {
+                    // RFC 4861 Section 4.6.2 Prefix Information Option (Type=3, Length=4 -> 32 bytes)
+                    body.push(3);
+                    body.push(4);
+                    body.push(pfx.prefix_len);
+                    body.push(0xc0); // On-link (L) + Autonomous (A)
+                    body.extend_from_slice(&2_592_000u32.to_be_bytes()); // Valid Lifetime
+                    body.extend_from_slice(&604_800u32.to_be_bytes()); // Preferred Lifetime
+                    body.extend_from_slice(&0u32.to_be_bytes()); // Reserved2
+                    body.extend_from_slice(&pfx.addr.octets());
                 }
             } else {
                 body.extend_from_slice(&[0u8; 4]);
@@ -1666,7 +2046,7 @@ pub fn encode_ethernet_frame_bytes(frame: &EthernetFrame) -> Vec<u8> {
             L2Payload::Ipv6(_) => 0x86dd,
             L2Payload::Lldp { .. } => 0x88cc,
             L2Payload::Eapol { .. } => 0x888e,
-            L2Payload::Bpdu { .. } => frame.ethertype.max(0x0026),
+            L2Payload::Bpdu { .. } => 0x0027,
         }
     };
     bytes.extend_from_slice(&wire_ethertype.to_be_bytes());
@@ -1702,17 +2082,24 @@ pub fn encode_ethernet_frame_bytes(frame: &EthernetFrame) -> Vec<u8> {
             bytes.extend_from_slice(&arp.target_ip.octets());
         }
         L2Payload::Ipv4(ip) => {
-            let eff_src = frame
-                .esp
-                .as_ref()
-                .and_then(|e| e.outer_src)
-                .unwrap_or(ip.src_ip);
-            let eff_dst = frame
-                .esp
-                .as_ref()
-                .and_then(|e| e.outer_dst)
-                .unwrap_or(ip.dst_ip);
-            let (eff_proto, l4) = encode_l3_payload_v4(eff_src, eff_dst, ip.protocol, &ip.payload, frame);
+            let (eff_src, eff_dst) = if ip.protocol == 50 {
+                (
+                    frame
+                        .esp
+                        .as_ref()
+                        .and_then(|e| e.outer_src)
+                        .unwrap_or(ip.src_ip),
+                    frame
+                        .esp
+                        .as_ref()
+                        .and_then(|e| e.outer_dst)
+                        .unwrap_or(ip.dst_ip),
+                )
+            } else {
+                (ip.src_ip, ip.dst_ip)
+            };
+            let (eff_proto, l4) =
+                encode_l3_payload_v4(eff_src, eff_dst, ip.protocol, &ip.payload, frame);
             let total_len = (20 + l4.len()).min(u16::MAX as usize) as u16;
             let mut ip_hdr = Vec::with_capacity(20);
             ip_hdr.push(0x45); // Version=4, IHL=5
@@ -1782,20 +2169,29 @@ pub fn encode_ethernet_frame_bytes(frame: &EthernetFrame) -> Vec<u8> {
         L2Payload::Eapol {
             username, success, ..
         } => {
-            let body = username.as_bytes();
             bytes.push(2); // EAPOL version 2
             bytes.push(0); // EAP-Packet
-            let eap_len = (4 + body.len()) as u16;
-            bytes.extend_from_slice(&eap_len.to_be_bytes());
-            let eap_code = match success {
-                Some(true) => 3u8,  // Success
-                Some(false) => 4u8, // Failure
-                None => 2u8,        // Response
-            };
-            bytes.push(eap_code);
-            bytes.push((frame.id & 0xff) as u8);
-            bytes.extend_from_slice(&eap_len.to_be_bytes());
-            bytes.extend_from_slice(body);
+            match success {
+                Some(ok) => {
+                    // RFC 3748 Section 4.2: EAP Success (3) / Failure (4) have Length=4 and zero payload
+                    let eap_len = 4u16;
+                    bytes.extend_from_slice(&eap_len.to_be_bytes());
+                    bytes.push(if *ok { 3u8 } else { 4u8 });
+                    bytes.push((frame.id & 0xff) as u8);
+                    bytes.extend_from_slice(&eap_len.to_be_bytes());
+                }
+                None => {
+                    // RFC 3748 Section 4.1 & 5.1: EAP Response (2) with Type=1 (Identity) + username
+                    let body = username.as_bytes();
+                    let eap_len = (5 + body.len()).min(u16::MAX as usize) as u16;
+                    bytes.extend_from_slice(&eap_len.to_be_bytes());
+                    bytes.push(2u8); // EAP Response
+                    bytes.push((frame.id & 0xff) as u8);
+                    bytes.extend_from_slice(&eap_len.to_be_bytes());
+                    bytes.push(1u8); // Type = 1 (Identity)
+                    bytes.extend_from_slice(&body[..(eap_len as usize - 5)]);
+                }
+            }
         }
     }
 
@@ -1839,18 +2235,8 @@ pub fn export_traces_to_pcap(records: &[PacketTraceRecord]) -> Vec<u8> {
 // ============================================================================
 
 pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
-    let filtered_indices: Vec<usize> = app
-        .engine
-        .trace_log
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| app.inspector_filter.matches_record(r))
-        .map(|(idx, _)| idx)
-        .collect();
-    let filtered_ids: Vec<u64> = filtered_indices
-        .iter()
-        .map(|&idx| app.engine.trace_log[idx].id)
-        .collect();
+    app.inspector_filter_cache
+        .ensure_updated(&app.engine.trace_log, &app.inspector_filter);
     let total_count = app.engine.trace_log.len();
 
     // Toolbar row: Mode + Playback + Speed + Prev/Next + Copy + Export .pcap + Clear
@@ -1923,16 +2309,35 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
             }
         }
 
+        app.inspector_filter_cache
+            .ensure_updated(&app.engine.trace_log, &app.inspector_filter);
+
         ui.separator();
-        let can_prev = !filtered_ids.is_empty()
-            && app.selected_trace_id != filtered_ids.first().copied();
-        let can_next = !filtered_ids.is_empty()
-            && app.selected_trace_id != filtered_ids.last().copied();
+        let first_filtered_id = app
+            .inspector_filter_cache
+            .filtered_indices
+            .first()
+            .and_then(|&idx| app.engine.trace_log.get(idx))
+            .map(|r| r.id);
+        let last_filtered_id = app
+            .inspector_filter_cache
+            .filtered_indices
+            .last()
+            .and_then(|&idx| app.engine.trace_log.get(idx))
+            .map(|r| r.id);
+        let can_prev = first_filtered_id.is_some() && app.selected_trace_id != first_filtered_id;
+        let can_next = last_filtered_id.is_some() && app.selected_trace_id != last_filtered_id;
         if ui
             .add_enabled(can_prev, egui::Button::new("< Prev"))
             .on_hover_text("Step back to previous event")
             .clicked()
         {
+            let filtered_ids: Vec<u64> = app
+                .inspector_filter_cache
+                .filtered_indices
+                .iter()
+                .map(|&idx| app.engine.trace_log[idx].id)
+                .collect();
             app.selected_trace_id = navigate_trace_selection(&filtered_ids, app.selected_trace_id, -1);
             app.selected_inflight_frame = None;
             app.inspector_selected_output_idx = 0;
@@ -1942,6 +2347,12 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
             .on_hover_text("Step forward to next event")
             .clicked()
         {
+            let filtered_ids: Vec<u64> = app
+                .inspector_filter_cache
+                .filtered_indices
+                .iter()
+                .map(|&idx| app.engine.trace_log[idx].id)
+                .collect();
             app.selected_trace_id = navigate_trace_selection(&filtered_ids, app.selected_trace_id, 1);
             app.selected_inflight_frame = None;
             app.inspector_selected_output_idx = 0;
@@ -1955,14 +2366,22 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
         {
             if let Some(tid) = app.selected_trace_id {
                 if let Some(rec) = app.engine.trace_log.iter().find(|r| r.id == tid) {
-                    ui.ctx().copy_text(format_trace_summary_for_clipboard(rec));
+                    let dev = app.topology.devices.get(&rec.device_id);
+                    ui.ctx().copy_text(format_trace_summary_for_clipboard_for_output(
+                        rec,
+                        app.inspector_selected_output_idx,
+                        dev,
+                    ));
                     app.status_banner = format!("Copied Trace #{tid} OSI summary to clipboard");
                 }
             }
         }
 
         if ui
-            .add_enabled(!filtered_indices.is_empty(), egui::Button::new("Export .pcap"))
+            .add_enabled(
+                !app.inspector_filter_cache.filtered_indices.is_empty(),
+                egui::Button::new("Export .pcap"),
+            )
             .on_hover_text("Export filtered events as standard Wireshark libpcap v2.4 (.pcap)")
             .clicked()
         {
@@ -1971,7 +2390,9 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
                 .set_file_name("litejunoslab_capture.pcap")
                 .save_file()
             {
-                let recs: Vec<PacketTraceRecord> = filtered_indices
+                let recs: Vec<PacketTraceRecord> = app
+                    .inspector_filter_cache
+                    .filtered_indices
                     .iter()
                     .map(|&idx| app.engine.trace_log[idx].clone())
                     .collect();
@@ -1995,16 +2416,18 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
         if ui.button("Clear Trace").clicked() {
             app.sim_auto_play = false;
             app.engine.clear_traces();
+            app.inspector_filter_cache.invalidate();
             app.selected_trace_id = None;
             app.selected_inflight_frame = None;
             app.inspector_selected_output_idx = 0;
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let count_lbl = if filtered_indices.len() == total_count {
+            let filtered_len = app.inspector_filter_cache.filtered_indices.len();
+            let count_lbl = if filtered_len == total_count {
                 format!("{total_count} events")
             } else {
-                format!("Showing {} / {total_count} events", filtered_indices.len())
+                format!("Showing {filtered_len} / {total_count} events")
             };
             ui.label(RichText::new(count_lbl).small().color(Color32::GRAY));
         });
@@ -2036,6 +2459,10 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
         }
     });
     ui.separator();
+
+    // Refresh cache if toolbar or filter bar modified trace_log / filter during this frame (O(1) on cache hit)
+    app.inspector_filter_cache
+        .ensure_updated(&app.engine.trace_log, &app.inspector_filter);
 
     ui.columns(2, |cols| {
         // Left column: Next Hop Queue + Virtualized full-capacity Event List (no .take(100)!)
@@ -2072,7 +2499,7 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
                 )
                 .color(Color32::GRAY),
             );
-        } else if filtered_indices.is_empty() {
+        } else if app.inspector_filter_cache.filtered_indices.is_empty() {
             cols[0].label(
                 RichText::new("No trace events match the active filters.")
                     .color(Color32::GRAY),
@@ -2080,13 +2507,14 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
         } else {
             let row_height =
                 cols[0].text_style_height(&egui::TextStyle::Monospace).max(16.0) + 4.0;
-            let total_rows = filtered_indices.len();
+            let total_rows = app.inspector_filter_cache.filtered_indices.len();
             egui::ScrollArea::vertical()
                 .id_salt("trace_list_scroll")
                 .auto_shrink([false, false])
                 .show_rows(&mut cols[0], row_height, total_rows, |ui, row_range| {
                     for row_idx in row_range {
-                        let trace_idx = filtered_indices[total_rows - 1 - row_idx];
+                        let trace_idx =
+                            app.inspector_filter_cache.filtered_indices[total_rows - 1 - row_idx];
                         let rec = &app.engine.trace_log[trace_idx];
                         let selected = app.selected_trace_id == Some(rec.id);
                         let status_col = if rec.dropped_reason.is_some() {
@@ -2168,9 +2596,11 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
                     }
 
                     ui.add_space(4.0);
-                    let osi_rows = build_osi_layer_comparison_for_output(
+                    let dev = app.topology.devices.get(&rec.device_id);
+                    let osi_rows = build_osi_layer_comparison_for_output_with_device(
                         &rec,
                         app.inspector_selected_output_idx,
+                        dev,
                     );
                     render_osi_comparison_table(ui, &osi_rows);
 
@@ -2502,6 +2932,12 @@ fn format_frame_details_styled(frame: &EthernetFrame) -> Vec<(String, Option<Col
         .l3_data_bytes
         .map(|sz| format!(" | Len={sz}B"))
         .unwrap_or_default();
+    let dscp_str = if frame.dscp != 0 {
+        format!(" | DSCP={}", frame.dscp)
+    } else {
+        String::new()
+    };
+    let df_str = if frame.df { " | DF" } else { "" };
     match &frame.payload {
         L2Payload::Arp(a) => {
             lines.push((
@@ -2524,7 +2960,7 @@ fn format_frame_details_styled(frame: &EthernetFrame) -> Vec<(String, Option<Col
             let col = (ip.protocol == 50).then_some(Color32::from_rgb(251, 191, 36));
             lines.push((
                 format!(
-                    "    L3 IPv4: {} -> {} | TTL={} | Proto={} ({proto_name}){len_str} | {l4}",
+                    "    L3 IPv4: {} -> {} | TTL={} | Proto={} ({proto_name}){dscp_str}{df_str}{len_str} | {l4}",
                     ip.src_ip, ip.dst_ip, ip.ttl, ip.protocol
                 ),
                 col,
@@ -2548,7 +2984,7 @@ fn format_frame_details_styled(frame: &EthernetFrame) -> Vec<(String, Option<Col
             let col = (ip6.next_header == 50).then_some(Color32::from_rgb(251, 191, 36));
             lines.push((
                 format!(
-                    "    L3 IPv6: {} -> {} | HopLimit={} | NextHdr={} ({nh_name}){len_str} | {l4}",
+                    "    L3 IPv6: {} -> {} | HopLimit={} | NextHdr={} ({nh_name}){dscp_str}{len_str} | {l4}",
                     ip6.src_ip, ip6.dst_ip, ip6.hop_limit, ip6.next_header
                 ),
                 col,

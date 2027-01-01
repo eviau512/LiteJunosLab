@@ -178,7 +178,8 @@ impl ConfigNode {
             .checked_sub(2)
             .map(|idx| path_to_parent[idx].as_str());
         match parent {
-            "protocol" | "destination-port" | "source-port" | "icmp-type" => {
+            "protocol" | "destination-port" | "source-port" | "icmp-type" | "icmp-code"
+            | "icmp6-type" | "icmp6-code" => {
                 // Multi-value under firewall/policy `from` and security `match`
                 !matches!(grandparent, Some("from") | Some("match"))
             }
@@ -529,6 +530,8 @@ impl ConfigNode {
                     ("source-port", 1),
                     ("icmp-type", 1),
                     ("icmp-code", 1),
+                    ("icmp6-type", 1),
+                    ("icmp6-code", 1),
                     ("inactivity-timeout", 1),
                     ("description", 1),
                 ],
@@ -2168,6 +2171,11 @@ impl JunosConfigState {
                         ));
                     }
                 }
+                if ifs.children.get("st0").is_some_and(|n| n.active) {
+                    return Err(
+                        "error: tunnel interface 'st0' is not supported on Router".into(),
+                    );
+                }
                 for (if_name, if_node) in ifs.ordered_children() {
                     if !if_node.active {
                         continue;
@@ -3168,8 +3176,7 @@ pub fn apply_junos_config(device: &mut Device) {
                 {
                     continue;
                 }
-                if if_name == "st0" && !matches!(device.kind, DeviceKind::Router | DeviceKind::Srx)
-                {
+                if if_name == "st0" && device.kind != DeviceKind::Srx {
                     continue;
                 }
                 if let Some(unit_node) = if_node.children.get("unit").filter(|n| n.active) {
@@ -4796,7 +4803,7 @@ fn is_valid_interface_name_for_kind(
     }
     if if_name == "st0" {
         return match kind {
-            Some(k) => matches!(k, DeviceKind::Router | DeviceKind::Srx),
+            Some(k) => k == DeviceKind::Srx,
             None => true,
         };
     }

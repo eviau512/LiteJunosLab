@@ -67,8 +67,58 @@ pub fn envelope_badge_color(frame: &EthernetFrame) -> Color32 {
     }
 }
 
+/// Computes the unit normal vector perpendicular to the canonical link axis (`min_id -> max_id`)
+/// and the screen-space parallel-link shift (`slot * 14.0 * zoom`) for `link_id`.
+fn parallel_link_normal_and_shift(
+    topo: &Topology,
+    link_id: LinkId,
+    raw_a: Pos2,
+    raw_b: Pos2,
+    a_id: DeviceId,
+    b_id: DeviceId,
+    zoom: f32,
+) -> (Vec2, Vec2) {
+    let (base_a, base_b) = if a_id.0 <= b_id.0 {
+        (raw_a, raw_b)
+    } else {
+        (raw_b, raw_a)
+    };
+    let delta = base_b - base_a;
+    let perp = if delta.length() > 1.0 {
+        let dir_ab = delta.normalized();
+        Vec2::new(-dir_ab.y, dir_ab.x)
+    } else {
+        Vec2::new(0.0, 1.0)
+    };
+
+    let key = (a_id.0.min(b_id.0), a_id.0.max(b_id.0));
+    let mut total_parallel = 0usize;
+    let mut idx_parallel: Option<usize> = None;
+    for (&lid, link) in &topo.links {
+        let lk = (link.a_dev.0.min(link.b_dev.0), link.a_dev.0.max(link.b_dev.0));
+        if lk == key {
+            if lid == link_id {
+                idx_parallel = Some(total_parallel);
+            }
+            total_parallel += 1;
+        }
+    }
+
+    let shift = if total_parallel > 1 && delta.length() > 1.0 {
+        if let Some(idx) = idx_parallel {
+            let slot = idx as f32 - (total_parallel as f32 - 1.0) * 0.5;
+            perp * (slot * 14.0 * zoom)
+        } else {
+            Vec2::ZERO
+        }
+    } else {
+        Vec2::ZERO
+    };
+    (perp, shift)
+}
+
 /// Computes the screen-space bounding box of an in-flight packet envelope using the exact
-/// canvas projection and simulation parking logic.
+/// canvas projection, parallel-link normal offset, and simulation parking logic.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_envelope_rect(
     topo: &Topology,
@@ -89,16 +139,31 @@ pub fn compute_envelope_rect(
             canvas_rect.top() + pan.y + world[1] * zoom,
         )
     };
+    let raw_p1 = to_screen(a.pos);
+    let raw_p2 = to_screen(b.pos);
+    let (perp, link_shift) = parallel_link_normal_and_shift(
+        topo,
+        anim.link_id,
+        raw_p1,
+        raw_p2,
+        anim.from_dev,
+        anim.to_dev,
+        zoom,
+    );
+    let p1 = raw_p1 + link_shift;
+    let p2 = raw_p2 + link_shift;
+
     let t = if is_sim {
         // Park visibly just before destination node when progress == 1.0
         anim.progress.clamp(0.0, 1.0) * 0.78 + 0.11
     } else {
         anim.progress.clamp(0.0, 1.0)
     };
-    let mut center = to_screen(a.pos).lerp(to_screen(b.pos), t);
+    let mut center = p1.lerp(p2, t);
     if stack_total > 1 {
-        let offset = (stack_slot as f32 - (stack_total as f32 - 1.0) * 0.5) * 20.0;
-        center.y += offset;
+        let step = (badge_size.y + 8.0).max(20.0);
+        let offset = (stack_slot as f32 - (stack_total as f32 - 1.0) * 0.5) * step;
+        center += perp * offset;
     }
     Some(
         egui::Align2::CENTER_CENTER
@@ -116,6 +181,24 @@ pub fn hit_test_envelope(envelopes: &[EnvelopeVisual], pointer_pos: Pos2) -> Opt
         .map(|env| env.anim_index)
 }
 
+/// Returns true when the given in-flight canvas envelope matches the currently focused
+/// Packet Inspector selection (either hop-0 in-flight frame or a trace record's inbound/forwarded frame).
+pub fn is_envelope_focused(
+    anim: &InFlightPacket,
+    selected_inflight: Option<&InFlightPacket>,
+    selected_trace_id: Option<u64>,
+    trace_log: &[PacketTraceRecord],
+) -> bool {
+    selected_inflight.is_some_and(|sel| sel.frame.id == anim.frame.id)
+        || selected_trace_id.is_some_and(|tid| {
+            trace_log.iter().any(|r| {
+                r.id == tid
+                    && (r.frame_id == anim.frame.id
+                        || r.outputs.iter().any(|(_, f)| f.id == anim.frame.id))
+            })
+        })
+}
+
 /// Resolves the best matching `PacketTraceRecord::id` in `trace_log` for an in-flight packet.
 pub fn resolve_trace_id_for_inflight(
     trace_log: &[PacketTraceRecord],
@@ -129,11 +212,14 @@ pub fn resolve_trace_id_for_inflight(
     }) {
         return Some(rec.id);
     }
-    // 2. Fall back to the most recent trace record carrying this frame_id
+    // 2. Fall back to the most recent trace record carrying this frame_id (inbound or forwarded output)
     trace_log
         .iter()
         .rev()
-        .find(|r| r.frame_id == anim.frame.id)
+        .find(|r| {
+            r.frame_id == anim.frame.id
+                || r.outputs.iter().any(|(_, out_f)| out_f.id == anim.frame.id)
+        })
         .map(|r| r.id)
 }
 
@@ -601,17 +687,14 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
         let mut still_moving = false;
         let env_font = egui::FontId::monospace(9.5);
 
-        // Count simultaneous envelopes per link pair so badges stack cleanly without overlap
-        let mut env_pair_totals: std::collections::BTreeMap<(u64, u64), usize> =
+        // Count simultaneous envelopes per link_id so badges on the same cable stack cleanly
+        // along the link normal while parallel LAG links already separate via `link_shift`.
+        let mut env_link_totals: std::collections::BTreeMap<LinkId, usize> =
             std::collections::BTreeMap::new();
         for anim in &app.engine.active_animations {
-            let key = (
-                anim.from_dev.0.min(anim.to_dev.0),
-                anim.from_dev.0.max(anim.to_dev.0),
-            );
-            *env_pair_totals.entry(key).or_insert(0) += 1;
+            *env_link_totals.entry(anim.link_id).or_insert(0) += 1;
         }
-        let mut env_pair_seen: std::collections::BTreeMap<(u64, u64), usize> =
+        let mut env_link_seen: std::collections::BTreeMap<LinkId, usize> =
             std::collections::BTreeMap::new();
 
         // Advance progress & compute visual boxes
@@ -624,13 +707,9 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
                     still_moving = true;
                 }
             }
-            let key = (
-                anim.from_dev.0.min(anim.to_dev.0),
-                anim.from_dev.0.max(anim.to_dev.0),
-            );
-            let total_on_pair = env_pair_totals.get(&key).copied().unwrap_or(1);
+            let total_on_link = env_link_totals.get(&anim.link_id).copied().unwrap_or(1);
             let slot_idx = {
-                let e = env_pair_seen.entry(key).or_insert(0);
+                let e = env_link_seen.entry(anim.link_id).or_insert(0);
                 let cur = *e;
                 *e += 1;
                 cur
@@ -648,27 +727,23 @@ pub fn draw_canvas(ui: &mut egui::Ui, app: &mut LabApp) {
                 is_sim,
                 galley.size(),
                 slot_idx,
-                total_on_pair,
+                total_on_link,
             ) else {
                 continue;
             };
 
             let env_resp = ui.interact(
                 box_rect,
-                ui.id().with(("pkt_env", idx, anim.frame.id)),
+                ui.id().with(("pkt_env", anim.frame.id, anim.link_id.0, anim.to_dev.0)),
                 Sense::click(),
             );
             let is_hovered = env_resp.hovered();
-            let is_focused = app
-                .selected_inflight_frame
-                .as_ref()
-                .is_some_and(|sel| sel.frame.id == anim.frame.id)
-                || app.selected_trace_id.is_some_and(|tid| {
-                    app.engine
-                        .trace_log
-                        .iter()
-                        .any(|r| r.id == tid && r.frame_id == anim.frame.id)
-                });
+            let is_focused = is_envelope_focused(
+                anim,
+                app.selected_inflight_frame.as_ref(),
+                app.selected_trace_id,
+                &app.engine.trace_log,
+            );
 
             painter.rect_filled(box_rect, 5.0, badge_col);
             let border = if is_hovered {

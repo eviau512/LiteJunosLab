@@ -1222,3 +1222,155 @@ fn test_r3_push_v6_trace_unique_ids_eviction_outputs_sim_mode_and_full_filter_co
         "IPv6 filter `then packet-mode` must bypass SRX deny-all and return 200 OK: {pktmode_ok:?}"
     );
 }
+
+// ============================================================================
+// T0-03 (r3_adv_3): PC IPv6 `probe_ipv6_l4` enforces SRX `to-zone junos-host`
+// ============================================================================
+
+#[test]
+fn test_r3_adv_3_ipv6_probe_l4_enforces_junos_host_policy() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+
+    let pc = topo.add_device(DeviceKind::Pc, [-150.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    topo.connect(pc, "eth0", srx, "ge-0/0/0").unwrap();
+
+    if let Some(d) = topo.devices.get_mut(&pc) {
+        d.name = "PC-V6".into();
+        if let Some(h) = &mut d.host {
+            h.eth0_ipv6 = "2001:db8:1::10/64".parse().ok();
+            h.ipv6_gateway = "2001:db8:1::1".parse().ok();
+            h.ipv6_dns = "2001:db8:1::1".parse().ok();
+        }
+        HostState::apply_to_device_interfaces(d);
+    }
+
+    // Configure SRX via real CLI: allow host-inbound `http` & `dns` on `trust`,
+    // then explicitly DENY `junos-http` and `junos-dns-udp` in `from-zone trust to-zone junos-host`!
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "configure",
+            "set system host-name SRX-V6",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+            "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services http",
+            "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services dns",
+            "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services ping",
+            "set security policies from-zone trust to-zone junos-host policy deny-web-dns match source-address any destination-address any application [ junos-http junos-dns-udp ]",
+            "set security policies from-zone trust to-zone junos-host policy deny-web-dns then deny",
+            "set security policies from-zone trust to-zone junos-host policy deny-web-dns then log session-init",
+            "commit",
+        ],
+    );
+
+    // 1. IPv6 HTTP to SRX [2001:db8:1::1] MUST be denied by `to-zone junos-host` policy!
+    let trace_http_deny = engine.trace_log.len();
+    let http_denied = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:1::1]/");
+    assert!(
+        matches!(http_denied, BrowserFetchResult::Error(ref e) if e.contains("junos-host") && e.contains("deny-web-dns")),
+        "IPv6 browser_fetch to SRX must be denied by `to-zone junos-host`: {http_denied:?}"
+    );
+    assert!(
+        engine.trace_log[trace_http_deny..].iter().any(|r| {
+            r.device_id == srx
+                && r.dropped_reason
+                    .as_deref()
+                    .is_some_and(|d| d.contains("junos-host") && d.contains("deny-web-dns"))
+        }),
+        "Trace must record drop decision for denied IPv6 HTTP junos-host policy"
+    );
+
+    // 2. IPv6 DNS query to SRX [2001:db8:1::1] MUST also be denied by `to-zone junos-host` policy!
+    let trace_dns_deny = engine.trace_log.len();
+    let dns_denied = resolve_hostname_v6(&mut topo, &mut engine, pc, "srx.lab");
+    assert!(
+        dns_denied
+            .as_ref()
+            .is_err_and(|e| e.contains("junos-host") && e.contains("deny-web-dns")),
+        "IPv6 DNS query to SRX must be denied by `to-zone junos-host`: {dns_denied:?}"
+    );
+    assert!(
+        engine.trace_log[trace_dns_deny..].iter().any(|r| {
+            r.device_id == srx
+                && r.dropped_reason
+                    .as_deref()
+                    .is_some_and(|d| d.contains("junos-host") && d.contains("deny-web-dns"))
+        }),
+        "Trace must record drop decision for denied IPv6 DNS junos-host policy"
+    );
+    assert!(
+        topo.devices[&srx]
+            .security
+            .security_logs
+            .iter()
+            .any(|l| l.contains("RT_FLOW_SESSION_DENY") && l.contains("junos-host")),
+        "SRX security_logs must record RT_FLOW_SESSION_DENY for junos-host deny"
+    );
+
+    // 3. Switch `to-zone junos-host` policy from `deny` to `permit` via real CLI!
+    run_junos_cmds(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "configure",
+            "delete security policies from-zone trust to-zone junos-host policy deny-web-dns then deny",
+            "set security policies from-zone trust to-zone junos-host policy deny-web-dns then permit",
+            "commit",
+        ],
+    );
+
+    // 4. Both IPv6 HTTP and IPv6 DNS now PASS the `junos-host` policy and are delivered to SRX!
+    let trace_http_ok = engine.trace_log.len();
+    let http_after = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:1::1]/");
+    assert!(
+        matches!(http_after, BrowserFetchResult::Error(ref e) if !e.contains("junos-host") && !e.contains("Security")),
+        "After permitting junos-host, IPv6 HTTP must not be blocked by policy: {http_after:?}"
+    );
+    assert!(
+        engine.trace_log[trace_http_ok..].iter().any(|r| {
+            r.device_id == srx
+                && r.dropped_reason.is_none()
+                && r.decisions
+                    .iter()
+                    .any(|d| d.contains("Security junos-host policy 'deny-web-dns' permit"))
+                && r.decisions
+                    .iter()
+                    .any(|d| d.contains("Delivered IPv6 TCP packet to [2001:db8:1::1]:80"))
+        }),
+        "Trace must show junos-host permit and local delivery for IPv6 HTTP"
+    );
+
+    let trace_dns_ok = engine.trace_log.len();
+    let dns_after = resolve_hostname_v6(&mut topo, &mut engine, pc, "srx.lab");
+    assert!(
+        dns_after
+            .as_ref()
+            .is_err_and(|e| !e.contains("junos-host") && !e.contains("Security")),
+        "After permitting junos-host, IPv6 DNS must not be blocked by policy: {dns_after:?}"
+    );
+    assert!(
+        engine.trace_log[trace_dns_ok..].iter().any(|r| {
+            r.device_id == srx
+                && r.dropped_reason.is_none()
+                && r.decisions
+                    .iter()
+                    .any(|d| d.contains("Security junos-host policy 'deny-web-dns' permit"))
+                && r.decisions
+                    .iter()
+                    .any(|d| d.contains("Delivered IPv6 UDP packet to [2001:db8:1::1]:53"))
+        }),
+        "Trace must show junos-host permit and local delivery for IPv6 DNS"
+    );
+    assert!(
+        topo.devices[&srx]
+            .security
+            .security_logs
+            .iter()
+            .any(|l| l.contains("RT_FLOW_SESSION_CREATE") && l.contains("junos-host")),
+        "SRX security_logs must record RT_FLOW_SESSION_CREATE for junos-host permit"
+    );
+}

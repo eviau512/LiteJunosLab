@@ -3270,22 +3270,61 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     CliOutput::ok(filtered)
 }
 
-fn ospf_device_router_id(dev: &Device) -> Ipv4Addr {
+fn ospf_device_router_id_for(dev: &Device, vrf: Option<&str>) -> Ipv4Addr {
     let active = effective_active_config(dev);
+    if let Some(ri) = vrf {
+        if let Some(rid) = active
+            .get_path(&[
+                "routing-instances".into(),
+                ri.into(),
+                "routing-options".into(),
+                "router-id".into(),
+            ])
+            .filter(|n| n.active)
+            .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+            .and_then(|(k, _)| k.parse::<Ipv4Addr>().ok())
+        {
+            return rid;
+        }
+    }
     active
         .get_path(&["routing-options".into(), "router-id".into()])
         .filter(|n| n.active)
         .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
         .and_then(|(k, _)| k.parse::<Ipv4Addr>().ok())
         .or_else(|| dev.interfaces.get("lo0").and_then(|i| i.ipv4.first()).map(|c| c.addr))
+        .or_else(|| {
+            vrf.and_then(|_| dev.l3_ips_in_vrf(vrf).first().map(|(_, c)| c.addr))
+        })
         .or_else(|| dev.primary_l3_ips().first().map(|(_, c)| c.addr))
         .unwrap_or(Ipv4Addr::UNSPECIFIED)
 }
 
-fn ospf_if_node_for<'a>(active: &'a ConfigNode, area_norm: &str, ifn: &str) -> Option<&'a ConfigNode> {
-    let areas = active
-        .get_path(&["protocols".into(), "ospf".into(), "area".into()])
-        .filter(|n| n.active)?;
+fn ospf_device_router_id(dev: &Device) -> Ipv4Addr {
+    ospf_device_router_id_for(dev, None)
+}
+
+fn ospf_if_node_for<'a>(
+    active: &'a ConfigNode,
+    vrf: Option<&str>,
+    area_norm: &str,
+    ifn: &str,
+) -> Option<&'a ConfigNode> {
+    let areas = if let Some(ri) = vrf {
+        active
+            .get_path(&[
+                "routing-instances".into(),
+                ri.into(),
+                "protocols".into(),
+                "ospf".into(),
+                "area".into(),
+            ])
+            .filter(|n| n.active)?
+    } else {
+        active
+            .get_path(&["protocols".into(), "ospf".into(), "area".into()])
+            .filter(|n| n.active)?
+    };
     let base = ifn.strip_suffix(".0").unwrap_or(ifn);
     let unit0 = format!("{base}.0");
     for (aid, anode) in areas.ordered_children() {
@@ -3308,18 +3347,147 @@ fn ospf_if_node_for<'a>(active: &'a ConfigNode, area_norm: &str, ifn: &str) -> O
     None
 }
 
+fn ospf_iface_vrf<'a>(dev: &'a Device, ifn: &str) -> Option<&'a str> {
+    let base = ifn.strip_suffix(".0").unwrap_or(ifn);
+    dev.interfaces
+        .get(ifn)
+        .or_else(|| dev.interfaces.get(base))
+        .and_then(|i| i.routing_instance.as_deref())
+}
+
+fn resolve_ospf_elected_router_id(
+    topo: &Topology,
+    dev: &Device,
+    vrf: Option<&str>,
+    ifn: &str,
+    elected_ip_or_rid: Option<Ipv4Addr>,
+) -> Ipv4Addr {
+    let Some(ip) = elected_ip_or_rid else {
+        return Ipv4Addr::UNSPECIFIED;
+    };
+    let local_rid = ospf_device_router_id_for(dev, vrf);
+    if ip == local_rid {
+        return local_rid;
+    }
+    let base = ifn.strip_suffix(".0").unwrap_or(ifn);
+    // If `elected_ip_or_rid` already matches a neighbor's Router ID on this interface, keep it.
+    if let Some(n) = dev.ospf_neighbors.iter().find(|n| {
+        let nb = n.interface.strip_suffix(".0").unwrap_or(&n.interface);
+        (n.interface == ifn || nb == base) && n.neighbor_id == ip
+    }) {
+        return n.neighbor_id;
+    }
+    // If `ip` is our own local interface IP on this interface (or VRF), map it to our Router ID.
+    let owns_on_if = dev
+        .interfaces
+        .get(ifn)
+        .or_else(|| dev.interfaces.get(base))
+        .is_some_and(|iface| iface.ipv4.iter().any(|c| c.addr == ip));
+    if owns_on_if || dev.l3_ips_in_vrf(vrf).iter().any(|(_, c)| c.addr == ip) {
+        return local_rid;
+    }
+    // If `ip` is a neighbor's interface IP on this interface, map it to that neighbor's Router ID.
+    if let Some(n) = dev.ospf_neighbors.iter().find(|n| {
+        let nb = n.interface.strip_suffix(".0").unwrap_or(&n.interface);
+        (n.interface == ifn || nb == base) && n.neighbor_ip == ip
+    }) {
+        return n.neighbor_id;
+    }
+    // Fallback: locate the device owning `ip` in topology and return its OSPF Router ID.
+    for peer in topo.devices.values() {
+        for iface in peer.interfaces.values() {
+            if iface.ipv4.iter().any(|c| c.addr == ip) {
+                return ospf_device_router_id_for(peer, iface.routing_instance.as_deref());
+            }
+        }
+    }
+    ip
+}
+
+fn format_ospf_lsdb_entries(
+    entries: &[crate::protocols::types::OspfLsaEntry],
+    instance_header: Option<&str>,
+    out: &mut String,
+) {
+    let mut by_area: std::collections::BTreeMap<
+        String,
+        Vec<&crate::protocols::types::OspfLsaEntry>,
+    > = std::collections::BTreeMap::new();
+    let mut as_wide: Vec<&crate::protocols::types::OspfLsaEntry> = Vec::new();
+    for entry in entries {
+        if let Some(area) = &entry.area {
+            by_area.entry(area.clone()).or_default().push(entry);
+        } else {
+            as_wide.push(entry);
+        }
+    }
+    if let Some(inst) = instance_header {
+        out.push_str(&format!("Instance: {inst}\n"));
+    }
+    for (area, area_entries) in &by_area {
+        out.push_str(&format!(
+            "    OSPF link state database, Area {area}\nType       ID               Adv Rtr          Metric\n"
+        ));
+        for e in area_entries {
+            out.push_str(&format!(
+                "{:<10} {:<16} {:<16} {}\n",
+                e.lsa_type.junos_label(),
+                e.lsa_id,
+                e.advertising_router,
+                e.metric
+            ));
+        }
+    }
+    if !as_wide.is_empty() {
+        out.push_str(
+            "    OSPF AS SCOPE link state database\nType       ID               Adv Rtr          Metric\n",
+        );
+        for e in &as_wide {
+            out.push_str(&format!(
+                "{:<10} {:<16} {:<16} {}\n",
+                e.lsa_type.junos_label(),
+                e.lsa_id,
+                e.advertising_router,
+                e.metric
+            ));
+        }
+    }
+}
+
+fn format_ospf_interface_table(
+    topo: &Topology,
+    dev: &Device,
+    vrf: Option<&str>,
+    if_states: &[crate::protocols::types::OspfInterfaceState],
+    instance_header: Option<&str>,
+    out: &mut String,
+) {
+    if let Some(inst) = instance_header {
+        out.push_str(&format!("Instance: {inst}\n"));
+    }
+    out.push_str(
+        "Interface           State   Area            DR ID           BDR ID          Nbrs\n",
+    );
+    for st in if_states {
+        let display_if = if st.interface.contains('.') {
+            st.interface.clone()
+        } else {
+            format!("{}.0", st.interface)
+        };
+        let dr = resolve_ospf_elected_router_id(topo, dev, vrf, &st.interface, st.dr_ip);
+        let bdr = resolve_ospf_elected_router_id(topo, dev, vrf, &st.interface, st.bdr_ip);
+        out.push_str(&format!(
+            "{display_if:<19} {:<7} {:<15} {:<15} {:<15} {}\n",
+            st.state, st.area, dr, bdr, st.neighbor_count
+        ));
+    }
+}
+
 fn show_ospf(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     let args = tokens.get(arg_start..).unwrap_or(&[]);
     let Some(first) = args.first() else {
         return CliOutput::err("error: incomplete 'show ospf' command");
     };
-    if args.len() > 1 {
-        return CliOutput::err(syntax_caret(
-            tokens,
-            arg_start + 1,
-            "unknown 'show ospf' argument",
-        ));
-    }
     let sub = first.to_ascii_lowercase();
     const OSPF_SUBS: &[&str] = &[
         "backup",
@@ -3342,8 +3510,61 @@ fn show_ospf(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
             return CliOutput::err(syntax_caret(tokens, arg_start, "unknown 'show ospf' argument"));
         }
     };
+
+    let supports_instance = matches!(
+        resolved,
+        "database"
+            | "interface"
+            | "io-statistics"
+            | "log"
+            | "neighbor"
+            | "overview"
+            | "route"
+            | "statistics"
+    );
+    // `None` = no explicit `instance` filter (default: master + VRFs for database/interface, all for neighbor/route);
+    // `Some(None)` = explicitly `instance master|default`;
+    // `Some(Some(ri))` = explicitly `instance <ri>`.
+    let mut instance_filter: Option<Option<String>> = None;
+    if args.len() > 1 {
+        let opt_tok = args[1].to_ascii_lowercase();
+        if !supports_instance || !matches_prefix(&opt_tok, "instance") {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 1,
+                "unknown 'show ospf' argument",
+            ));
+        }
+        let Some(inst_name) = args.get(2) else {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 1,
+                "missing routing-instance name",
+            ));
+        };
+        if args.len() > 3 {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                arg_start + 3,
+                "unknown 'show ospf' argument",
+            ));
+        }
+        if inst_name.eq_ignore_ascii_case("all") {
+            instance_filter = None;
+        } else if inst_name.eq_ignore_ascii_case("master")
+            || inst_name.eq_ignore_ascii_case("default")
+        {
+            instance_filter = Some(None);
+        } else if dev.routing_instances.contains_key(inst_name) {
+            instance_filter = Some(Some(inst_name.clone()));
+        } else {
+            return CliOutput::err(format!("error: routing-instance '{inst_name}' not found"));
+        }
+    }
+
     let active = effective_active_config(dev);
-    let local_rid_ip = ospf_device_router_id(dev);
+    let selected_vrf = instance_filter.as_ref().and_then(|v| v.as_deref());
+    let local_rid_ip = ospf_device_router_id_for(dev, selected_vrf);
     let local_rid = local_rid_ip.to_string();
 
     match resolved {
@@ -3351,18 +3572,28 @@ fn show_ospf(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
             let ospf_routes: Vec<_> = dev
                 .dynamic_routes
                 .iter()
-                .filter(|r| r.protocol == RoutingProtocol::Ospf)
+                .filter(|r| {
+                    r.protocol == RoutingProtocol::Ospf
+                        && match &instance_filter {
+                            None => true,
+                            Some(target) => r.vrf.as_deref() == target.as_deref(),
+                        }
+                })
                 .collect();
+            let tbl_label = match &instance_filter {
+                Some(Some(ri)) => ri.as_str(),
+                _ => "default",
+            };
             if ospf_routes.is_empty() {
-                return CliOutput::ok("Topology default Route Table:\n(no OSPF routes)");
+                return CliOutput::ok(format!("Topology {tbl_label} Route Table:\n(no OSPF routes)"));
             }
             let default_types = crate::protocols::ospf::compute_ospf_route_types(topo, dev.id, None);
             let mut vrf_types_cache: std::collections::BTreeMap<
                 String,
                 std::collections::BTreeMap<crate::model::Ipv4Cidr, crate::protocols::types::OspfRouteType>,
             > = std::collections::BTreeMap::new();
-            let mut out = String::from(
-                "Topology default Route Table:\nPrefix              Path  Metric  Next-hop        Via\n",
+            let mut out = format!(
+                "Topology {tbl_label} Route Table:\nPrefix              Path  Metric  Next-hop        Via\n"
             );
             for r in ospf_routes {
                 let rtype = if let Some(vrf_name) = r.vrf.as_deref() {
@@ -3394,60 +3625,69 @@ fn show_ospf(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
             CliOutput::ok(out)
         }
         "database" => {
-            let lsdb = crate::protocols::ospf::compute_ospf_lsdb(topo, dev.id, None);
-            if lsdb.is_empty() {
+            if let Some(target_vrf) = &instance_filter {
+                let lsdb =
+                    crate::protocols::ospf::compute_ospf_lsdb(topo, dev.id, target_vrf.as_deref());
+                if lsdb.is_empty() {
+                    return CliOutput::ok(
+                        "    OSPF link state database\nType       ID               Adv Rtr          Metric\n(no OSPF LSAs learned)\n",
+                    );
+                }
+                let mut out = String::new();
+                format_ospf_lsdb_entries(&lsdb, target_vrf.as_deref(), &mut out);
+                return CliOutput::ok(out);
+            }
+
+            let mut all_lsdbs =
+                crate::protocols::ospf::compute_ospf_lsdb_all_instances(topo, dev.id);
+            let master_lsdb = all_lsdbs.remove(&None).unwrap_or_default();
+            let vrf_lsdbs: Vec<(String, Vec<crate::protocols::types::OspfLsaEntry>)> = all_lsdbs
+                .into_iter()
+                .filter_map(|(k, v)| k.filter(|_| !v.is_empty()).map(|ri| (ri, v)))
+                .collect();
+            if master_lsdb.is_empty() && vrf_lsdbs.is_empty() {
                 return CliOutput::ok(
                     "    OSPF link state database\nType       ID               Adv Rtr          Metric\n(no OSPF LSAs learned)\n",
                 );
             }
-            let mut by_area: std::collections::BTreeMap<
-                String,
-                Vec<&crate::protocols::types::OspfLsaEntry>,
-            > = std::collections::BTreeMap::new();
-            let mut as_wide: Vec<&crate::protocols::types::OspfLsaEntry> = Vec::new();
-            for entry in &lsdb {
-                if let Some(area) = &entry.area {
-                    by_area.entry(area.clone()).or_default().push(entry);
-                } else {
-                    as_wide.push(entry);
-                }
-            }
             let mut out = String::new();
-            for (area, entries) in &by_area {
-                out.push_str(&format!(
-                    "    OSPF link state database, Area {area}\nType       ID               Adv Rtr          Metric\n"
-                ));
-                for e in entries {
-                    out.push_str(&format!(
-                        "{:<10} {:<16} {:<16} {}\n",
-                        e.lsa_type.junos_label(),
-                        e.lsa_id,
-                        e.advertising_router,
-                        e.metric
-                    ));
-                }
+            if !master_lsdb.is_empty() {
+                format_ospf_lsdb_entries(&master_lsdb, None, &mut out);
             }
-            if !as_wide.is_empty() {
-                out.push_str(
-                    "    OSPF AS SCOPE link state database\nType       ID               Adv Rtr          Metric\n",
-                );
-                for e in &as_wide {
-                    out.push_str(&format!(
-                        "{:<10} {:<16} {:<16} {}\n",
-                        e.lsa_type.junos_label(),
-                        e.lsa_id,
-                        e.advertising_router,
-                        e.metric
-                    ));
-                }
+            for (ri, entries) in &vrf_lsdbs {
+                format_ospf_lsdb_entries(entries, Some(ri.as_str()), &mut out);
             }
             CliOutput::ok(out)
         }
         "interface" => {
-            let mut if_states =
-                crate::protocols::ospf::compute_ospf_interface_states(topo, dev.id, None);
+            if let Some(target_vrf) = &instance_filter {
+                let if_states = crate::protocols::ospf::compute_ospf_interface_states(
+                    topo,
+                    dev.id,
+                    target_vrf.as_deref(),
+                );
+                let mut out = String::new();
+                format_ospf_interface_table(
+                    topo,
+                    dev,
+                    target_vrf.as_deref(),
+                    &if_states,
+                    target_vrf.as_deref(),
+                    &mut out,
+                );
+                return CliOutput::ok(out);
+            }
+
+            let mut all_states =
+                crate::protocols::ospf::compute_ospf_interface_states_all_instances(topo, dev.id);
+            let mut master_states = all_states.remove(&None).unwrap_or_default();
+            let vrf_states: Vec<(String, Vec<crate::protocols::types::OspfInterfaceState>)> =
+                all_states
+                    .into_iter()
+                    .filter_map(|(k, v)| k.filter(|_| !v.is_empty()).map(|ri| (ri, v)))
+                    .collect();
             // Preserve fallback for unit tests that inject `dev.ospf_neighbors` without config
-            if if_states.is_empty() && !dev.ospf_neighbors.is_empty() {
+            if master_states.is_empty() && vrf_states.is_empty() && !dev.ospf_neighbors.is_empty() {
                 let mut by_if: std::collections::BTreeMap<
                     String,
                     crate::protocols::types::OspfInterfaceState,
@@ -3469,49 +3709,87 @@ fn show_ospf(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
                     });
                     entry.neighbor_count += 1;
                 }
-                if_states = by_if.into_values().collect();
+                master_states = by_if.into_values().collect();
             }
-            let mut out = String::from(
-                "Interface           State   Area            DR ID           BDR ID          Nbrs\n",
-            );
-            for st in if_states {
-                let display_if = if st.interface.contains('.') {
-                    st.interface
-                } else {
-                    format!("{}.0", st.interface)
-                };
-                let dr = st.dr_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                let bdr = st.bdr_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                out.push_str(&format!(
-                    "{display_if:<19} {:<7} {:<15} {:<15} {:<15} {}\n",
-                    st.state, st.area, dr, bdr, st.neighbor_count
-                ));
+            let mut out = String::new();
+            if !master_states.is_empty() || vrf_states.is_empty() {
+                format_ospf_interface_table(topo, dev, None, &master_states, None, &mut out);
+            }
+            for (ri, states) in &vrf_states {
+                format_ospf_interface_table(
+                    topo,
+                    dev,
+                    Some(ri.as_str()),
+                    states,
+                    Some(ri.as_str()),
+                    &mut out,
+                );
             }
             CliOutput::ok(out)
         }
-        "overview" => CliOutput::ok(format!(
-            "Instance: master\n  Router ID: {local_rid}\n  Neighbors: {}\n  OSPF routes: {}",
-            dev.ospf_neighbors.len(),
-            dev.dynamic_routes
+        "overview" => {
+            let inst_label = selected_vrf.unwrap_or("master");
+            let nbr_count = dev
+                .ospf_neighbors
                 .iter()
-                .filter(|r| r.protocol == RoutingProtocol::Ospf)
-                .count()
-        )),
-        "statistics" | "io-statistics" => CliOutput::ok(format!(
-            "OSPF statistics:\n  Hello packets: {}\n  LSA updates: {}\n  Active neighbors: {}",
-            dev.ospf_neighbors.len() * 12,
-            dev.ospf_neighbors.len() * 4,
-            dev.ospf_neighbors.len()
-        )),
-        "log" => CliOutput::ok(format!(
-            "OSPF SPF log:\n  SPF runs: {}",
-            if dev.ospf_neighbors.is_empty() { 0 } else { 1 }
-        )),
+                .filter(|n| match &instance_filter {
+                    None => true,
+                    Some(target) => ospf_iface_vrf(dev, &n.interface) == target.as_deref(),
+                })
+                .count();
+            let rt_count = dev
+                .dynamic_routes
+                .iter()
+                .filter(|r| {
+                    r.protocol == RoutingProtocol::Ospf
+                        && match &instance_filter {
+                            None => true,
+                            Some(target) => r.vrf.as_deref() == target.as_deref(),
+                        }
+                })
+                .count();
+            CliOutput::ok(format!(
+                "Instance: {inst_label}\n  Router ID: {local_rid}\n  Neighbors: {nbr_count}\n  OSPF routes: {rt_count}"
+            ))
+        }
+        "statistics" | "io-statistics" => {
+            let nbr_count = dev
+                .ospf_neighbors
+                .iter()
+                .filter(|n| match &instance_filter {
+                    None => true,
+                    Some(target) => ospf_iface_vrf(dev, &n.interface) == target.as_deref(),
+                })
+                .count();
+            CliOutput::ok(format!(
+                "OSPF statistics:\n  Hello packets: {}\n  LSA updates: {}\n  Active neighbors: {nbr_count}",
+                nbr_count * 12,
+                nbr_count * 4
+            ))
+        }
+        "log" => {
+            let has_nbr = dev.ospf_neighbors.iter().any(|n| match &instance_filter {
+                None => true,
+                Some(target) => ospf_iface_vrf(dev, &n.interface) == target.as_deref(),
+            });
+            CliOutput::ok(format!(
+                "OSPF SPF log:\n  SPF runs: {}",
+                if has_nbr { 1 } else { 0 }
+            ))
+        }
         "backup" | "context-identifier" => {
             CliOutput::ok(format!("OSPF {resolved}: none configured."))
         }
         "neighbor" => {
-            if dev.ospf_neighbors.is_empty() {
+            let nbrs: Vec<_> = dev
+                .ospf_neighbors
+                .iter()
+                .filter(|n| match &instance_filter {
+                    None => true,
+                    Some(target) => ospf_iface_vrf(dev, &n.interface) == target.as_deref(),
+                })
+                .collect();
+            if nbrs.is_empty() {
                 return CliOutput::ok(
                     "Address          Interface              State           ID               Pri  Dead",
                 );
@@ -3519,10 +3797,11 @@ fn show_ospf(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
             let mut out = String::from(
                 "Address          Interface              State           ID               Pri  Dead\n",
             );
-            for n in &dev.ospf_neighbors {
+            for n in nbrs {
                 let area_norm = crate::protocols::ospf::canonicalize_ospf_area(&n.area);
                 let pri = n.priority.unwrap_or(128);
-                let dead = ospf_if_node_for(&active, &area_norm, &n.interface)
+                let nbr_vrf = ospf_iface_vrf(dev, &n.interface);
+                let dead = ospf_if_node_for(&active, nbr_vrf, &area_norm, &n.interface)
                     .and_then(|node| first_leaf(node, "dead-interval"))
                     .unwrap_or_else(|| "40".to_string());
                 out.push_str(&format!(
@@ -7220,13 +7499,13 @@ fn show_security_ipsec(dev: &Device, tokens: &[String], arg_start: usize) -> Cli
                     let bind = vpn.bind_interface.as_deref().unwrap_or("-");
                     let sa_id = 131073 + idx;
                     if vpn.established {
-                        let out_spi = crate::protocols::security::compute_esp_spi(&vpn.name, true);
                         let in_spi = crate::protocols::security::compute_esp_spi(&vpn.name, false);
+                        let out_spi = crate::protocols::security::compute_esp_spi(&vpn.name, true);
                         out.push_str(&format!(
                             "  <{:<4} {:<20} 0x{:08x} {:<13} -   root {:<5} {gw_ip} ({}, {bind}, UP)\n",
                             sa_id,
                             alg_str,
-                            out_spi,
+                            in_spi,
                             format!("{lifetime}/unlim"),
                             port,
                             vpn.name
@@ -7235,7 +7514,7 @@ fn show_security_ipsec(dev: &Device, tokens: &[String], arg_start: usize) -> Cli
                             "  >{:<4} {:<20} 0x{:08x} {:<13} -   root {:<5} {gw_ip} ({}, {bind}, UP)\n",
                             sa_id,
                             alg_str,
-                            in_spi,
+                            out_spi,
                             format!("{lifetime}/unlim"),
                             port,
                             vpn.name

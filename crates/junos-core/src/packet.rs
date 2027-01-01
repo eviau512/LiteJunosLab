@@ -46,12 +46,35 @@ pub struct EthernetFrame {
     pub esp: Option<EspHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inner_esp_payload: Option<Box<L2Payload>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_esp_meta: Option<Box<InnerEspMeta>>,
     #[serde(default)]
     pub df: bool,
     #[serde(default)]
     pub dscp: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icmp_code: Option<u8>,
+}
+
+/// Inner packet metadata preserved across IPsec ESP encapsulation/decapsulation
+/// so outer ESP frames do not leak or lose inner TCP flags, ICMP error flow/code,
+/// DF bit, DSCP, or L3 payload size.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InnerEspMeta {
+    #[serde(default)]
+    pub tcp_flags: Option<TcpFlags>,
+    #[serde(default)]
+    pub icmp_embedded_v4: Option<EmbeddedFlowV4>,
+    #[serde(default)]
+    pub icmp_embedded_v6: Option<EmbeddedFlowV6>,
+    #[serde(default)]
+    pub icmp_code: Option<u8>,
+    #[serde(default)]
+    pub df: bool,
+    #[serde(default)]
+    pub dscp: u8,
+    #[serde(default)]
+    pub l3_data_bytes: Option<u16>,
 }
 
 impl EthernetFrame {
@@ -82,6 +105,7 @@ impl EthernetFrame {
             tcp_flags,
             esp: None,
             inner_esp_payload: None,
+            inner_esp_meta: None,
             df: false,
             dscp: 0,
             icmp_code: None,

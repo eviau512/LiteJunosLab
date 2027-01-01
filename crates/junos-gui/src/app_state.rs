@@ -12,7 +12,7 @@ use crate::theme::ThemeMode;
 use crate::windows::cli_window::{
     append_history_resync_notice, append_rollback_notice, CliWindowState,
 };
-use crate::windows::inspector::TraceFilterState;
+use crate::windows::inspector::{TraceFilterCache, TraceFilterState};
 use crate::windows::pc::terminal_apps::reset_cli_session_ephemeral_state;
 use crate::windows::pc::PcWindowState;
 
@@ -278,6 +278,7 @@ pub struct LabApp {
     pub selected_trace_id: Option<u64>,
     pub selected_inflight_frame: Option<InFlightPacket>,
     pub inspector_filter: TraceFilterState,
+    pub inspector_filter_cache: TraceFilterCache,
     pub inspector_show_decisions: bool,
     pub inspector_selected_output_idx: usize,
     pub show_about: bool,
@@ -329,6 +330,7 @@ impl LabApp {
             selected_trace_id: None,
             selected_inflight_frame: None,
             inspector_filter: TraceFilterState::default(),
+            inspector_filter_cache: TraceFilterCache::default(),
             inspector_show_decisions: true,
             inspector_selected_output_idx: 0,
             show_about: false,
@@ -523,10 +525,12 @@ impl LabApp {
 
     fn resync_after_history_change(&mut self, action_desc: &str) {
         self.engine.clear_traces();
+        self.inspector_filter_cache.invalidate();
         self.sim_auto_play = false;
         self.sim_step_accum = 0.0;
         self.selected_trace_id = None;
         self.selected_inflight_frame = None;
+        self.inspector_filter_cache.invalidate();
         self.inspector_selected_output_idx = 0;
         self.lab_report = None;
         self.last_commit_timer_tick = None;
@@ -653,6 +657,7 @@ impl LabApp {
         self.last_commit_timer_tick = None;
         self.selected_trace_id = None;
         self.selected_inflight_frame = None;
+        self.inspector_filter_cache.invalidate();
         self.inspector_selected_output_idx = 0;
         self.inspector_dev_id = None;
         self.inspector_msg = None;

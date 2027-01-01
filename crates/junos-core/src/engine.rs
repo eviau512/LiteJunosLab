@@ -13,9 +13,9 @@ use crate::model::{
 };
 use crate::packet::{
     default_tcp_flags_for, ArpOp, ArpPacket, DhcpOp, DhcpPacket, DnsOp, DnsPacket, Dot1QTag,
-    EmbeddedFlowV4, EmbeddedFlowV6, EspHeader, EthernetFrame, IcmpPacket, Ipv4Packet, Ipv6Packet,
-    L2Payload, L3Payload, MplsLabel, ServiceProto, TcpFlags, ETHERTYPE_ARP, ETHERTYPE_EAPOL,
-    ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_LLDP, ETHERTYPE_MPLS,
+    EmbeddedFlowV4, EmbeddedFlowV6, EspHeader, EthernetFrame, IcmpPacket, InnerEspMeta, Ipv4Packet,
+    Ipv6Packet, L2Payload, L3Payload, MplsLabel, ServiceProto, TcpFlags, ETHERTYPE_ARP,
+    ETHERTYPE_EAPOL, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_LLDP, ETHERTYPE_MPLS,
 };
 use crate::protocols::firewall_policy::{
     evaluate_junos_firewall_v4_with_meta, evaluate_junos_firewall_v6_with_meta,
@@ -76,9 +76,11 @@ struct QueuedDelivery {
 struct FrameMetaV4 {
     l3_data_bytes: Option<u16>,
     icmp_embedded: Option<EmbeddedFlowV4>,
+    icmp_embedded_v6: Option<EmbeddedFlowV6>,
     tcp_flags: Option<TcpFlags>,
     esp: Option<EspHeader>,
     inner_esp_payload: Option<Box<L2Payload>>,
+    inner_esp_meta: Option<Box<InnerEspMeta>>,
     df: bool,
     dscp: u8,
     icmp_code: Option<u8>,
@@ -89,9 +91,11 @@ impl FrameMetaV4 {
         Self {
             l3_data_bytes: frame.l3_data_bytes,
             icmp_embedded: frame.icmp_embedded_v4,
+            icmp_embedded_v6: frame.icmp_embedded_v6,
             tcp_flags: frame.tcp_flags,
             esp: frame.esp.clone(),
             inner_esp_payload: frame.inner_esp_payload.clone(),
+            inner_esp_meta: frame.inner_esp_meta.clone(),
             df: frame.df,
             dscp: frame.dscp,
             icmp_code: frame.icmp_code,
@@ -101,11 +105,13 @@ impl FrameMetaV4 {
     fn apply_to(self, frame: &mut EthernetFrame) {
         frame.l3_data_bytes = self.l3_data_bytes;
         frame.icmp_embedded_v4 = self.icmp_embedded;
+        frame.icmp_embedded_v6 = self.icmp_embedded_v6;
         if let Some(tf) = self.tcp_flags {
             frame.tcp_flags = Some(tf);
         }
         frame.esp = self.esp;
         frame.inner_esp_payload = self.inner_esp_payload;
+        frame.inner_esp_meta = self.inner_esp_meta;
         frame.df = self.df;
         frame.dscp = self.dscp;
         frame.icmp_code = self.icmp_code;
@@ -1600,11 +1606,57 @@ impl SimEngine {
         dst_port: u16,
         detail: &str,
     ) -> Result<(DeviceId, String), String> {
+        self.probe_service_with_options(topo, src_dev, dst_ip, proto, dst_port, detail, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_service_with_options(
+        &mut self,
+        topo: &mut Topology,
+        src_dev: DeviceId,
+        dst_ip: Ipv4Addr,
+        proto: ServiceProto,
+        dst_port: u16,
+        detail: &str,
+        source_ip: Option<Ipv4Addr>,
+        routing_instance: Option<&str>,
+    ) -> Result<(DeviceId, String), String> {
+        let vrf = match routing_instance {
+            Some("master" | "default" | "inet.0") => None,
+            other => other,
+        };
+        if let Some(ri) = vrf {
+            let has_vrf = topo.devices.get(&src_dev).is_some_and(|d| {
+                d.routing_instances.contains_key(ri)
+                    || d.interfaces
+                        .values()
+                        .any(|i| i.routing_instance.as_deref() == Some(ri))
+            });
+            if !has_vrf {
+                return Err(format!("routing-instance '{ri}' not found"));
+            }
+        }
+        if let Some(sip) = source_ip {
+            let owns = topo.devices.get(&src_dev).is_some_and(|d| {
+                d.l3_ips_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip)
+                    || d.vrrp_groups.iter().any(|v| {
+                        v.is_master
+                            && v.virtual_ip == sip
+                            && d.interfaces
+                                .get(&v.interface)
+                                .is_some_and(|i| i.routing_instance.as_deref() == vrf)
+                    })
+            });
+            if !owns {
+                return Err(format!("bind: Can't assign requested address ({sip})"));
+            }
+        }
+
         self.captured_service_replies.clear();
 
         let ip_proto = if proto.is_udp() { 17 } else { 6 };
         let pkt = Ipv4Packet::new(
-            Ipv4Addr::UNSPECIFIED,
+            source_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
             dst_ip,
             64,
             ip_proto,
@@ -1617,7 +1669,7 @@ impl SimEngine {
                 ok: false,
             },
         );
-        self.originate_ip_packet(topo, src_dev, pkt)?;
+        self.originate_ip_packet_in_vrf(topo, src_dev, vrf, pkt)?;
         if self.mode == SimMode::Simulation {
             return Err(format!(
                 "[Simulation Mode] Queued {} probe to {dst_ip}:{dst_port} — click 'Step Hop' or 'Play' in Packet Inspector to trace, or switch back to Realtime mode.",
@@ -3843,6 +3895,7 @@ impl SimEngine {
                         unwrapped.tcp_flags = frame.tcp_flags;
                         unwrapped.esp = frame.esp.clone();
                         unwrapped.inner_esp_payload = frame.inner_esp_payload.clone();
+                        unwrapped.inner_esp_meta = frame.inner_esp_meta.clone();
                         unwrapped.df = frame.df;
                         unwrapped.dscp = frame.dscp;
                         unwrapped.icmp_code = frame.icmp_code;
@@ -3976,6 +4029,34 @@ impl SimEngine {
         ingress_vlan: Option<u16>,
         local_mac: MacAddr,
         frame: &EthernetFrame,
+        decisions: &mut Vec<String>,
+        outputs: &mut Vec<(String, EthernetFrame)>,
+        dropped_reason: &mut Option<String>,
+    ) {
+        self.handle_l3_payload_inner(
+            topo,
+            dev,
+            logical_if,
+            ingress_vlan,
+            local_mac,
+            frame,
+            false,
+            decisions,
+            outputs,
+            dropped_reason,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_l3_payload_inner(
+        &mut self,
+        topo: &mut Topology,
+        dev: &Device,
+        logical_if: &str,
+        ingress_vlan: Option<u16>,
+        local_mac: MacAddr,
+        frame: &EthernetFrame,
+        from_ipsec_decap: bool,
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
         dropped_reason: &mut Option<String>,
@@ -4153,6 +4234,8 @@ impl SimEngine {
                 let mut filter_packet_mode = false;
 
                 // Evaluate ingress Junos stateless firewall filter if configured on logical_if
+                // (skipped on policy-based IPsec decapsulation re-entry; outer ESP already passed WAN filter)
+                if !from_ipsec_decap {
                 if let Some(fname) = dev
                     .interfaces
                     .get(logical_if)
@@ -4236,6 +4319,7 @@ impl SimEngine {
                             filter_packet_mode = true;
                         }
                     }
+                }
                 }
 
                 // Handle broadcast/local DHCP packets on client/server PCs & Junos DHCP Server / Relay
@@ -4790,21 +4874,24 @@ impl SimEngine {
                 }
                 }
 
-                // Screen IDS check on zone ingress (skip ip spoofing on DHCP client 0.0.0.0; skip L4 checks on outer ESP)
-                if !self.evaluate_zone_screen(
-                    topo,
-                    dev,
-                    logical_if,
-                    ingress_vrf,
-                    frame.l3_data_bytes,
-                    IpAddr::V4(ip.src_ip),
-                    IpAddr::V4(ip.dst_ip),
-                    ip.protocol,
-                    &ip.payload,
-                    frame.tcp_flags,
-                    decisions,
-                    dropped_reason,
-                ) {
+                // Screen IDS check on zone ingress (skip ip spoofing on DHCP client 0.0.0.0; skip L4 checks on outer ESP;
+                // skip WAN anti-spoof/screen re-check on policy-based IPsec decapsulation re-entry)
+                if !from_ipsec_decap
+                    && !self.evaluate_zone_screen(
+                        topo,
+                        dev,
+                        logical_if,
+                        ingress_vrf,
+                        frame.l3_data_bytes,
+                        IpAddr::V4(ip.src_ip),
+                        IpAddr::V4(ip.dst_ip),
+                        ip.protocol,
+                        &ip.payload,
+                        frame.tcp_flags,
+                        decisions,
+                        dropped_reason,
+                    )
+                {
                     return;
                 }
 
@@ -5583,9 +5670,17 @@ impl SimEngine {
                                     topo.devices
                                         .values()
                                         .find(|d| {
-                                            d.primary_l3_ips()
-                                                .iter()
-                                                .any(|(_, c)| c.addr == target_ip)
+                                            d.interfaces.values().any(|i| i.mac == frame.src_mac)
+                                                && d.primary_l3_ips()
+                                                    .iter()
+                                                    .any(|(_, c)| c.addr == target_ip)
+                                        })
+                                        .or_else(|| {
+                                            topo.devices.values().find(|d| {
+                                                d.primary_l3_ips()
+                                                    .iter()
+                                                    .any(|(_, c)| c.addr == target_ip)
+                                            })
                                         })
                                         .map(|d| d.id)
                                 };
@@ -6489,6 +6584,7 @@ impl SimEngine {
                     if fwd.protocol != 50 {
                         fwd_meta.esp = None;
                         fwd_meta.inner_esp_payload = None;
+                        fwd_meta.inner_esp_meta = None;
                     }
                     if let Err(reason) = self.forward_ip_from_device_in_vrf_with_meta(
                         topo,
@@ -6513,6 +6609,8 @@ impl SimEngine {
                 let mut fbf_vrf_v6: Option<String> = None;
                 let mut filter_packet_mode_v6 = false;
                 // Evaluate Junos IPv6 ingress firewall filter if configured
+                // (skipped on policy-based IPsec decapsulation re-entry)
+                if !from_ipsec_decap {
                 let v6_in_name = dev.interfaces.get(logical_if).and_then(|i| {
                     i.filter_input_v6.as_ref().or_else(|| {
                         i.filter_input.as_ref().filter(|n| {
@@ -6608,6 +6706,7 @@ impl SimEngine {
                         }
                     }
                 }
+                }
                 let lookup_vrf_v6 = match fbf_vrf_v6.as_deref() {
                     Some("master" | "default" | "inet6.0") => None,
                     Some(ri) => Some(ri),
@@ -6629,6 +6728,7 @@ impl SimEngine {
                     frame.dscp,
                     frame.icmp_code,
                     filter_packet_mode_v6,
+                    from_ipsec_decap,
                     decisions,
                     outputs,
                     dropped_reason,
@@ -7344,11 +7444,30 @@ impl SimEngine {
             50,
             inner_l3_placeholder,
         );
+        let saved_tcp_flags = meta.tcp_flags.or_else(|| match &inner_payload {
+            L2Payload::Ipv4(ip) => default_tcp_flags_for(ip.protocol, &ip.payload),
+            L2Payload::Ipv6(ip6) => default_tcp_flags_for(ip6.next_header, &ip6.payload),
+            _ => None,
+        });
+        let saved_inner_meta = InnerEspMeta {
+            tcp_flags: saved_tcp_flags,
+            icmp_embedded_v4: meta.icmp_embedded,
+            icmp_embedded_v6: meta.icmp_embedded_v6,
+            icmp_code: meta.icmp_code,
+            df: meta.df,
+            dscp: meta.dscp,
+            l3_data_bytes: meta.l3_data_bytes,
+        };
         meta.esp = Some(esp_hdr.clone());
         meta.inner_esp_payload = Some(Box::new(inner_payload));
+        meta.inner_esp_meta = Some(Box::new(saved_inner_meta));
         meta.tcp_flags = None;
         meta.icmp_embedded = None;
+        meta.icmp_embedded_v6 = None;
         meta.icmp_code = None;
+        meta.df = false;
+        meta.dscp = 0;
+        meta.l3_data_bytes = None;
 
         decisions.push(format!(
             "IPsec ESP encrypt via {source_label} (VPN '{}', SPI=0x{:08x}, {enc}/{auth}, outer {} -> {})",
@@ -7582,10 +7701,21 @@ impl SimEngine {
                 inner_payload.clone(),
             );
             inner_frame.esp = Some(esp_hdr.clone());
-            inner_frame.l3_data_bytes = frame.l3_data_bytes;
-            inner_frame.df = frame.df;
-            inner_frame.dscp = frame.dscp;
-            inner_frame.icmp_code = frame.icmp_code;
+            if let Some(im) = frame.inner_esp_meta.as_deref() {
+                inner_frame.tcp_flags = im.tcp_flags;
+                inner_frame.icmp_embedded_v4 = im.icmp_embedded_v4;
+                inner_frame.icmp_embedded_v6 = im.icmp_embedded_v6;
+                inner_frame.icmp_code = im.icmp_code;
+                inner_frame.df = im.df;
+                inner_frame.dscp = im.dscp;
+                inner_frame.l3_data_bytes = im.l3_data_bytes;
+            } else {
+                inner_frame.l3_data_bytes = frame.l3_data_bytes;
+                inner_frame.df = frame.df;
+                inner_frame.dscp = frame.dscp;
+                inner_frame.icmp_code = frame.icmp_code;
+            }
+            inner_frame.inner_esp_meta = None;
             // Deliver decrypted inner packet into local `st0.x` tunnel ingress pipeline
             self.queue.push_back(QueuedDelivery {
                 to_dev: dev.id,
@@ -7606,17 +7736,29 @@ impl SimEngine {
                 inner_payload.clone(),
             );
             inner_frame.esp = Some(esp_hdr.clone());
-            inner_frame.l3_data_bytes = frame.l3_data_bytes;
-            inner_frame.df = frame.df;
-            inner_frame.dscp = frame.dscp;
-            inner_frame.icmp_code = frame.icmp_code;
-            self.handle_l3_payload(
+            if let Some(im) = frame.inner_esp_meta.as_deref() {
+                inner_frame.tcp_flags = im.tcp_flags;
+                inner_frame.icmp_embedded_v4 = im.icmp_embedded_v4;
+                inner_frame.icmp_embedded_v6 = im.icmp_embedded_v6;
+                inner_frame.icmp_code = im.icmp_code;
+                inner_frame.df = im.df;
+                inner_frame.dscp = im.dscp;
+                inner_frame.l3_data_bytes = im.l3_data_bytes;
+            } else {
+                inner_frame.l3_data_bytes = frame.l3_data_bytes;
+                inner_frame.df = frame.df;
+                inner_frame.dscp = frame.dscp;
+                inner_frame.icmp_code = frame.icmp_code;
+            }
+            inner_frame.inner_esp_meta = None;
+            self.handle_l3_payload_inner(
                 topo,
                 dev,
                 logical_if,
                 ingress_vlan,
                 local_mac,
                 &inner_frame,
+                true,
                 decisions,
                 outputs,
                 dropped_reason,
@@ -9673,6 +9815,7 @@ impl SimEngine {
         dscp: u8,
         icmp_code: Option<u8>,
         filter_packet_mode: bool,
+        from_ipsec_decap: bool,
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
         dropped_reason: &mut Option<String>,
@@ -9927,21 +10070,24 @@ impl SimEngine {
             }
         }
 
-        // Screen IDS check on zone ingress (after NDP link-local discovery)
-        if !self.evaluate_zone_screen(
-            topo,
-            dev,
-            logical_if,
-            ingress_vrf,
-            data_bytes,
-            IpAddr::V6(ip6.src_ip),
-            IpAddr::V6(ip6.dst_ip),
-            ip6.next_header,
-            &ip6.payload,
-            tcp_flags,
-            decisions,
-            dropped_reason,
-        ) {
+        // Screen IDS check on zone ingress (after NDP link-local discovery;
+        // skipped on policy-based IPsec decapsulation re-entry)
+        if !from_ipsec_decap
+            && !self.evaluate_zone_screen(
+                topo,
+                dev,
+                logical_if,
+                ingress_vrf,
+                data_bytes,
+                IpAddr::V6(ip6.src_ip),
+                IpAddr::V6(ip6.dst_ip),
+                ip6.next_header,
+                &ip6.payload,
+                tcp_flags,
+                decisions,
+                dropped_reason,
+            )
+        {
             return;
         }
 
@@ -10768,6 +10914,8 @@ impl SimEngine {
         if phys.starts_with("st0.") {
             let meta = FrameMetaV4 {
                 l3_data_bytes: data_bytes,
+                icmp_embedded_v6: icmp_embedded,
+                tcp_flags,
                 dscp,
                 icmp_code,
                 ..FrameMetaV4::default()

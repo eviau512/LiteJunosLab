@@ -836,6 +836,86 @@ fn probe_ipv6_l4(
                 return Err(msg);
             }
 
+            // 2a-bis. Opt-in SRX `from-zone <z> to-zone junos-host` policy on IPv6 local L4 traffic
+            let skip_junos_host = filter_packet_mode
+                || topo
+                    .devices
+                    .get(&next_dev_id)
+                    .is_some_and(|d| crate::engine::is_explicit_packet_mode(d, true));
+            if !skip_junos_host {
+                let in_zone = topo.devices.get(&next_dev_id).and_then(|d| {
+                    d.security
+                        .zone_name_for_interface(&in_if)
+                        .map(str::to_string)
+                });
+                if let Some(fz) = in_zone {
+                    let jh = topo.devices.get_mut(&next_dev_id).and_then(|mdev| {
+                        mdev.security.evaluate_junos_host_policy_with_icmp(
+                            &fz,
+                            IpAddr::V6(src_ip6),
+                            IpAddr::V6(dst_ip6),
+                            spec.next_header,
+                            spec.src_port,
+                            spec.dst_port,
+                            None,
+                            None,
+                            true,
+                        )
+                    });
+                    if let Some((pol_name, action, log_init, _)) = jh {
+                        let pname = match spec.next_header {
+                            6 => "tcp",
+                            17 => "udp",
+                            58 => "icmpv6",
+                            _ => "ip",
+                        };
+                        if action != SecurityPolicyAction::Permit {
+                            let msg = format!(
+                                "Security junos-host policy '{pol_name}' {} ({fz} -> junos-host) {} [{src_ip6}]:{} -> [{dst_ip6}]:{}",
+                                action.label(),
+                                spec.fw_proto.label(),
+                                spec.src_port,
+                                spec.dst_port
+                            );
+                            decisions.push(msg.clone());
+                            if log_init {
+                                if let Some(mdev) = topo.devices.get_mut(&next_dev_id) {
+                                    mdev.security.security_logs.push(format!(
+                                        "RT_FLOW_SESSION_DENY: policy={pol_name} {fz}->junos-host {pname} {src_ip6}/{} -> {dst_ip6}/{}",
+                                        spec.src_port, spec.dst_port
+                                    ));
+                                }
+                            }
+                            push_v6_trace(
+                                engine,
+                                next_dev_id,
+                                next_name,
+                                in_if,
+                                src_mac,
+                                dst_mac,
+                                cur_route.egress_vlan,
+                                pkt,
+                                decisions,
+                                Vec::new(),
+                                Some(msg.clone()),
+                            );
+                            return Err(msg);
+                        }
+                        decisions.push(format!(
+                            "Security junos-host policy '{pol_name}' permit ({fz} -> junos-host)"
+                        ));
+                        if log_init {
+                            if let Some(mdev) = topo.devices.get_mut(&next_dev_id) {
+                                mdev.security.security_logs.push(format!(
+                                    "RT_FLOW_SESSION_CREATE: policy={pol_name} {fz}->junos-host {pname} {src_ip6}/{} -> {dst_ip6}/{}",
+                                    spec.src_port, spec.dst_port
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
             // 2b. Destination Junos lo0 IPv6 RE input filter
             let lo0_filter = topo.devices.get(&next_dev_id).and_then(|d| {
                 d.interfaces.get("lo0").and_then(|i| {

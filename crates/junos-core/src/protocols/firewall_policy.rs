@@ -2346,21 +2346,15 @@ pub fn evaluate_junos_firewall_v4_with_meta(
         if term.has_unrecognized_match {
             continue;
         }
-        // Generic `from address` (matches src OR dst IP)
-        if !term.addresses.is_empty()
-            && !term
-                .addresses
-                .iter()
-                .any(|c| c.contains(src_ip) || c.contains(dst_ip))
-        {
-            continue;
-        }
-        if term
-            .addresses_except
-            .iter()
-            .any(|c| c.contains(src_ip) || c.contains(dst_ip))
-        {
-            continue;
+        // Generic `from address` (matches if src OR dst independently satisfies include && !except)
+        if !term.addresses.is_empty() || !term.addresses_except.is_empty() {
+            let matches_ip = |ip: Ipv4Addr| {
+                (term.addresses.is_empty() || term.addresses.iter().any(|c| c.contains(ip)))
+                    && !term.addresses_except.iter().any(|c| c.contains(ip))
+            };
+            if !(matches_ip(src_ip) || matches_ip(dst_ip)) {
+                continue;
+            }
         }
         // Source address include + except
         if term.source_address.is_some() || !term.extra_source_addresses.is_empty() {
@@ -2393,20 +2387,22 @@ pub fn evaluate_junos_firewall_v4_with_meta(
         {
             continue;
         }
-        // Generic `from prefix-list` (matches src OR dst IP)
-        if !term.prefix_lists.is_empty()
-            && !term.prefix_lists.iter().any(|pl| {
-                prefix_list_matches_v4(ctx.policy_options, pl, src_ip)
-                    || prefix_list_matches_v4(ctx.policy_options, pl, dst_ip)
-            })
-        {
-            continue;
-        }
-        if term.prefix_list_except.iter().any(|pl| {
-            prefix_list_matches_v4(ctx.policy_options, pl, src_ip)
-                || prefix_list_matches_v4(ctx.policy_options, pl, dst_ip)
-        }) {
-            continue;
+        // Generic `from prefix-list` (matches if src OR dst independently satisfies include && !except)
+        if !term.prefix_lists.is_empty() || !term.prefix_list_except.is_empty() {
+            let matches_pl = |ip: Ipv4Addr| {
+                (term.prefix_lists.is_empty()
+                    || term
+                        .prefix_lists
+                        .iter()
+                        .any(|pl| prefix_list_matches_v4(ctx.policy_options, pl, ip)))
+                    && !term
+                        .prefix_list_except
+                        .iter()
+                        .any(|pl| prefix_list_matches_v4(ctx.policy_options, pl, ip))
+            };
+            if !(matches_pl(src_ip) || matches_pl(dst_ip)) {
+                continue;
+            }
         }
         // Prefix-list include + except
         if !term.source_prefix_lists.is_empty()
@@ -2554,21 +2550,16 @@ pub fn evaluate_junos_firewall_v6_with_meta(
         if term.has_unrecognized_match {
             continue;
         }
-        // Generic `from address` (matches src OR dst IPv6)
-        if !term.addresses_v6.is_empty()
-            && !term
-                .addresses_v6
-                .iter()
-                .any(|c| c.contains(src_ip) || c.contains(dst_ip))
-        {
-            continue;
-        }
-        if term
-            .addresses_v6_except
-            .iter()
-            .any(|c| c.contains(src_ip) || c.contains(dst_ip))
-        {
-            continue;
+        // Generic `from address` (matches if src OR dst independently satisfies include && !except)
+        if !term.addresses_v6.is_empty() || !term.addresses_v6_except.is_empty() {
+            let matches_ip = |ip: Ipv6Addr| {
+                (term.addresses_v6.is_empty()
+                    || term.addresses_v6.iter().any(|c| c.contains(ip)))
+                    && !term.addresses_v6_except.iter().any(|c| c.contains(ip))
+            };
+            if !(matches_ip(src_ip) || matches_ip(dst_ip)) {
+                continue;
+            }
         }
         if term.source_address_v6.is_some() || !term.extra_source_addresses_v6.is_empty() {
             let matched = term.source_address_v6.is_some_and(|sa| sa.contains(src_ip))
@@ -2607,20 +2598,22 @@ pub fn evaluate_junos_firewall_v6_with_meta(
         {
             continue;
         }
-        // Generic `from prefix-list` (matches src OR dst IPv6)
-        if !term.prefix_lists.is_empty()
-            && !term.prefix_lists.iter().any(|pl| {
-                prefix_list_matches_v6(ctx.policy_options, pl, src_ip)
-                    || prefix_list_matches_v6(ctx.policy_options, pl, dst_ip)
-            })
-        {
-            continue;
-        }
-        if term.prefix_list_except.iter().any(|pl| {
-            prefix_list_matches_v6(ctx.policy_options, pl, src_ip)
-                || prefix_list_matches_v6(ctx.policy_options, pl, dst_ip)
-        }) {
-            continue;
+        // Generic `from prefix-list` (matches if src OR dst independently satisfies include && !except)
+        if !term.prefix_lists.is_empty() || !term.prefix_list_except.is_empty() {
+            let matches_pl = |ip: Ipv6Addr| {
+                (term.prefix_lists.is_empty()
+                    || term
+                        .prefix_lists
+                        .iter()
+                        .any(|pl| prefix_list_matches_v6(ctx.policy_options, pl, ip)))
+                    && !term
+                        .prefix_list_except
+                        .iter()
+                        .any(|pl| prefix_list_matches_v6(ctx.policy_options, pl, ip))
+            };
+            if !(matches_pl(src_ip) || matches_pl(dst_ip)) {
+                continue;
+            }
         }
         if !term.source_prefix_lists.is_empty()
             && !term

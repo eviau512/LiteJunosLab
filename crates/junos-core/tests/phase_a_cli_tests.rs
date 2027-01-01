@@ -2738,3 +2738,595 @@ fn test_r3_audit_cli_firewall_from_dscp_and_icmp_code_except() {
         "term t2 must set icmp_code_except"
     );
 }
+
+#[test]
+fn test_t0_04_cli_applications_icmp6_type_and_code_schema() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let srx = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+
+    let mut cfg_sess = CliSession::default();
+    let _ = execute_cli_line(&mut topo, &mut engine, srx, &mut cfg_sess, "configure");
+
+    let dev = &topo.devices[&srx];
+    let app_opts: Vec<String> =
+        junos_core::junos::cli::help_cli(dev, &cfg_sess, "set applications application V6-PING ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        app_opts.contains(&"icmp6-type".into()) && app_opts.contains(&"icmp6-code".into()),
+        "application help must include icmp6-type and icmp6-code: {app_opts:?}"
+    );
+
+    let term_opts: Vec<String> = junos_core::junos::cli::help_cli(
+        dev,
+        &cfg_sess,
+        "set applications application V6-PING term t1 ",
+    )
+    .into_iter()
+    .map(|(k, _)| k)
+    .collect();
+    assert!(
+        term_opts.contains(&"icmp6-type".into()) && term_opts.contains(&"icmp6-code".into()),
+        "application term help must include icmp6-type and icmp6-code: {term_opts:?}"
+    );
+
+    let icmp6_types: Vec<String> = junos_core::junos::cli::help_cli(
+        dev,
+        &cfg_sess,
+        "set applications application V6-PING icmp6-type ",
+    )
+    .into_iter()
+    .map(|(k, _)| k)
+    .collect();
+    for expected in [
+        "echo-request",
+        "echo-reply",
+        "destination-unreachable",
+        "packet-too-big",
+        "time-exceeded",
+        "parameter-problem",
+        "router-solicitation",
+        "router-advertisement",
+        "neighbor-solicitation",
+        "neighbor-advertisement",
+        "redirect",
+    ] {
+        assert!(
+            icmp6_types.contains(&expected.into()),
+            "icmp6-type help missing '{expected}': {icmp6_types:?}"
+        );
+    }
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set applications application V6-PING icmp6-type echo-request",
+            "set applications application V6-ERR icmp6-type destination-unreachable icmp6-code 0",
+            "set applications application V6-MULTI term t1 icmp6-type packet-too-big icmp6-code 0",
+            "set applications application V6-MULTI term t2 protocol icmp6 icmp6-type neighbor-solicitation",
+        ],
+    );
+    let (err, cfg) = op(
+        &mut topo,
+        &mut engine,
+        srx,
+        "show configuration applications | display set",
+    );
+    assert!(
+        !err
+            && cfg.contains("set applications application V6-PING icmp6-type echo-request")
+            && cfg.contains("set applications application V6-ERR icmp6-type destination-unreachable")
+            && cfg.contains("set applications application V6-ERR icmp6-code 0")
+            && cfg.contains("set applications application V6-MULTI term t1 icmp6-type packet-too-big")
+            && cfg.contains("set applications application V6-MULTI term t1 icmp6-code 0")
+            && cfg.contains("set applications application V6-MULTI term t2 icmp6-type neighbor-solicitation"),
+        "ICMPv6 application statements must commit and display cleanly:\n{cfg}"
+    );
+}
+
+#[test]
+fn test_t0_05_cli_ssh_and_telnet_source_and_routing_instance_validation() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set system host-name R1-SRC",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.99.0.1/30",
+            "set routing-instances VRF-A instance-type virtual-router",
+            "set routing-instances VRF-A interface ge-0/0/1.0",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set system host-name R2-DST",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+            "set system services ssh",
+            "set system services telnet",
+            "set system login user admin class super-user",
+            "set system login user lab class super-user",
+        ],
+    );
+
+    // 1. Missing or invalid `source` / `routing-instance` must return syntax errors (never fall into remote cmd!)
+    for bad_cmd in [
+        "ssh 10.0.12.2 source not-an-ip",
+        "ssh 10.0.12.2 source",
+        "ssh 10.0.12.2 routing-instance",
+        "telnet 10.0.12.2 source bad-ip",
+        "telnet 10.0.12.2 source",
+        "telnet 10.0.12.2 routing-instance",
+    ] {
+        let (is_err, out) = op(&mut topo, &mut engine, r1, bad_cmd);
+        assert!(
+            is_err && out.contains("syntax error"),
+            "'{bad_cmd}' must return syntax error, got:\n{out}"
+        );
+    }
+
+    // 2. Unknown routing-instance must return explicit error
+    let (ri_err, ri_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ssh admin@10.0.12.2 routing-instance NO-SUCH-VRF",
+    );
+    assert!(
+        ri_err && ri_out.contains("NO-SUCH-VRF"),
+        "unknown routing-instance on ssh must fail:\n{ri_out}"
+    );
+    let (tri_err, tri_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "telnet 10.0.12.2 routing-instance NO-SUCH-VRF",
+    );
+    assert!(
+        tri_err && tri_out.contains("NO-SUCH-VRF"),
+        "unknown routing-instance on telnet must fail:\n{tri_out}"
+    );
+
+    // 3. Non-local source IP must fail bind validation
+    let (bind_err, bind_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ssh admin@10.0.12.2 source 192.0.2.99",
+    );
+    assert!(
+        bind_err && bind_out.contains("Can't assign requested address"),
+        "non-local source IP on ssh must fail:\n{bind_out}"
+    );
+    let (tbind_err, tbind_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "telnet 10.0.12.2 source 192.0.2.99",
+    );
+    assert!(
+        tbind_err && tbind_out.contains("Can't assign requested address"),
+        "non-local source IP on telnet must fail:\n{tbind_out}"
+    );
+
+    // 4. Valid local source IP succeeds for ssh, ssh remote exec, and telnet
+    let (ok_err, ok_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ssh admin@10.0.12.2 source 10.0.12.1",
+    );
+    assert!(
+        !ok_err && ok_out.contains("R2-DST"),
+        "ssh with valid source IP must succeed:\n{ok_out}"
+    );
+    let (cmd_err, cmd_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ssh admin@10.0.12.2 source 10.0.12.1 \"show version\"",
+    );
+    assert!(
+        !cmd_err && cmd_out.contains("R2-DST"),
+        "ssh with valid source IP + remote command must execute:\n{cmd_out}"
+    );
+    let (tel_err, tel_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "telnet 10.0.12.2 source 10.0.12.1",
+    );
+    assert!(
+        !tel_err && tel_out.contains("Connected to R2-DST"),
+        "telnet with valid source IP must succeed:\n{tel_out}"
+    );
+
+    // 5. CLI help offers VRF names after `routing-instance` and `<ip-address>` after `source`
+    let op_sess = CliSession::default();
+    let dev = &topo.devices[&r1];
+    let ssh_ri_help: Vec<String> =
+        junos_core::junos::cli::help_cli(dev, &op_sess, "ssh 10.0.12.2 routing-instance ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        ssh_ri_help.contains(&"VRF-A".into()),
+        "ssh routing-instance help must list configured VRF-A: {ssh_ri_help:?}"
+    );
+    let tel_src_help: Vec<String> =
+        junos_core::junos::cli::help_cli(dev, &op_sess, "telnet 10.0.12.2 source ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        tel_src_help.contains(&"<ip-address>".into()),
+        "telnet source help must offer <ip-address>: {tel_src_help:?}"
+    );
+}
+
+#[test]
+fn test_t0_06_cli_show_ospf_vrf_database_interface_and_dr_bdr_router_id() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pe1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let ce1 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    topo.connect(pe1, "ge-0/0/0", ce1, "ge-0/0/0").unwrap();
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        pe1,
+        &[
+            "set system host-name PE1",
+            "set routing-options router-id 1.1.1.1",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.1.1/24",
+            "set routing-instances CUST-A instance-type vrf",
+            "set routing-instances CUST-A interface ge-0/0/0.0",
+            "set routing-instances CUST-A route-distinguisher 65000:1",
+            "set routing-instances CUST-A vrf-target target:65000:1",
+            "set routing-instances CUST-A protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 200",
+            "set routing-instances CUST-A protocols ospf area 0.0.0.0 interface ge-0/0/0.0 dead-interval 60",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        ce1,
+        &[
+            "set system host-name CE1",
+            "set routing-options router-id 2.2.2.2",
+            "set interfaces lo0 unit 0 family inet address 2.2.2.2/32",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.1.2/24",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 priority 50",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 dead-interval 60",
+            "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+        ],
+    );
+
+    // 1. VRF PE `show ospf interface` (default AND explicit `instance CUST-A`) must be non-empty
+    //    AND print actual Router IDs (1.1.1.1 / 2.2.2.2), NOT interface IPs (10.10.1.1 / 10.10.1.2)!
+    let (if_err, pe_if) = op(&mut topo, &mut engine, pe1, "show ospf interface");
+    assert!(
+        !if_err
+            && pe_if.contains("CUST-A")
+            && pe_if.contains("ge-0/0/0.0")
+            && pe_if.contains("DR")
+            && pe_if.contains("1.1.1.1")
+            && pe_if.contains("2.2.2.2")
+            && !pe_if.contains("10.10.1.1")
+            && !pe_if.contains("10.10.1.2"),
+        "VRF PE show ospf interface must show VRF interface with DR/BDR Router IDs (not interface IPs):\n{pe_if}"
+    );
+    let (if_inst_err, pe_if_inst) = op(
+        &mut topo,
+        &mut engine,
+        pe1,
+        "show ospf interface instance CUST-A",
+    );
+    assert!(
+        !if_inst_err
+            && pe_if_inst.contains("ge-0/0/0.0")
+            && pe_if_inst.contains("1.1.1.1")
+            && pe_if_inst.contains("2.2.2.2"),
+        "show ospf interface instance CUST-A must show VRF interface:\n{pe_if_inst}"
+    );
+
+    // Also verify CE1 (global OSPF) prints DR ID = 1.1.1.1 and BDR ID = 2.2.2.2 (not interface IPs)
+    let (ce_if_err, ce_if) = op(&mut topo, &mut engine, ce1, "show ospf interface");
+    assert!(
+        !ce_if_err
+            && ce_if.contains("BDR")
+            && ce_if.contains("1.1.1.1")
+            && ce_if.contains("2.2.2.2")
+            && !ce_if.contains("10.10.1.1")
+            && !ce_if.contains("10.10.1.2"),
+        "CE1 show ospf interface must print DR/BDR Router IDs (not interface IPs):\n{ce_if}"
+    );
+
+    // 2. VRF PE `show ospf database` (default AND explicit `instance CUST-A`) must be non-empty
+    let (db_err, pe_db) = op(&mut topo, &mut engine, pe1, "show ospf database");
+    assert!(
+        !db_err
+            && pe_db.contains("CUST-A")
+            && pe_db.contains("Router")
+            && pe_db.contains("1.1.1.1")
+            && pe_db.contains("2.2.2.2"),
+        "VRF PE show ospf database must include CUST-A LSAs:\n{pe_db}"
+    );
+    let (db_inst_err, pe_db_inst) = op(
+        &mut topo,
+        &mut engine,
+        pe1,
+        "show ospf database instance CUST-A",
+    );
+    assert!(
+        !db_inst_err
+            && pe_db_inst.contains("Router")
+            && pe_db_inst.contains("1.1.1.1")
+            && pe_db_inst.contains("2.2.2.2"),
+        "show ospf database instance CUST-A must show VRF LSDB:\n{pe_db_inst}"
+    );
+
+    // 3. VRF `ospf_if_node_for` resolves VRF dead-interval (60, not default 40) in `show ospf neighbor`
+    let (nbr_err, pe_nbr) = op(
+        &mut topo,
+        &mut engine,
+        pe1,
+        "show ospf neighbor instance CUST-A",
+    );
+    assert!(
+        !nbr_err && pe_nbr.contains("2.2.2.2") && pe_nbr.contains("60"),
+        "VRF PE show ospf neighbor instance CUST-A must read VRF dead-interval 60:\n{pe_nbr}"
+    );
+
+    // 4. Unknown instance & bogus argument errors
+    let (bad_inst_err, bad_inst_out) = op(
+        &mut topo,
+        &mut engine,
+        pe1,
+        "show ospf database instance NO-SUCH",
+    );
+    assert!(
+        bad_inst_err && bad_inst_out.contains("NO-SUCH"),
+        "unknown instance must fail:\n{bad_inst_out}"
+    );
+    let (bogus_err, _) = op(&mut topo, &mut engine, pe1, "show ospf neighbor bogus");
+    assert!(bogus_err, "show ospf neighbor bogus must remain an error");
+
+    // 5. CLI help offers `instance` and configured VRF name
+    let op_sess = CliSession::default();
+    let dev = &topo.devices[&pe1];
+    let db_help: Vec<String> =
+        junos_core::junos::cli::help_cli(dev, &op_sess, "show ospf database ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        db_help.contains(&"instance".into()),
+        "show ospf database help must offer instance: {db_help:?}"
+    );
+    let db_inst_help: Vec<String> =
+        junos_core::junos::cli::help_cli(dev, &op_sess, "show ospf database instance ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        db_inst_help.contains(&"CUST-A".into()),
+        "show ospf database instance help must offer CUST-A: {db_inst_help:?}"
+    );
+}
+
+#[test]
+fn test_t0_07_cli_ipsec_sa_arrows_and_router_rejects_st0() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let srx1 = topo.add_device(DeviceKind::Srx, [0.0, 0.0]);
+    let srx2 = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+    topo.connect(srx1, "ge-0/0/0", srx2, "ge-0/0/0").unwrap();
+
+    // 1. IPsec SA `<` MUST display Inbound SPI (outbound=false), `>` MUST display Outbound SPI (outbound=true)
+    for (dev_id, my_ip, peer_ip, st_ip) in [
+        (srx1, "203.0.113.1/30", "203.0.113.2", "169.254.10.1/30"),
+        (srx2, "203.0.113.2/30", "203.0.113.1", "169.254.10.2/30"),
+    ] {
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            dev_id,
+            &[
+                &format!("set interfaces ge-0/0/0 unit 0 family inet address {my_ip}"),
+                &format!("set interfaces st0 unit 0 family inet address {st_ip}"),
+                "set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services ike",
+                "set security zones security-zone vpn interfaces st0.0",
+                "set security ike policy P1 mode main",
+                "set security ike policy P1 proposal-set standard",
+                "set security ike policy P1 pre-shared-key ascii-text arrow-secret",
+                "set security ike gateway GW1 ike-policy P1",
+                &format!("set security ike gateway GW1 address {peer_ip}"),
+                "set security ike gateway GW1 external-interface ge-0/0/0.0",
+                "set security ipsec policy P2 proposal-set standard",
+                "set security ipsec vpn VPN-ARROW bind-interface st0.0",
+                "set security ipsec vpn VPN-ARROW ike gateway GW1",
+                "set security ipsec vpn VPN-ARROW ike ipsec-policy P2",
+            ],
+        );
+    }
+
+    let (sa_err, sa_out) = op(
+        &mut topo,
+        &mut engine,
+        srx1,
+        "show security ipsec security-associations",
+    );
+    assert!(!sa_err, "show security ipsec sa failed:\n{sa_out}");
+    let in_spi = junos_core::protocols::security::compute_esp_spi("VPN-ARROW", false);
+    let out_spi = junos_core::protocols::security::compute_esp_spi("VPN-ARROW", true);
+    assert_ne!(in_spi, out_spi);
+    let in_hex = format!("0x{:08x}", in_spi);
+    let out_hex = format!("0x{:08x}", out_spi);
+
+    let inbound_line = sa_out
+        .lines()
+        .find(|l| l.trim_start().starts_with('<'))
+        .unwrap_or_else(|| panic!("missing inbound '<' SA line:\n{sa_out}"));
+    let outbound_line = sa_out
+        .lines()
+        .find(|l| l.trim_start().starts_with('>'))
+        .unwrap_or_else(|| panic!("missing outbound '>' SA line:\n{sa_out}"));
+    assert!(
+        inbound_line.contains(&in_hex) && !inbound_line.contains(&out_hex),
+        "Junos '<' (Inbound) SA line MUST show in_spi ({in_hex}), NOT out_spi ({out_hex}):\n{inbound_line}"
+    );
+    assert!(
+        outbound_line.contains(&out_hex) && !outbound_line.contains(&in_hex),
+        "Junos '>' (Outbound) SA line MUST show out_spi ({out_hex}), NOT in_spi ({in_hex}):\n{outbound_line}"
+    );
+
+    // 2. Router MUST NOT offer `st0` in help completions, MUST reject `edit interfaces st0`,
+    //    and MUST reject committing `set interfaces st0 unit 0 ...`!
+    let mut r_sess = CliSession::default();
+    let _ = execute_cli_line(&mut topo, &mut engine, r1, &mut r_sess, "configure");
+    let r_if_help: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &r_sess, "set interfaces ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        !r_if_help.contains(&"st0".into()),
+        "Router must not offer 'st0' in `set interfaces ?`: {r_if_help:?}"
+    );
+    assert!(
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &r_sess, "set interfaces st0 ")
+            .is_empty(),
+        "Router must not offer sub-options under `set interfaces st0 ?`"
+    );
+    let edit_st0 = execute_cli_line(&mut topo, &mut engine, r1, &mut r_sess, "edit interfaces st0");
+    assert!(
+        edit_st0.is_error,
+        "Router must reject `edit interfaces st0`, got: {}",
+        edit_st0.text
+    );
+    let _ = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        r1,
+        &mut r_sess,
+        "set interfaces st0 unit 0 family inet address 169.254.99.1/30",
+    );
+    let st0_commit = execute_cli_line(&mut topo, &mut engine, r1, &mut r_sess, "commit");
+    assert!(
+        st0_commit.is_error && st0_commit.text.contains("st0") && st0_commit.text.contains("not supported"),
+        "Router must reject committing `set interfaces st0 unit 0`, got: {}",
+        st0_commit.text
+    );
+}
+
+#[test]
+fn test_t0_05_e2e_cli_ssh_and_telnet_vrf_routing_instance_and_source() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let pe = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let ce_vrf = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    topo.connect(pe, "ge-0/0/1", ce_vrf, "ge-0/0/0").unwrap();
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        pe,
+        &[
+            "set system host-name PE-VRF",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.99.0.1/30",
+            "set routing-instances VRF-A instance-type virtual-router",
+            "set routing-instances VRF-A interface ge-0/0/1.0",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        ce_vrf,
+        &[
+            "set system host-name CE-VRF-A",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.99.0.2/30",
+            "set system services ssh",
+            "set system services telnet",
+            "set system login user admin class super-user",
+            "set system login user lab class super-user",
+        ],
+    );
+
+    // 1. Global table MUST fail to reach VRF-only target 10.99.0.2
+    let (g_ssh_err, g_ssh_out) = op(&mut topo, &mut engine, pe, "ssh admin@10.99.0.2");
+    assert!(
+        g_ssh_err,
+        "ssh to VRF-A host from global table must fail, got:\n{g_ssh_out}"
+    );
+    let (g_tel_err, g_tel_out) = op(&mut topo, &mut engine, pe, "telnet 10.99.0.2");
+    assert!(
+        g_tel_err,
+        "telnet to VRF-A host from global table must fail, got:\n{g_tel_out}"
+    );
+
+    // 2. Explicit `routing-instance VRF-A source <vrf-src>` MUST succeed for both SSH & Telnet
+    let (v_ssh_err, v_ssh_out) = op(
+        &mut topo,
+        &mut engine,
+        pe,
+        "ssh admin@10.99.0.2 routing-instance VRF-A source 10.99.0.1",
+    );
+    assert!(
+        !v_ssh_err && v_ssh_out.contains("CE-VRF-A"),
+        "ssh via routing-instance VRF-A with VRF source IP must succeed:\n{v_ssh_out}"
+    );
+    let (v_cmd_err, v_cmd_out) = op(
+        &mut topo,
+        &mut engine,
+        pe,
+        "ssh admin@10.99.0.2 routing-instance VRF-A source 10.99.0.1 \"show version\"",
+    );
+    assert!(
+        !v_cmd_err && v_cmd_out.contains("CE-VRF-A"),
+        "ssh remote command via routing-instance VRF-A must execute on CE-VRF-A:\n{v_cmd_out}"
+    );
+    let (v_tel_err, v_tel_out) = op(
+        &mut topo,
+        &mut engine,
+        pe,
+        "telnet 10.99.0.2 routing-instance VRF-A source 10.99.0.1",
+    );
+    assert!(
+        !v_tel_err && v_tel_out.contains("Connected to CE-VRF-A"),
+        "telnet via routing-instance VRF-A with VRF source IP must succeed:\n{v_tel_out}"
+    );
+
+    // 3. Global source IP in VRF-A must fail bind validation, and invalid source IP must be a syntax error
+    let (xsrc_err, xsrc_out) = op(
+        &mut topo,
+        &mut engine,
+        pe,
+        "ssh admin@10.99.0.2 routing-instance VRF-A source 10.0.12.1",
+    );
+    assert!(
+        xsrc_err && xsrc_out.contains("Can't assign requested address"),
+        "global source IP inside VRF-A must fail bind validation:\n{xsrc_out}"
+    );
+    let (syn_err, syn_out) = op(&mut topo, &mut engine, pe, "ssh 10.99.0.2 source not-an-ip");
+    assert!(
+        syn_err && syn_out.contains("syntax error"),
+        "`ssh <dst> source not-an-ip` must return a syntax error:\n{syn_out}"
+    );
+}

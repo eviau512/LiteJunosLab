@@ -190,7 +190,7 @@ pub fn draw_command_prompt(
                                 &mut win.term_kill_buffer,
                                 &win.term_history,
                                 &mut win.term_history_idx,
-                                win.remote_session.loading_set,
+                                win.remote_session.loading_set || win.remote_session.is_paging(),
                             );
                             if let Some(before_topo) = apply_junos_shortcut_outcome(
                                 sc,
@@ -216,10 +216,8 @@ pub fn draw_command_prompt(
                             }
 
                             let had_focus = ctx.memory(|m| m.has_focus(input_id));
-                            if win.remote_session.is_paging()
-                                && had_focus
-                                && win.term_input.is_empty()
-                            {
+                            if win.remote_session.is_paging() && had_focus {
+                                win.term_input.clear();
                                 if let Some(pager_act) =
                                     crate::windows::cli_window::consume_pager_action(ui)
                                 {
@@ -236,7 +234,13 @@ pub fn draw_command_prompt(
                                         pager_cmd,
                                     );
                                     apply_terminal_pager_output(&mut win.term_output, out);
+                                    if pager_act == crate::windows::cli_window::PagerAction::Quit {
+                                        win.remote_session.clear_pager();
+                                    }
                                     ctx.request_repaint();
+                                }
+                                if win.remote_session.is_paging() {
+                                    crate::windows::cli_window::swallow_non_pager_text_events(ui);
                                 }
                             }
 
@@ -255,6 +259,9 @@ pub fn draw_command_prompt(
                                 .lock_focus(true)
                                 .show(ui);
                             let resp = output.response;
+                            if win.remote_session.is_paging() {
+                                win.term_input.clear();
+                            }
                             let cursor_at_end = {
                                 let end = win.term_input.chars().count();
                                 output
@@ -759,7 +766,7 @@ pub fn draw_serial_terminal(
                             &mut win.serial_kill_buffer,
                             &win.serial_history,
                             &mut win.serial_history_idx,
-                            win.serial_session.loading_set,
+                            win.serial_session.loading_set || win.serial_session.is_paging(),
                         );
                         if let Some(before_topo) = apply_junos_shortcut_outcome(
                             sc,
@@ -785,10 +792,8 @@ pub fn draw_serial_terminal(
                         }
 
                         let had_focus = ctx.memory(|m| m.has_focus(input_id));
-                        if win.serial_session.is_paging()
-                            && had_focus
-                            && win.serial_input.is_empty()
-                        {
+                        if win.serial_session.is_paging() && had_focus {
+                            win.serial_input.clear();
                             if let Some(pager_act) =
                                 crate::windows::cli_window::consume_pager_action(ui)
                             {
@@ -805,7 +810,13 @@ pub fn draw_serial_terminal(
                                     pager_cmd,
                                 );
                                 apply_terminal_pager_output(&mut win.serial_output, out);
+                                if pager_act == crate::windows::cli_window::PagerAction::Quit {
+                                    win.serial_session.clear_pager();
+                                }
                                 ctx.request_repaint();
+                            }
+                            if win.serial_session.is_paging() {
+                                crate::windows::cli_window::swallow_non_pager_text_events(ui);
                             }
                         }
 
@@ -824,6 +835,9 @@ pub fn draw_serial_terminal(
                             .lock_focus(true)
                             .show(ui);
                         let resp = output.response;
+                        if win.serial_session.is_paging() {
+                            win.serial_input.clear();
+                        }
                         let cursor_at_end = {
                             let end = win.serial_input.chars().count();
                             output

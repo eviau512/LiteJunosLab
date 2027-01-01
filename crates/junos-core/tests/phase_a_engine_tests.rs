@@ -4258,3 +4258,519 @@ fn test_r3_audit_srx_transit_custom_icmp_type_code_v4_v6_dscp_except_and_lo0_mtu
         );
     }
 }
+
+// ============================================================================
+// T0-01 (r3_adv_1): IPsec ESP preserves InnerEspMeta (icmp_embedded_v4/v6,
+//                   icmp_code, tcp_flags, df, dscp, l3_data_bytes)
+// ============================================================================
+
+#[test]
+fn test_r3_adv_1_ipsec_preserves_inner_esp_meta_traceroute_and_pmtud() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+
+    let pc_a = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx_a = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+    let srx_b = topo.add_device(DeviceKind::Srx, [200.0, 0.0]);
+    let r_rem = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+    let pc_b = topo.add_device(DeviceKind::Pc, [400.0, 0.0]);
+
+    topo.connect(pc_a, "eth0", srx_a, "ge-0/0/1").unwrap();
+    topo.connect(srx_a, "ge-0/0/0", srx_b, "ge-0/0/0").unwrap();
+    topo.connect(srx_b, "ge-0/0/1", r_rem, "ge-0/0/0").unwrap();
+    topo.connect(r_rem, "ge-0/0/1", pc_b, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc_a, "PC-A", "10.1.0.10/24", Some("10.1.0.1"));
+    setup_pc_v4(&mut topo, pc_b, "PC-B", "10.2.0.10/24", Some("10.2.0.1"));
+
+    // SRX-A: Route-based IPsec (`st0.0`) with OUTBOUND-ONLY security policy (`trust -> vpn`, NO `vpn -> trust`!)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_a,
+        &[
+            "set system host-name SRX-A",
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.1.0.1/24",
+            "set interfaces st0 unit 0 family inet address 169.254.0.1/30",
+            "set routing-options static route 10.20.0.0/24 next-hop st0.0",
+            "set routing-options static route 10.2.0.0/24 next-hop st0.0",
+            "set security ike policy ike-p mode main",
+            "set security ike policy ike-p proposal-set standard",
+            "set security ike policy ike-p pre-shared-key ascii-text adv1-psk",
+            "set security ike gateway gw-b ike-policy ike-p",
+            "set security ike gateway gw-b address 203.0.113.2",
+            "set security ike gateway gw-b external-interface ge-0/0/0.0",
+            "set security ipsec policy ipsec-p proposal-set standard",
+            "set security ipsec vpn vpn-b bind-interface st0.0",
+            "set security ipsec vpn vpn-b ike gateway gw-b",
+            "set security ipsec vpn vpn-b ike ipsec-policy ipsec-p",
+            "set security zones security-zone trust interfaces ge-0/0/1.0 host-inbound-traffic system-services ping",
+            "set security zones security-zone vpn interfaces st0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services ike",
+            "set security policies from-zone trust to-zone vpn policy allow-out match source-address any destination-address any application any",
+            "set security policies from-zone trust to-zone vpn policy allow-out then permit",
+        ],
+    );
+
+    // SRX-B: Peer route-based IPsec (`st0.0`) with one-way `vpn -> trust` policy (return ICMP errors match stateful session)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_b,
+        &[
+            "set system host-name SRX-B",
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.20.0.1/24",
+            "set interfaces st0 unit 0 family inet address 169.254.0.2/30",
+            "set routing-options static route 10.1.0.0/24 next-hop st0.0",
+            "set routing-options static route 10.2.0.0/24 next-hop 10.20.0.2",
+            "set security ike policy ike-p mode main",
+            "set security ike policy ike-p proposal-set standard",
+            "set security ike policy ike-p pre-shared-key ascii-text adv1-psk",
+            "set security ike gateway gw-a ike-policy ike-p",
+            "set security ike gateway gw-a address 203.0.113.1",
+            "set security ike gateway gw-a external-interface ge-0/0/0.0",
+            "set security ipsec policy ipsec-p proposal-set standard",
+            "set security ipsec vpn vpn-a bind-interface st0.0",
+            "set security ipsec vpn vpn-a ike gateway gw-a",
+            "set security ipsec vpn vpn-a ike ipsec-policy ipsec-p",
+            "set security zones security-zone trust interfaces ge-0/0/1.0 host-inbound-traffic system-services ping",
+            "set security zones security-zone vpn interfaces st0.0",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services ike",
+            "set security policies from-zone vpn to-zone trust policy allow-from-vpn match source-address any destination-address any application any",
+            "set security policies from-zone vpn to-zone trust policy allow-from-vpn then permit",
+        ],
+    );
+
+    // R-Remote: Remote router with low-MTU (1200) LAN interface toward PC-B
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_rem,
+        &[
+            "set system host-name R-Remote",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.20.0.2/24",
+            "set interfaces ge-0/0/1 mtu 1200",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.2.0.1/24",
+            "set routing-options static route 0.0.0.0/0 next-hop 10.20.0.1",
+        ],
+    );
+
+    // 1. Multi-hop traceroute across outbound-only IPsec tunnel: 0 timeouts, every hop returns exact responder IP!
+    let tr = engine.run_traceroute(&mut topo, pc_a, "10.2.0.10".parse().unwrap(), 10);
+    assert!(
+        tr.reached,
+        "Traceroute across outbound-only IPsec tunnel must reach PC-B: {:?}",
+        tr.hops
+    );
+    let responders: Vec<Option<Ipv4Addr>> = tr.hops.iter().map(|h| h.responder).collect();
+    assert!(
+        responders.iter().all(|r| r.is_some()),
+        "Traceroute across IPsec must have 0 timeouts, got: {responders:?}"
+    );
+    let expected: Vec<Option<Ipv4Addr>> = vec![
+        Some("10.1.0.1".parse().unwrap()),
+        Some("169.254.0.2".parse().unwrap()),
+        Some("10.20.0.2".parse().unwrap()),
+        Some("10.2.0.10".parse().unwrap()),
+    ];
+    assert_eq!(
+        responders, expected,
+        "Every hop across IPsec must return its exact responder IP"
+    );
+
+    // 2. PMTUD: `ping size 1400 do-not-fragment` crosses IPsec tunnel, hits R-Remote's MTU 1200,
+    //    and returns ICMP Type 3 Code 4 (`Frag needed and DF set`) back across the tunnel to PC-A!
+    let df_opts = junos_core::engine::PingOptions {
+        count: 1,
+        data_bytes: Some(1400),
+        do_not_fragment: true,
+        ..junos_core::engine::PingOptions::default()
+    };
+    let pmtud_res = engine.run_ping_with_options(
+        &mut topo,
+        pc_a,
+        "10.2.0.10".parse().unwrap(),
+        &df_opts,
+    );
+    assert_eq!(pmtud_res.received, 0);
+    assert!(
+        pmtud_res
+            .lines
+            .iter()
+            .any(|l| l.contains("Frag needed and DF set") && l.contains("10.2.0.1")),
+        "ping size 1400 do-not-fragment across IPsec must return ICMP Type 3 Code 4 from 10.2.0.1: {:?}",
+        pmtud_res.lines
+    );
+
+    // 3. Smaller DF ping (size 1000 <= MTU 1200) succeeds across the exact same IPsec tunnel
+    let small_df_opts = junos_core::engine::PingOptions {
+        count: 1,
+        data_bytes: Some(1000),
+        do_not_fragment: true,
+        ..junos_core::engine::PingOptions::default()
+    };
+    let ok_res = engine.run_ping_with_options(
+        &mut topo,
+        pc_a,
+        "10.2.0.10".parse().unwrap(),
+        &small_df_opts,
+    );
+    assert_eq!(
+        ok_res.received, 1,
+        "Smaller DF ping (1000B) across IPsec must succeed: {:?}",
+        ok_res.lines
+    );
+
+    // 4. Verify outer ESP frames carried `inner_esp_meta` and decrypted `st0.0` frames cleared it
+    let saw_outer_meta = engine.trace_log.iter().any(|rec| {
+        rec.outputs.iter().any(|(_, f)| {
+            matches!(&f.payload, L2Payload::Ipv4(ip) if ip.protocol == 50)
+                && f.inner_esp_meta.is_some()
+                && !f.df
+                && f.icmp_code.is_none()
+        })
+    });
+    assert!(
+        saw_outer_meta,
+        "Outer ESP frames must store inner metadata in inner_esp_meta and clear outer DF/icmp_code"
+    );
+    let decrypted_still_has_meta = engine.trace_log.iter().any(|rec| {
+        rec.ingress_if.starts_with("st0.") && rec.inbound_frame.inner_esp_meta.is_some()
+    });
+    assert!(
+        !decrypted_still_has_meta,
+        "Decrypted inner frames on st0.0 must clear inner_esp_meta = None"
+    );
+}
+
+// ============================================================================
+// T0-02 (r3_adv_2): Policy-based IPsec decapsulation skips WAN ingress filter
+//                   and WAN anti-spoof screen while blocking spoofed plaintext
+// ============================================================================
+
+#[test]
+fn test_r3_adv_2_policy_ipsec_decap_skips_wan_filter_and_screen_but_blocks_plaintext() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+
+    let pc_a = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+    let srx_a = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+    let r_isp = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+    let pc_spoof = topo.add_device(DeviceKind::Pc, [200.0, 120.0]);
+    let srx_b = topo.add_device(DeviceKind::Srx, [300.0, 0.0]);
+    let pc_b = topo.add_device(DeviceKind::Pc, [400.0, 0.0]);
+
+    topo.connect(pc_a, "eth0", srx_a, "ge-0/0/1").unwrap();
+    topo.connect(srx_a, "ge-0/0/0", r_isp, "ge-0/0/0").unwrap();
+    topo.connect(r_isp, "ge-0/0/1", srx_b, "ge-0/0/0").unwrap();
+    topo.connect(r_isp, "ge-0/0/2", pc_spoof, "eth0").unwrap();
+    topo.connect(srx_b, "ge-0/0/1", pc_b, "eth0").unwrap();
+
+    setup_pc_v4(&mut topo, pc_a, "PC-A", "10.1.0.10/24", Some("10.1.0.1"));
+    setup_pc_v4(&mut topo, pc_b, "PC-B", "10.2.0.10/24", Some("10.2.0.1"));
+    setup_pc_v4(&mut topo, pc_spoof, "PC-Spoof", "10.1.0.10/24", Some("10.1.0.1"));
+
+    // R-ISP connects SRX-A, SRX-B, and a spoofed WAN attacker using 10.1.0.10
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_isp,
+        &[
+            "set system host-name R-ISP",
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.1/30",
+            "set interfaces ge-0/0/2 unit 0 family inet address 10.1.0.1/24",
+            "set routing-options static route 10.2.0.0/24 next-hop 198.51.100.2",
+        ],
+    );
+
+    // SRX-A: Policy-based IPsec VPN `vpn-to-b` (NO `st0.x`)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_a,
+        &[
+            "set system host-name SRX-A",
+            "set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.1.0.1/24",
+            "set routing-options static route 0.0.0.0/0 next-hop 203.0.113.2",
+            "set security ike policy ike-pol mode main",
+            "set security ike policy ike-pol proposal-set standard",
+            "set security ike policy ike-pol pre-shared-key ascii-text adv2-psk",
+            "set security ike gateway gw-b ike-policy ike-pol",
+            "set security ike gateway gw-b address 198.51.100.2",
+            "set security ike gateway gw-b external-interface ge-0/0/0.0",
+            "set security ipsec policy ipsec-pol proposal-set standard",
+            "set security ipsec vpn vpn-to-b ike gateway gw-b",
+            "set security ipsec vpn vpn-to-b ike ipsec-policy ipsec-pol",
+            "set security address-book global address net-a 10.1.0.0/24",
+            "set security address-book global address net-b 10.2.0.0/24",
+            "set security zones security-zone trust interfaces ge-0/0/1.0 host-inbound-traffic system-services ping",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services ike",
+            "set security policies from-zone trust to-zone untrust policy vpn-out match source-address net-a destination-address net-b application any",
+            "set security policies from-zone trust to-zone untrust policy vpn-out then permit tunnel ipsec-vpn vpn-to-b pair-policy vpn-in",
+            "set security policies from-zone untrust to-zone trust policy vpn-in match source-address net-b destination-address net-a application any",
+            "set security policies from-zone untrust to-zone trust policy vpn-in then permit tunnel ipsec-vpn vpn-to-b pair-policy vpn-out",
+        ],
+    );
+
+    // SRX-B: Policy-based IPsec VPN `vpn-to-a` WITH strict WAN ingress filter (`allow esp`, `discard 10.0.0.0/8`)
+    //        AND `ip spoofing` screen on untrust zone!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_b,
+        &[
+            "set system host-name SRX-B",
+            "set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.2/30",
+            "set interfaces ge-0/0/0 unit 0 family inet filter input WAN-IN",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.2.0.1/24",
+            "set routing-options static route 0.0.0.0/0 next-hop 198.51.100.1",
+            "set firewall family inet filter WAN-IN term allow-esp from protocol esp",
+            "set firewall family inet filter WAN-IN term allow-esp then accept",
+            "set firewall family inet filter WAN-IN term drop-rfc1918 from source-address 10.0.0.0/8",
+            "set firewall family inet filter WAN-IN term drop-rfc1918 then count WAN-SPOOF-DROP",
+            "set firewall family inet filter WAN-IN term drop-rfc1918 then discard",
+            "set firewall family inet filter WAN-IN term allow-rest then accept",
+            "set security screen ids-option WAN-SCREEN ip spoofing",
+            "set security ike policy ike-pol mode main",
+            "set security ike policy ike-pol proposal-set standard",
+            "set security ike policy ike-pol pre-shared-key ascii-text adv2-psk",
+            "set security ike gateway gw-a ike-policy ike-pol",
+            "set security ike gateway gw-a address 203.0.113.1",
+            "set security ike gateway gw-a external-interface ge-0/0/0.0",
+            "set security ipsec policy ipsec-pol proposal-set standard",
+            "set security ipsec vpn vpn-to-a ike gateway gw-a",
+            "set security ipsec vpn vpn-to-a ike ipsec-policy ipsec-pol",
+            "set security address-book global address net-a 10.1.0.0/24",
+            "set security address-book global address net-b 10.2.0.0/24",
+            "set security zones security-zone trust interfaces ge-0/0/1.0 host-inbound-traffic system-services ping",
+            "set security zones security-zone untrust screen WAN-SCREEN",
+            "set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services ike",
+            "set security policies from-zone trust to-zone untrust policy vpn-out match source-address net-b destination-address net-a application any",
+            "set security policies from-zone trust to-zone untrust policy vpn-out then permit tunnel ipsec-vpn vpn-to-a pair-policy vpn-in",
+            "set security policies from-zone untrust to-zone trust policy vpn-in match source-address net-a destination-address net-b application any",
+            "set security policies from-zone untrust to-zone trust policy vpn-in then permit tunnel ipsec-vpn vpn-to-a pair-policy vpn-out",
+        ],
+    );
+
+    // 1. Encrypted ESP ping from LAN PC-A (10.1.0.10) -> PC-B (10.2.0.10) MUST succeed!
+    //    (Policy-based decap skips WAN-IN `discard 10.0.0.0/8` & WAN-SCREEN re-check.)
+    let esp_ping = engine.run_ping(&mut topo, pc_a, "10.2.0.10".parse().unwrap(), 2);
+    assert_eq!(
+        esp_ping.received, 2,
+        "Encrypted policy-based IPsec ping from 10.1.0.10 must bypass WAN-IN discard 10.0.0.0/8: {:?}",
+        esp_ping.lines
+    );
+
+    // 2. Unencrypted plaintext ping from PC-Spoof (10.1.0.10) arriving directly on SRX-B's WAN MUST be dropped by WAN-IN!
+    engine.trace_log.clear();
+    let spoof_ping = engine.run_ping(&mut topo, pc_spoof, "10.2.0.10".parse().unwrap(), 1);
+    assert_eq!(
+        spoof_ping.received, 0,
+        "Unencrypted WAN plaintext from 10.1.0.10 must be strictly dropped: {:?}",
+        spoof_ping.lines
+    );
+    let dropped_by_wan_in = engine.trace_log.iter().any(|r| {
+        r.device_id == srx_b
+            && r.dropped_reason
+                .as_deref()
+                .is_some_and(|d| d.contains("WAN-IN") && d.contains("Discard"))
+    });
+    assert!(
+        dropped_by_wan_in,
+        "SRX-B must drop spoofed WAN plaintext via WAN-IN filter"
+    );
+    let drop_cnt = topo.devices[&srx_b]
+        .firewall_counters
+        .get("WAN-IN:WAN-SPOOF-DROP")
+        .or_else(|| topo.devices[&srx_b].firewall_counters.get("WAN-SPOOF-DROP"))
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        drop_cnt >= 1,
+        "WAN-SPOOF-DROP counter must increment on spoofed plaintext, got {drop_cnt}"
+    );
+
+    // 3. Even if WAN-IN is removed, WAN `ip spoofing` screen still drops unencrypted WAN plaintext
+    //    with a spoofed LAN source IP (10.2.0.253/30, whose RPF on SRX-B points to ge-0/0/1.0, not ge-0/0/0.0)!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx_b,
+        &["delete interfaces ge-0/0/0 unit 0 family inet filter input"],
+    );
+    setup_pc_v4(&mut topo, pc_spoof, "PC-Spoof", "10.2.0.253/30", Some("10.2.0.254"));
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r_isp,
+        &[
+            "delete interfaces ge-0/0/2 unit 0 family inet address 10.1.0.1/24",
+            "set interfaces ge-0/0/2 unit 0 family inet address 10.2.0.254/30",
+        ],
+    );
+    engine.trace_log.clear();
+    let rpf_spoof = engine.run_ping(&mut topo, pc_spoof, "10.2.0.10".parse().unwrap(), 1);
+    assert_eq!(
+        rpf_spoof.received, 0,
+        "Spoofed LAN-IP plaintext on WAN must be blocked by ip spoofing screen"
+    );
+    let dropped_by_screen = engine.trace_log.iter().any(|r| {
+        r.device_id == srx_b
+            && r.dropped_reason
+                .as_deref()
+                .is_some_and(|d| d.contains("ip spoofing"))
+    });
+    assert!(
+        dropped_by_screen,
+        "SRX-B WAN-SCREEN must drop spoofed plaintext with `ip spoofing`, traces={:?}",
+        engine
+            .trace_log
+            .iter()
+            .filter(|r| r.device_id == srx_b)
+            .map(|r| (&r.ingress_if, &r.dropped_reason, &r.decisions))
+            .collect::<Vec<_>>()
+    );
+}
+
+// ============================================================================
+// T0-05 (Engine Half): `probe_service_with_options` honors `routing_instance`
+//                      and `source_ip`
+// ============================================================================
+
+#[test]
+fn test_t0_05_probe_service_with_options_vrf_and_source_ip() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+
+    let pe = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let ce = topo.add_device(DeviceKind::Router, [120.0, 0.0]);
+    topo.connect(pe, "ge-0/0/0", ce, "ge-0/0/0").unwrap();
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        pe,
+        &[
+            "set system host-name PE1",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.50.0.1/30",
+            "set interfaces lo0 unit 0 family inet address 1.1.1.1/32",
+            "set interfaces lo0 unit 1 family inet address 10.50.1.1/32",
+            "set routing-instances VRF-A instance-type virtual-router",
+            "set routing-instances VRF-A interface ge-0/0/0.0",
+            "set routing-instances VRF-A interface lo0.1",
+            "set routing-instances VRF-A routing-options static route 10.50.2.2/32 next-hop 10.50.0.2",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        ce,
+        &[
+            "set system host-name CE-A",
+            "set system services ssh",
+            "set system services telnet",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.50.0.2/30",
+            "set interfaces lo0 unit 0 family inet address 10.50.2.2/32",
+            "set routing-options static route 10.50.1.1/32 next-hop 10.50.0.1",
+        ],
+    );
+
+    let dst: Ipv4Addr = "10.50.2.2".parse().unwrap();
+    let vrf_src: Ipv4Addr = "10.50.1.1".parse().unwrap();
+    let global_src: Ipv4Addr = "1.1.1.1".parse().unwrap();
+
+    // 1. Global table (`routing_instance: None`) MUST fail because 10.50.2.2 is only in VRF-A
+    let global_err = engine.probe_service_with_options(
+        &mut topo,
+        pe,
+        dst,
+        ServiceProto::Ssh,
+        22,
+        "ssh admin@10.50.2.2",
+        None,
+        None,
+    );
+    assert!(
+        global_err.is_err(),
+        "Global table SSH probe to VRF-only target must fail: {global_err:?}"
+    );
+
+    // 2. Non-existent routing-instance returns clear error
+    let bad_vrf = engine.probe_service_with_options(
+        &mut topo,
+        pe,
+        dst,
+        ServiceProto::Ssh,
+        22,
+        "ssh admin@10.50.2.2",
+        None,
+        Some("NO-SUCH-VRF"),
+    );
+    assert!(
+        bad_vrf.as_ref().is_err_and(|e| e.contains("not found")),
+        "Unknown routing-instance must fail cleanly: {bad_vrf:?}"
+    );
+
+    // 3. Global source IP (`1.1.1.1`) is NOT owned in VRF-A -> bind error
+    let bad_src = engine.probe_service_with_options(
+        &mut topo,
+        pe,
+        dst,
+        ServiceProto::Ssh,
+        22,
+        "ssh admin@10.50.2.2",
+        Some(global_src),
+        Some("VRF-A"),
+    );
+    assert!(
+        bad_src
+            .as_ref()
+            .is_err_and(|e| e.contains("Can't assign requested address")),
+        "Source IP outside VRF-A must fail bind validation: {bad_src:?}"
+    );
+
+    // 4. VRF-A + valid VRF source IP (`10.50.1.1`) succeeds for BOTH SSH (22) and Telnet (23)!
+    engine.trace_log.clear();
+    let (ssh_resp, _) = engine
+        .probe_service_with_options(
+            &mut topo,
+            pe,
+            dst,
+            ServiceProto::Ssh,
+            22,
+            "ssh admin@10.50.2.2",
+            Some(vrf_src),
+            Some("VRF-A"),
+        )
+        .expect("VRF-A SSH probe with source 10.50.1.1 must succeed");
+    assert_eq!(ssh_resp, ce);
+    let used_vrf_src = engine.trace_log.iter().any(|r| {
+        r.device_id == ce
+            && matches!(
+                &r.inbound_frame.payload,
+                L2Payload::Ipv4(ip) if ip.src_ip == vrf_src && ip.dst_ip == dst
+            )
+    });
+    assert!(
+        used_vrf_src,
+        "CE must observe the explicitly requested VRF source IP 10.50.1.1"
+    );
+
+    let (telnet_resp, _) = engine
+        .probe_service_with_options(
+            &mut topo,
+            pe,
+            dst,
+            ServiceProto::Telnet,
+            23,
+            "telnet 10.50.2.2:23",
+            Some(vrf_src),
+            Some("VRF-A"),
+        )
+        .expect("VRF-A Telnet probe with source 10.50.1.1 must succeed");
+    assert_eq!(telnet_resp, ce);
+}
