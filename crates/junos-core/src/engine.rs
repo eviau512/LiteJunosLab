@@ -293,6 +293,7 @@ pub(crate) struct HostV6Route {
     pub next_hop_ip: Ipv6Addr,
     pub egress_vlan: Option<u16>,
     pub src_ip: Ipv6Addr,
+    pub mpls_push_labels: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -563,6 +564,7 @@ impl SimEngine {
                 next_hop_ip: r.next_hop_ip,
                 egress_vlan: r.egress_vlan,
                 src_ip: r.src_ip,
+                mpls_push_labels: r.mpls_push_labels,
             })),
             Some(RouteResolutionV6::Discard) => Some(Err("discard")),
             Some(RouteResolutionV6::Reject) => Some(Err("reject")),
@@ -849,10 +851,14 @@ impl SimEngine {
             }
         }
         if let Some(sip) = opts.source_ip {
-            let owns = topo
-                .devices
-                .get(&src_dev)
-                .is_some_and(|d| d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip));
+            let owns = topo.devices.get(&src_dev).is_some_and(|d| {
+                d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip)
+                    || d.interfaces.iter().any(|(ifn, iface)| {
+                        iface.routing_instance.as_deref() == vrf
+                            && crate::protocols::ospf::effective_link_local_ipv6(d, ifn)
+                                == Some(sip)
+                    })
+            });
             if !owns {
                 return PingResultV6 {
                     target: dst_ip,
@@ -1078,10 +1084,14 @@ impl SimEngine {
             other => other,
         };
         if let Some(sip) = source_ip {
-            let owns = topo
-                .devices
-                .get(&src_dev)
-                .is_some_and(|d| d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip));
+            let owns = topo.devices.get(&src_dev).is_some_and(|d| {
+                d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip)
+                    || d.interfaces.iter().any(|(ifn, iface)| {
+                        iface.routing_instance.as_deref() == vrf
+                            && crate::protocols::ospf::effective_link_local_ipv6(d, ifn)
+                                == Some(sip)
+                    })
+            });
             if !owns {
                 return TracerouteResultV6 {
                     target: dst_ip,
@@ -1892,10 +1902,14 @@ impl SimEngine {
             }
         }
         if let Some(sip) = source_ip {
-            let owns = topo
-                .devices
-                .get(&src_dev)
-                .is_some_and(|d| d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip));
+            let owns = topo.devices.get(&src_dev).is_some_and(|d| {
+                d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip)
+                    || d.interfaces.iter().any(|(ifn, iface)| {
+                        iface.routing_instance.as_deref() == vrf
+                            && crate::protocols::ospf::effective_link_local_ipv6(d, ifn)
+                                == Some(sip)
+                    })
+            });
             if !owns {
                 return Err(format!("bind: Can't assign requested address ({sip})"));
             }
@@ -2576,11 +2590,11 @@ impl SimEngine {
             match resolve_route_with_hash(&dev, vrf, pkt.dst_ip, compute_flow_hash(&pkt)) {
                 Some(RouteResolution::Forward(r)) => r,
                 Some(RouteResolution::Discard) => {
-                    return Err("Packet discarded by static discard route".into());
+                    return Err("Packet discarded by discard route".into());
                 }
                 Some(RouteResolution::Reject) => {
                     return Err(format!(
-                        "Destination {} unreachable (static reject route)",
+                        "Destination {} unreachable (reject route)",
                         pkt.dst_ip
                     ));
                 }
@@ -7661,14 +7675,14 @@ impl SimEngine {
             Some(RouteResolution::Forward(r)) => r,
             Some(RouteResolution::Discard) => {
                 decisions.push(format!(
-                    "Static discard route matched for {} -> dropped silently",
+                    "Discard route matched for {} -> dropped silently",
                     pkt.dst_ip
                 ));
-                return Err(format!("Static discard route for {}", pkt.dst_ip));
+                return Err(format!("Discard route for {}", pkt.dst_ip));
             }
             Some(RouteResolution::Reject) => {
                 decisions.push(format!(
-                    "Static reject route matched for {} -> sending ICMP Dest Unreachable",
+                    "Reject route matched for {} -> sending ICMP Dest Unreachable",
                     pkt.dst_ip
                 ));
                 if !matches!(
@@ -7706,7 +7720,7 @@ impl SimEngine {
                         }
                     }
                 }
-                return Err(format!("Static reject route for {}", pkt.dst_ip));
+                return Err(format!("Reject route for {}", pkt.dst_ip));
             }
             None => {
                 decisions.push(format!("Route lookup miss for {}", pkt.dst_ip));
@@ -9060,7 +9074,7 @@ impl SimEngine {
     }
 }
 
-fn make_mpls_stack(labels: &[u32], ip_ttl: u8, no_propagate_ttl: bool) -> Vec<MplsLabel> {
+pub(crate) fn make_mpls_stack(labels: &[u32], ip_ttl: u8, no_propagate_ttl: bool) -> Vec<MplsLabel> {
     let len = labels.len();
     let label_ttl = if no_propagate_ttl {
         255
@@ -9079,7 +9093,7 @@ fn make_mpls_stack(labels: &[u32], ip_ttl: u8, no_propagate_ttl: bool) -> Vec<Mp
         .collect()
 }
 
-fn iface_egress_vlan(dev: &Device, iface: &crate::model::Interface) -> Option<u16> {
+pub(crate) fn iface_egress_vlan(dev: &Device, iface: &crate::model::Interface) -> Option<u16> {
     match &iface.port_mode {
         SwitchPortMode::Access { vlan_id } => Some(*vlan_id),
         _ => dev.svi_vlan_id(&iface.name),
@@ -9370,7 +9384,7 @@ fn resolve_route_with_hash_inner(
                         visited_static_prefixes,
                     ) {
                         Some(res) => res,
-                        None => continue,
+                        None => RouteResolution::Reject,
                     }
                 }
             }
@@ -9392,11 +9406,13 @@ fn resolve_route_with_hash_inner(
         if dr.vrf.as_deref() != vrf || !dr.prefix.contains(dst_ip) {
             continue;
         }
-        // Aggregate / Generate discard or reject next-hop
-        if matches!(
+        // Aggregate / Generate / leaked Static discard or reject next-hop
+        if (matches!(
             dr.protocol,
             RoutingProtocol::Aggregate | RoutingProtocol::Generate
-        ) {
+        ) || (dr.protocol == RoutingProtocol::Static && dr.next_hop_ip.is_unspecified()))
+            && matches!(dr.egress_if.as_str(), "Discard" | "Reject")
+        {
             if dr.egress_if == "Discard" {
                 if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
                     best = Some((
@@ -9728,6 +9744,44 @@ fn format_routing_table_inner(
         None
     };
 
+    if table.is_none()
+        && v4_cidr_filter.is_none()
+        && v4_ip_filter.is_none()
+        && v6_cidr_filter.is_none()
+        && v6_ip_filter.is_none()
+        && !protocol_filter.is_some_and(|pf| pf.eq_ignore_ascii_case("ospf3"))
+    {
+        let v4_out = format_routing_table_inner(
+            dev,
+            Some("inet.0"),
+            filter,
+            protocol_filter,
+            active_only,
+        );
+        let has_v6_candidates = dev
+            .interfaces
+            .values()
+            .any(|i| i.is_up() && i.routing_instance.is_none() && !i.ipv6.is_empty())
+            || !dev.static_routes_v6.is_empty()
+            || dev.dynamic_routes_v6.iter().any(|r| r.vrf.is_none());
+        if has_v6_candidates {
+            let v6_out = format_routing_table_inner(
+                dev,
+                Some("inet6.0"),
+                filter,
+                protocol_filter,
+                active_only,
+            );
+            if !v6_out.starts_with("inet6.0: 0 destinations, 0 routes") {
+                if v4_out.starts_with("inet.0: 0 destinations, 0 routes") {
+                    return v6_out;
+                }
+                return format!("{}\n\n{v6_out}", v4_out.trim_end());
+            }
+        }
+        return v4_out;
+    }
+
     let tname = match table {
         Some(t) => t,
         None if v6_cidr_filter.is_some()
@@ -9861,10 +9915,12 @@ fn format_routing_table_inner(
             if dr.vrf.as_deref() != vrf_v6_filter {
                 continue;
             }
-            let (reachable, hop_lines) = if matches!(
+            let route_ecmp = route_allows_ecmp_v6(dev, dr);
+            let (reachable, hop_lines) = if (matches!(
                 dr.protocol,
                 RoutingProtocol::Aggregate | RoutingProtocol::Generate
-            ) && matches!(dr.egress_if.as_str(), "Discard" | "Reject")
+            ) || (dr.protocol == RoutingProtocol::Static && dr.next_hop_ip.is_unspecified()))
+                && matches!(dr.egress_if.as_str(), "Discard" | "Reject")
             {
                 (true, vec![format!("> {}", dr.egress_if)])
             } else {
@@ -9925,7 +9981,7 @@ fn format_routing_table_inner(
                         dr.next_hop_ip, dr.egress_if
                     )];
                     for (enh, eif) in &dr.ecmp_next_hops {
-                        let mark = if dev.ecmp_load_balance { ">" } else { " " };
+                        let mark = if route_ecmp { ">" } else { " " };
                         let line = format!("{mark} to {enh} via {eif}{push_note}{as_note}");
                         if !hls.contains(&line) {
                             hls.push(line);
@@ -9941,7 +9997,7 @@ fn format_routing_table_inner(
                 active_eligible: reachable,
                 proto: dr.protocol.junos_name(),
                 dyn_proto: Some(dr.protocol),
-                ecmp_allowed: dev.ecmp_load_balance,
+                ecmp_allowed: route_ecmp,
                 metric_note: format!(", metric {}", dr.metric),
                 hop_lines,
             });
@@ -10098,7 +10154,11 @@ fn format_routing_table_inner(
                 MplsAction::PopVrf {
                     vrf_name,
                     dst_prefix,
-                } => format!("Pop -> VRF {vrf_name} ({dst_prefix})"),
+                    v6_prefix,
+                } => match v6_prefix {
+                    Some(v6) => format!("Pop -> VRF {vrf_name} ({v6})"),
+                    None => format!("Pop -> VRF {vrf_name} ({dst_prefix})"),
+                },
             };
             out.push_str(&format!(
                 "{:<19}*[MPLS/0] 00:05:00, metric 1\n                    > {act_str}\n",
@@ -10309,10 +10369,11 @@ fn format_routing_table_inner(
         if dr.vrf != vrf_filter {
             continue;
         }
-        if matches!(
+        if (matches!(
             dr.protocol,
             RoutingProtocol::Aggregate | RoutingProtocol::Generate
-        ) && matches!(dr.egress_if.as_str(), "Discard" | "Reject")
+        ) || (dr.protocol == RoutingProtocol::Static && dr.next_hop_ip.is_unspecified()))
+            && matches!(dr.egress_if.as_str(), "Discard" | "Reject")
         {
             cands.push(RouteCandidateV4 {
                 prefix: dr.prefix,
@@ -10870,6 +10931,11 @@ impl SimEngine {
             .l3_ipv6s_in_vrf(vrf)
             .iter()
             .any(|(_, c)| c.addr == pkt.dst_ip)
+            || dev.interfaces.iter().any(|(ifn, iface)| {
+                iface.routing_instance.as_deref() == vrf
+                    && crate::protocols::ospf::effective_link_local_ipv6(&dev, ifn)
+                        == Some(pkt.dst_ip)
+            })
         {
             let lo0_v6_action = dev
                 .interfaces
@@ -10947,20 +11013,33 @@ impl SimEngine {
             if !iface.is_up() {
                 return Err(format!("Interface {} is down", iface.name));
             }
-            let default_src = iface
-                .ipv6
-                .iter()
-                .find(|c| !c.addr.is_unicast_link_local())
-                .or_else(|| iface.ipv6.first())
-                .map(|c| c.addr)
-                .or_else(|| {
-                    let v6s = dev.l3_ipv6s_in_vrf(vrf);
-                    v6s.iter()
-                        .find(|(_, c)| !c.addr.is_unicast_link_local())
-                        .or_else(|| v6s.first())
-                        .map(|(_, c)| c.addr)
-                })
-                .unwrap_or(Ipv6Addr::UNSPECIFIED);
+            let default_src = if pkt.dst_ip.is_unicast_link_local() {
+                crate::protocols::ospf::effective_link_local_ipv6(&dev, &iface.name)
+                    .or_else(|| {
+                        iface
+                            .ipv6
+                            .iter()
+                            .find(|c| !c.addr.is_unicast_link_local())
+                            .or_else(|| iface.ipv6.first())
+                            .map(|c| c.addr)
+                    })
+                    .unwrap_or_else(|| iface.mac.link_local_ipv6().addr)
+            } else {
+                iface
+                    .ipv6
+                    .iter()
+                    .find(|c| !c.addr.is_unicast_link_local())
+                    .or_else(|| iface.ipv6.first())
+                    .map(|c| c.addr)
+                    .or_else(|| {
+                        let v6s = dev.l3_ipv6s_in_vrf(vrf);
+                        v6s.iter()
+                            .find(|(_, c)| !c.addr.is_unicast_link_local())
+                            .or_else(|| v6s.first())
+                            .map(|(_, c)| c.addr)
+                    })
+                    .unwrap_or_else(|| iface.mac.link_local_ipv6().addr)
+            };
             if bypass_routing || iface.ipv6.iter().any(|c| c.contains(pkt.dst_ip)) {
                 RouteMatchV6 {
                     egress_if: iface.name.clone(),
@@ -11005,11 +11084,11 @@ impl SimEngine {
             match resolve_route_v6_with_hash(&dev, vrf, pkt.dst_ip, compute_flow_hash_v6(&pkt)) {
                 Some(RouteResolutionV6::Forward(r)) => r,
                 Some(RouteResolutionV6::Discard) => {
-                    return Err("IPv6 packet discarded by static discard route".into());
+                    return Err("IPv6 packet discarded by discard route".into());
                 }
                 Some(RouteResolutionV6::Reject) => {
                     return Err(format!(
-                        "IPv6 destination {} unreachable (static reject route)",
+                        "IPv6 destination {} unreachable (reject route)",
                         pkt.dst_ip
                     ));
                 }
@@ -11600,7 +11679,9 @@ impl SimEngine {
         let is_local = dev
             .l3_ipv6s_in_vrf(ingress_vrf)
             .iter()
-            .any(|(_, c)| c.addr == ip6.dst_ip);
+            .any(|(_, c)| c.addr == ip6.dst_ip)
+            || crate::protocols::ospf::effective_link_local_ipv6(dev, logical_if)
+                == Some(ip6.dst_ip);
         if is_local {
             // P0-1: Enforce SRX zone host-inbound-traffic (including denying unbound interfaces on 0-zone SRX unless packet-mode)
             if let Some(svc) = host_inbound_service_for_payload(&ip6.payload) {
@@ -11830,13 +11911,23 @@ impl SimEngine {
                         *dropped_reason = Some(reason);
                         return;
                     }
-                    self.forward_ipv6_from_device_in_vrf_meta(
+                    let ll_egress = reply
+                        .dst_ip
+                        .is_unicast_link_local()
+                        .then_some(logical_if);
+                    let reply_tcp = default_tcp_flags_for(reply.next_header, &reply.payload);
+                    self.forward_ipv6_from_device_in_vrf_meta_flags_with_ll_if(
                         topo,
                         dev,
                         ingress_vrf,
                         reply,
                         data_bytes,
                         None,
+                        reply_tcp,
+                        false,
+                        0,
+                        None,
+                        ll_egress,
                         decisions,
                         outputs,
                     );
@@ -12166,6 +12257,7 @@ impl SimEngine {
                             .first()
                             .map(|(_, c)| c.addr)
                     })
+                    .or_else(|| crate::protocols::ospf::effective_link_local_ipv6(dev, logical_if))
                     .unwrap_or(Ipv6Addr::UNSPECIFIED);
                 if src_ip != Ipv6Addr::UNSPECIFIED {
                     let te = Ipv6Packet::new(
@@ -12308,19 +12400,78 @@ impl SimEngine {
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
     ) -> bool {
-        let route =
+        self.forward_ipv6_from_device_in_vrf_meta_flags_with_ll_if(
+            topo,
+            dev,
+            vrf,
+            pkt,
+            data_bytes,
+            icmp_embedded,
+            tcp_flags,
+            df,
+            dscp,
+            icmp_code,
+            None,
+            decisions,
+            outputs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_ipv6_from_device_in_vrf_meta_flags_with_ll_if(
+        &mut self,
+        topo: &mut Topology,
+        dev: &Device,
+        vrf: Option<&str>,
+        pkt: Ipv6Packet,
+        data_bytes: Option<u16>,
+        icmp_embedded: Option<EmbeddedFlowV6>,
+        tcp_flags: Option<TcpFlags>,
+        df: bool,
+        dscp: u8,
+        icmp_code: Option<u8>,
+        link_local_egress_if: Option<&str>,
+        decisions: &mut Vec<String>,
+        outputs: &mut Vec<(String, EthernetFrame)>,
+    ) -> bool {
+        let route = if pkt.dst_ip.is_unicast_link_local() {
+            if let Some(ll_if) = link_local_egress_if {
+                let egress_vlan = dev
+                    .interfaces
+                    .get(ll_if)
+                    .and_then(|i| iface_egress_vlan(dev, i));
+                RouteMatchV6 {
+                    egress_if: ll_if.to_string(),
+                    next_hop_ip: pkt.dst_ip,
+                    egress_vlan,
+                    src_ip: pkt.src_ip,
+                    mpls_push_labels: Vec::new(),
+                }
+            } else {
+                match resolve_route_v6_with_hash(dev, vrf, pkt.dst_ip, compute_flow_hash_v6(&pkt)) {
+                    Some(RouteResolutionV6::Forward(r)) => r,
+                    _ => {
+                        decisions.push(format!(
+                            "IPv6 link-local route lookup miss for {}",
+                            pkt.dst_ip
+                        ));
+                        return false;
+                    }
+                }
+            }
+        } else {
             match resolve_route_v6_with_hash(dev, vrf, pkt.dst_ip, compute_flow_hash_v6(&pkt)) {
                 Some(RouteResolutionV6::Forward(r)) => r,
                 Some(RouteResolutionV6::Discard) => {
                     decisions.push(format!(
-                        "IPv6 static discard route matched for {}",
+                        "IPv6 discard route matched for {}",
                         pkt.dst_ip
                     ));
                     return false;
                 }
                 Some(RouteResolutionV6::Reject) => {
                     decisions.push(format!(
-                        "IPv6 static reject route matched for {} -> sending ICMPv6 Dest Unreachable",
+                        "IPv6 reject route matched for {} -> sending ICMPv6 Dest Unreachable",
                         pkt.dst_ip
                     ));
                     if !matches!(
@@ -12368,7 +12519,8 @@ impl SimEngine {
                     decisions.push(format!("IPv6 route lookup miss for {}", pkt.dst_ip));
                     return false;
                 }
-            };
+            }
+        };
 
         if let Some((eff_mtu, mtu_err)) = check_interface_mtu_v6_with_df(
             dev,
@@ -13634,7 +13786,7 @@ fn resolve_route_v6_with_hash_inner(
                         visited_static_prefixes,
                     ) {
                         Some(res) => res,
-                        None => continue,
+                        None => RouteResolutionV6::Reject,
                     }
                 }
             }
@@ -13719,10 +13871,13 @@ fn resolve_route_v6_with_hash_inner(
         if dr.vrf.as_deref() != vrf || !dr.prefix.contains(dst_ip) {
             continue;
         }
-        if matches!(
+        // Aggregate / Generate / leaked Static discard or reject next-hop
+        if (matches!(
             dr.protocol,
             RoutingProtocol::Aggregate | RoutingProtocol::Generate
-        ) {
+        ) || (dr.protocol == RoutingProtocol::Static && dr.next_hop_ip.is_unspecified()))
+            && matches!(dr.egress_if.as_str(), "Discard" | "Reject")
+        {
             if dr.egress_if == "Discard" {
                 if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
                     best = Some((
@@ -13771,9 +13926,10 @@ fn resolve_route_v6_with_hash_inner(
             Some(orig) => orig.as_deref(),
             None => vrf,
         };
+        let route_ecmp_allowed = route_allows_ecmp_v6(dev, dr);
 
         let mut raw_hops: Vec<(Ipv6Addr, &str)> = vec![(dr.next_hop_ip, dr.egress_if.as_str())];
-        if dev.ecmp_load_balance && !dr.ecmp_next_hops.is_empty() {
+        if route_ecmp_allowed && !dr.ecmp_next_hops.is_empty() {
             for (enh, eif) in &dr.ecmp_next_hops {
                 raw_hops.push((*enh, eif.as_str()));
             }
@@ -13804,12 +13960,14 @@ fn resolve_route_v6_with_hash_inner(
             }
 
             // 6PE fallback: if a global BGPv6 route has an IPv4-mapped next-hop without explicit
-            // push labels, resolve it against `inet.3` LDP LSPs and push Label 2 (IPv6 Explicit Null).
+            // push labels, resolve it against `inet.3` LDP LSPs and push Label 2 (IPv6 Explicit Null),
+            // strictly gated on `protocols mpls ipv6-tunneling`.
             let (eff_nh, eff_if, eff_labels): (Ipv6Addr, &str, Vec<u32>) = if dr
                 .mpls_push_labels
                 .is_empty()
                 && vrf.is_none()
                 && dr.protocol == RoutingProtocol::Bgp
+                && crate::protocols::mpls_vrf::has_mpls_ipv6_tunneling(dev)
             {
                 if let Some(v4_nh) = nh_ip.to_ipv4_mapped() {
                     if let Some(lsp) = dev
@@ -13863,23 +14021,35 @@ fn resolve_route_v6_with_hash_inner(
         }
 
         if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
-            let first = resolved_matches[0].clone();
+            let pick = if route_ecmp_allowed {
+                resolved_matches[(flow_hash as usize) % resolved_matches.len()].clone()
+            } else {
+                resolved_matches[0].clone()
+            };
             best = Some((
                 dr.prefix.prefix_len,
                 dr.preference,
                 dr.metric,
-                RouteResolutionV6::Forward(first),
+                RouteResolutionV6::Forward(pick),
             ));
             best_dyn_ecmp = Some((
                 dr.prefix.prefix_len,
                 dr.preference,
                 dr.metric,
                 dr.protocol,
-                resolved_matches,
+                if route_ecmp_allowed {
+                    resolved_matches
+                } else {
+                    vec![resolved_matches.into_iter().next().unwrap()]
+                },
             ));
-        } else if dev.ecmp_load_balance {
+        } else if route_ecmp_allowed {
             if let Some((bp, bpr, bm, bproto, ref mut ecmp_vec)) = best_dyn_ecmp {
-                if bp == dr.prefix.prefix_len
+                let best_still_same = best
+                    .as_ref()
+                    .is_some_and(|(pl, pr, me, _)| *pl == bp && *pr == bpr && *me == bm);
+                if best_still_same
+                    && bp == dr.prefix.prefix_len
                     && bpr == dr.preference
                     && bm == dr.metric
                     && bproto == dr.protocol
@@ -13893,15 +14063,10 @@ fn resolve_route_v6_with_hash_inner(
                             ecmp_vec.push(rm);
                         }
                     }
+                    let pick = ecmp_vec[(flow_hash as usize) % ecmp_vec.len()].clone();
+                    best = Some((bp, bpr, bm, RouteResolutionV6::Forward(pick)));
                 }
             }
-        }
-    }
-
-    if let Some((_, _, _, _, ecmp)) = best_dyn_ecmp {
-        if ecmp.len() > 1 && dev.ecmp_load_balance {
-            let idx = (flow_hash as usize) % ecmp.len();
-            return Some(RouteResolutionV6::Forward(ecmp[idx].clone()));
         }
     }
 
@@ -14041,7 +14206,7 @@ fn rewrite_l3_nat_dst_port(payload: &mut L3Payload, new_dp: u16) {
     }
 }
 
-fn mpls_no_propagate_ttl(dev: &Device) -> bool {
+pub(crate) fn mpls_no_propagate_ttl(dev: &Device) -> bool {
     dev.junos.is_some()
         && crate::junos::effective_active_config(dev)
             .get_path(&[
@@ -14402,6 +14567,28 @@ fn route_allows_ecmp_v4(dev: &Device, dr: &crate::protocols::types::DynamicRoute
     dev.ecmp_load_balance
 }
 
+fn route_allows_ecmp_v6(dev: &Device, dr: &crate::protocols::types::DynamicRouteV6) -> bool {
+    if dev.junos.is_some() {
+        let active = crate::junos::effective_active_config(dev);
+        let has_ft_export = active
+            .get_path(&[
+                "routing-options".into(),
+                "forwarding-table".into(),
+                "export".into(),
+            ])
+            .is_some_and(|n| n.active && n.children.values().any(|c| c.active));
+        if has_ft_export {
+            return crate::junos::forwarding_table_allows_ecmp_for_route_v6(
+                dev,
+                dr.prefix,
+                Some(dr.protocol),
+                Some(dr.egress_if.as_str()),
+            );
+        }
+    }
+    dev.ecmp_load_balance
+}
+
 fn resolve_active_wlan_vlan(
     ac_ref: Option<&crate::wireless::AcControllerState>,
     ssid: Option<&str>,
@@ -14511,80 +14698,122 @@ fn forwarding_instance_static_routes(dev: &Device, ri_name: &str) -> Vec<StaticR
         return out;
     }
     let active = crate::junos::effective_active_config(dev);
-    let Some(snode) = active
-        .get_path(&[
+    let rib_name = format!("{ri_name}.inet.0");
+    let candidate_paths: [Vec<String>; 2] = [
+        vec![
+            "routing-instances".into(),
+            ri_name.into(),
+            "routing-options".into(),
+            "rib".into(),
+            rib_name,
+            "static".into(),
+            "route".into(),
+        ],
+        vec![
             "routing-instances".into(),
             ri_name.into(),
             "routing-options".into(),
             "static".into(),
             "route".into(),
-        ])
-        .filter(|n| n.active)
-    else {
-        return out;
-    };
-    for (pfx_str, rnode) in snode.ordered_children() {
-        if !rnode.active {
-            continue;
-        }
-        let Ok(prefix) = pfx_str.parse::<Ipv4Cidr>() else {
+        ],
+    ];
+    for path in &candidate_paths {
+        let Some(snode) = active.get_path(path).filter(|n| n.active) else {
             continue;
         };
-        let pref = rnode
-            .children
-            .get("preference")
-            .filter(|n| n.active)
-            .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
-            .and_then(|(k, _)| k.parse::<u32>().ok())
-            .unwrap_or(5);
-        let route_resolve = rnode.children.get("resolve").is_some_and(|n| n.active);
-        if rnode.children.get("discard").is_some_and(|n| n.active) {
-            out.push(StaticRoute {
-                prefix,
-                next_hop: RouteNextHop::Discard,
-                preference: pref,
-                resolve: false,
-            });
-            continue;
-        }
-        if rnode.children.get("reject").is_some_and(|n| n.active) {
-            out.push(StaticRoute {
-                prefix,
-                next_hop: RouteNextHop::Reject,
-                preference: pref,
-                resolve: false,
-            });
-            continue;
-        }
-        if let Some(nt_node) = rnode.children.get("next-table").filter(|n| n.active) {
-            if let Some((tname, _)) = nt_node.ordered_children().into_iter().find(|(_, c)| c.active)
-            {
+        for (pfx_str, rnode) in snode.ordered_children() {
+            if !rnode.active {
+                continue;
+            }
+            let Ok(prefix) = pfx_str.parse::<Ipv4Cidr>() else {
+                continue;
+            };
+            let pref = rnode
+                .children
+                .get("preference")
+                .filter(|n| n.active)
+                .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+                .and_then(|(k, _)| k.parse::<u32>().ok())
+                .unwrap_or(5);
+            let route_resolve = rnode.children.get("resolve").is_some_and(|n| n.active);
+            if rnode.children.get("discard").is_some_and(|n| n.active) {
                 out.push(StaticRoute {
                     prefix,
-                    next_hop: RouteNextHop::NextTable(tname.clone()),
+                    next_hop: RouteNextHop::Discard,
                     preference: pref,
                     resolve: false,
                 });
             }
-        }
-        if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
-            for (nh_str, c) in nh_node.ordered_children() {
-                if !c.active {
-                    continue;
-                }
-                let nh_resolve =
-                    route_resolve || c.children.get("resolve").is_some_and(|n| n.active);
-                let next_hop = if let Ok(ip) = nh_str.parse::<Ipv4Addr>() {
-                    RouteNextHop::Ip(ip)
-                } else {
-                    RouteNextHop::Interface(nh_str.clone())
-                };
+            if rnode.children.get("reject").is_some_and(|n| n.active) {
                 out.push(StaticRoute {
                     prefix,
-                    next_hop,
+                    next_hop: RouteNextHop::Reject,
                     preference: pref,
-                    resolve: nh_resolve,
+                    resolve: false,
                 });
+            }
+            if let Some(nt_node) = rnode.children.get("next-table").filter(|n| n.active) {
+                if let Some((tname, _)) =
+                    nt_node.ordered_children().into_iter().find(|(_, c)| c.active)
+                {
+                    out.push(StaticRoute {
+                        prefix,
+                        next_hop: RouteNextHop::NextTable(tname.clone()),
+                        preference: pref,
+                        resolve: false,
+                    });
+                }
+            }
+            if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
+                for (nh_str, c) in nh_node.ordered_children() {
+                    if !c.active {
+                        continue;
+                    }
+                    let nh_resolve =
+                        route_resolve || c.children.get("resolve").is_some_and(|n| n.active);
+                    let next_hop = if let Ok(ip) = nh_str.parse::<Ipv4Addr>() {
+                        RouteNextHop::Ip(ip)
+                    } else {
+                        RouteNextHop::Interface(nh_str.clone())
+                    };
+                    out.push(StaticRoute {
+                        prefix,
+                        next_hop,
+                        preference: pref,
+                        resolve: nh_resolve,
+                    });
+                }
+            }
+            if let Some(qnh_node) = rnode
+                .children
+                .get("qualified-next-hop")
+                .filter(|n| n.active)
+            {
+                for (nh_str, qnode) in qnh_node.ordered_children() {
+                    if !qnode.active {
+                        continue;
+                    }
+                    let qpref = qnode
+                        .children
+                        .get("preference")
+                        .filter(|n| n.active)
+                        .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+                        .and_then(|(k, _)| k.parse::<u32>().ok())
+                        .unwrap_or(pref);
+                    let qresolve =
+                        route_resolve || qnode.children.get("resolve").is_some_and(|n| n.active);
+                    let next_hop = if let Ok(ip) = nh_str.parse::<Ipv4Addr>() {
+                        RouteNextHop::Ip(ip)
+                    } else {
+                        RouteNextHop::Interface(nh_str.clone())
+                    };
+                    out.push(StaticRoute {
+                        prefix,
+                        next_hop,
+                        preference: qpref,
+                        resolve: qresolve,
+                    });
+                }
             }
         }
     }
@@ -14642,7 +14871,6 @@ fn vrf_static_routes_v6(dev: &Device, vrf: &str) -> Vec<StaticRouteV6> {
                     preference: pref,
                     resolve: false,
                 });
-                continue;
             }
             if rnode.children.get("reject").is_some_and(|n| n.active) {
                 out.push(StaticRouteV6 {
@@ -14651,7 +14879,6 @@ fn vrf_static_routes_v6(dev: &Device, vrf: &str) -> Vec<StaticRouteV6> {
                     preference: pref,
                     resolve: false,
                 });
-                continue;
             }
             if let Some(nt_node) = rnode.children.get("next-table").filter(|n| n.active) {
                 if let Some((tname, _)) =
@@ -14678,6 +14905,34 @@ fn vrf_static_routes_v6(dev: &Device, vrf: &str) -> Vec<StaticRouteV6> {
                             next_hop: RouteNextHopV6::Ip(ip),
                             preference: pref,
                             resolve: nh_resolve,
+                        });
+                    }
+                }
+            }
+            if let Some(qnh_node) = rnode
+                .children
+                .get("qualified-next-hop")
+                .filter(|n| n.active)
+            {
+                for (nh_str, qnode) in qnh_node.ordered_children() {
+                    if !qnode.active {
+                        continue;
+                    }
+                    if let Ok(ip) = nh_str.parse::<Ipv6Addr>() {
+                        let qpref = qnode
+                            .children
+                            .get("preference")
+                            .filter(|n| n.active)
+                            .and_then(|n| n.ordered_children().into_iter().find(|(_, c)| c.active))
+                            .and_then(|(k, _)| k.parse::<u32>().ok())
+                            .unwrap_or(pref);
+                        let qresolve =
+                            route_resolve || qnode.children.get("resolve").is_some_and(|n| n.active);
+                        out.push(StaticRouteV6 {
+                            prefix,
+                            next_hop: RouteNextHopV6::Ip(ip),
+                            preference: qpref,
+                            resolve: qresolve,
                         });
                     }
                 }

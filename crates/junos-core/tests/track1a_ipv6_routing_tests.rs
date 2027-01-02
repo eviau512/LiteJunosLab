@@ -1033,7 +1033,7 @@ fn test_track1a_6vpe_over_ipv4_mpls_ldp_core_and_roundtrip() {
         "6VPE ping must fail cleanly without family inet6-vpn unicast:\n{neg_ping}"
     );
 
-    // Enable `family inet6-vpn unicast` on PE1 & PE2
+    // Enable `family inet6-vpn unicast` WITHOUT `protocols mpls ipv6-tunneling` (H-07 negative check)
     cfg_commit(
         &mut topo,
         &mut engine,
@@ -1047,6 +1047,31 @@ fn test_track1a_6vpe_over_ipv4_mpls_ldp_core_and_roundtrip() {
         &["set protocols bgp group CORE family inet6-vpn unicast"],
     );
 
+    let neg_no_tun_rt = op_ok(&mut topo, &mut engine, pe1, "show route table CUST_A.inet6.0");
+    assert!(
+        !neg_no_tun_rt.contains("2001:db8:a2::/64"),
+        "H-07: PE1 CUST_A.inet6.0 must NOT import 6VPE route without `protocols mpls ipv6-tunneling`:\n{neg_no_tun_rt}"
+    );
+    let neg_no_tun_ping = op_ok(&mut topo, &mut engine, ce1, "ping 2001:db8:a2::2 count 1");
+    assert!(
+        neg_no_tun_ping.contains("Received = 0") || neg_no_tun_ping.contains("100% packet loss"),
+        "H-07: 6VPE ping must fail cleanly without `protocols mpls ipv6-tunneling`:\n{neg_no_tun_ping}"
+    );
+
+    // Enable `protocols mpls ipv6-tunneling` on PE1 & PE2 for positive 6VPE operation
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        pe1,
+        &["set protocols mpls ipv6-tunneling"],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        pe2,
+        &["set protocols mpls ipv6-tunneling"],
+    );
+
     // Verify `show route table CUST_A.inet6.0` displays `::ffff:` and `Push` labels
     let pe1_vrf_rt = op_ok(&mut topo, &mut engine, pe1, "show route table CUST_A.inet6.0");
     assert!(
@@ -1054,6 +1079,20 @@ fn test_track1a_6vpe_over_ipv4_mpls_ldp_core_and_roundtrip() {
             && pe1_vrf_rt.contains("::ffff:")
             && pe1_vrf_rt.contains("Push"),
         "PE1 CUST_A.inet6.0 must display 6VPE route with ::ffff: & Push labels:\n{pe1_vrf_rt}"
+    );
+
+    // H-07: Verify `show route table mpls.0` renders the real IPv6 VRF prefix (NOT 0.0.0.0/0)
+    let pe2_mpls = op_ok(&mut topo, &mut engine, pe2, "show route table mpls.0");
+    assert!(
+        pe2_mpls.contains("Pop -> VRF CUST_A (2001:db8:a2::/64)")
+            && !pe2_mpls.contains("Pop -> VRF CUST_A (0.0.0.0/0)"),
+        "H-07: PE2 mpls.0 must render 6VPE PopVrf with IPv6 prefix (not 0.0.0.0/0):\n{pe2_mpls}"
+    );
+    let pe1_mpls = op_ok(&mut topo, &mut engine, pe1, "show route table mpls.0");
+    assert!(
+        pe1_mpls.contains("Pop -> VRF CUST_A (2001:db8:a1::/64)")
+            && !pe1_mpls.contains("Pop -> VRF CUST_A (0.0.0.0/0)"),
+        "H-07: PE1 mpls.0 must render 6VPE PopVrf with IPv6 prefix (not 0.0.0.0/0):\n{pe1_mpls}"
     );
 
     // Run CE1 -> CE2 IPv6 ping across IPv4-only P1 -- P2 MPLS core
@@ -1097,7 +1136,7 @@ fn test_track1a_6vpe_over_ipv4_mpls_ldp_core_and_roundtrip() {
     );
 
     // `.jlab` save/load roundtrip preserves 6VPE connectivity
-    let saved = save_to_string("track1a-6pe", &topo).expect("save_to_string failed");
+    let saved = save_to_string("track1a-6vpe", &topo).expect("save_to_string failed");
     let mut loaded = load_from_string(&saved)
         .expect("load_from_string failed")
         .topology;
@@ -1297,8 +1336,8 @@ fn test_track1a_ipv6_operational_cli_parity_e2e() {
         "ssh 2001:db8:99::2 routing-instance MGMT source 2001:db8:99::1",
     );
     assert!(
-        !ssh_vrf_ok.is_empty(),
-        "VRF MGMT IPv6 ssh should succeed:\n{ssh_vrf_ok}"
+        ssh_vrf_ok.contains("Connected to R4"),
+        "VRF MGMT IPv6 ssh should connect to R4:\n{ssh_vrf_ok}"
     );
     let telnet_vrf_ok = op_ok(
         &mut topo,
@@ -1307,8 +1346,8 @@ fn test_track1a_ipv6_operational_cli_parity_e2e() {
         "telnet 2001:db8:99::2 routing-instance MGMT source 2001:db8:99::1",
     );
     assert!(
-        !telnet_vrf_ok.is_empty(),
-        "VRF MGMT IPv6 telnet should succeed:\n{telnet_vrf_ok}"
+        telnet_vrf_ok.contains("Connected to R4"),
+        "VRF MGMT IPv6 telnet should connect to R4:\n{telnet_vrf_ok}"
     );
 
     // 5. `show ipv6 neighbors` & `show ipv6 neighbors no-resolve`
@@ -1562,4 +1601,218 @@ fn test_track1a_ospf3_rib_group_and_from_protocol_ospf3_pir_policy() {
         agg_rt.contains("2001:db8:50::/48"),
         "expected IPv6 aggregate 2001:db8:50::/48 activated by `from protocol ospf3` policy:\n{agg_rt}"
     );
+}
+
+// ============================================================================
+// 7. Sprint 4.1c Glue Verification E2E:
+//    - H-02 CLI: `from prefix-list-filter <pl> upto /64` & `prefix-length-range /56-/64`
+//    - P2 ECMP v6: IPv4-only ECMP policy does NOT enable IPv6 ECMP; IPv6 prefix-list policy DOES
+//    - P2 Unnumbered link-local `ping`/`traceroute <fe80::...> interface <if>` with ZERO global IPv6
+// ============================================================================
+
+#[test]
+fn test_s41c_glue_prefix_list_filter_v6_ecmp_policy_and_unnumbered_link_local() {
+    // Part A: H-02 real-CLI `from prefix-list-filter <pl> upto /64` & `prefix-length-range`
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+        topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set system host-name R1",
+                "set routing-options router-id 1.1.1.1",
+                "set routing-options autonomous-system 65001",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::1/64",
+                "set routing-options rib inet6.0 static route 2001:db8:10:1::/64 discard",
+                "set routing-options rib inet6.0 static route 2001:db8:10:2::/80 discard",
+                "set routing-options rib inet6.0 static route 2001:db8:20:10::/60 discard",
+                "set policy-options prefix-list PL_UPTO 2001:db8:10::/48",
+                "set policy-options prefix-list PL_RANGE 2001:db8:20::/48",
+                "set policy-options policy-statement EXP_PLF term T1 from protocol static",
+                "set policy-options policy-statement EXP_PLF term T1 from prefix-list-filter PL_UPTO upto /64",
+                "set policy-options policy-statement EXP_PLF term T1 then accept",
+                "set policy-options policy-statement EXP_PLF term T2 from protocol static",
+                "set policy-options policy-statement EXP_PLF term T2 from prefix-list-filter PL_RANGE prefix-length-range /56-/64",
+                "set policy-options policy-statement EXP_PLF term T2 then accept",
+                "set policy-options policy-statement EXP_PLF term T3 then reject",
+                "set protocols bgp group EBGP type external",
+                "set protocols bgp group EBGP family inet6 unicast",
+                "set protocols bgp group EBGP export EXP_PLF",
+                "set protocols bgp group EBGP neighbor 2001:db8:12::2 peer-as 65002",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set system host-name R2",
+                "set routing-options router-id 2.2.2.2",
+                "set routing-options autonomous-system 65002",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::2/64",
+                "set protocols bgp group EBGP type external",
+                "set protocols bgp group EBGP family inet6 unicast",
+                "set protocols bgp group EBGP neighbor 2001:db8:12::1 peer-as 65001",
+            ],
+        );
+
+        let r2_rt = op_ok(&mut topo, &mut engine, r2, "show route table inet6.0 protocol bgp");
+        assert!(
+            r2_rt.contains("2001:db8:10:1::/64"),
+            "H-02: prefix-list-filter upto /64 must accept /64 inside /48:\n{r2_rt}"
+        );
+        assert!(
+            !r2_rt.contains("2001:db8:10:2::/80"),
+            "H-02: prefix-list-filter upto /64 must reject /80 longer than /64:\n{r2_rt}"
+        );
+        assert!(
+            r2_rt.contains("2001:db8:20:10::/60"),
+            "H-02: prefix-list-filter prefix-length-range /56-/64 must accept /60:\n{r2_rt}"
+        );
+    }
+
+    // Part B: P2 ECMP v6 (`route_allows_ecmp_v6` wired to `forwarding_table_allows_ecmp_for_route_v6`)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+        topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+        topo.connect(r1, "ge-0/0/1", r2, "ge-0/0/1").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set system host-name R1",
+                "set routing-options router-id 1.1.1.1",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+                "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 interface-type p2p",
+                "set protocols ospf3 area 0.0.0.0 interface ge-0/0/1.0 interface-type p2p",
+                // IPv4-only ECMP policy: must NOT enable IPv6 ECMP!
+                "set policy-options prefix-list PL_V4_ONLY 10.99.0.0/24",
+                "set policy-options policy-statement LB_V4_ONLY term T1 from prefix-list PL_V4_ONLY",
+                "set policy-options policy-statement LB_V4_ONLY term T1 then load-balance per-packet",
+                "set routing-options forwarding-table export LB_V4_ONLY",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set system host-name R2",
+                "set routing-options router-id 2.2.2.2",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:99::2/64",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::2/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::2/64",
+                "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 interface-type p2p",
+                "set protocols ospf3 area 0.0.0.0 interface ge-0/0/1.0 interface-type p2p",
+                "set protocols ospf3 area 0.0.0.0 interface lo0.0 passive",
+            ],
+        );
+
+        let rt_v4_only = op_ok(&mut topo, &mut engine, r1, "show route table inet6.0 2001:db8:99::/64");
+        let selected_v4_only = rt_v4_only
+            .lines()
+            .filter(|l| l.trim_start().starts_with("> to "))
+            .count();
+        assert_eq!(
+            selected_v4_only, 1,
+            "P2 ECMP v6: IPv4-only forwarding-table export policy must NOT enable IPv6 ECMP (expected 1 '>' next-hop):\n{rt_v4_only}"
+        );
+
+        // Now switch to an IPv6 prefix-list ECMP policy -> MUST enable IPv6 ECMP (both '>' next-hops)!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "delete routing-options forwarding-table export LB_V4_ONLY",
+                "set policy-options prefix-list PL_V6_ECMP 2001:db8:99::/64",
+                "set policy-options policy-statement LB_V6 term T1 from prefix-list PL_V6_ECMP",
+                "set policy-options policy-statement LB_V6 term T1 then load-balance per-packet",
+                "set routing-options forwarding-table export LB_V6",
+            ],
+        );
+        let rt_v6_ecmp = op_ok(&mut topo, &mut engine, r1, "show route table inet6.0 2001:db8:99::/64");
+        let selected_v6_ecmp = rt_v6_ecmp
+            .lines()
+            .filter(|l| l.trim_start().starts_with("> to "))
+            .count();
+        assert!(
+            selected_v6_ecmp == 2
+                && rt_v6_ecmp.contains("via ge-0/0/0")
+                && rt_v6_ecmp.contains("via ge-0/0/1"),
+            "P2 ECMP v6: IPv6 prefix-list forwarding-table export policy MUST enable IPv6 ECMP (expected 2 '>' next-hops):\n{rt_v6_ecmp}"
+        );
+    }
+
+    // Part C: P2 pure-link-local unnumbered `ping`/`traceroute <fe80::...> interface <if>` with ZERO global IPv6
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+        topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set system host-name R1",
+                "set interfaces ge-0/0/0 unit 0 family inet6",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set system host-name R2",
+                "set interfaces ge-0/0/0 unit 0 family inet6",
+            ],
+        );
+
+        assert!(
+            topo.devices[&r1].global_l3_ipv6s().is_empty()
+                && topo.devices[&r2].global_l3_ipv6s().is_empty(),
+            "Precondition: neither router has any global IPv6 address"
+        );
+        let r2_ll = topo.devices[&r2].interfaces["ge-0/0/0"]
+            .mac
+            .link_local_ipv6()
+            .addr;
+
+        let ll_ping = op_ok(
+            &mut topo,
+            &mut engine,
+            r1,
+            &format!("ping {r2_ll} interface ge-0/0/0.0 count 2"),
+        );
+        assert!(
+            ll_ping.contains("Received = 2"),
+            "P2 unnumbered link-local ping failed:\n{ll_ping}"
+        );
+
+        let ll_tr = op_ok(
+            &mut topo,
+            &mut engine,
+            r1,
+            &format!("traceroute {r2_ll} interface ge-0/0/0.0"),
+        );
+        assert!(
+            ll_tr.contains(&r2_ll.to_string()),
+            "P2 unnumbered link-local traceroute failed:\n{ll_tr}"
+        );
+    }
 }

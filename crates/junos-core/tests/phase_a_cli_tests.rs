@@ -3842,3 +3842,629 @@ fn test_track1a_ipv6_neighbors_no_resolve_and_ping_traceroute_ssh_telnet_parity(
         "telnet6 with unknown routing-instance must fail:\n{tel_ri_out}"
     );
 }
+
+// =========================================================================
+// Sprint 4.1c Hotfix Regressions: H-06 (IS-IS IPv6 CLI & Show), H-09 (ConfigTree
+// sticky overwrite, interface QNH & pref inheritance, PIR commit validation),
+// H-11 (Router rejects static st0 next-hop), and P2 CLI/Show/ECMP polish.
+// =========================================================================
+
+#[test]
+fn test_s41c_h06_isis_ipv6_disable_cli_and_show_isis_ipv6() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+    topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+
+    // Pure IPv6 + ISO IS-IS (no IPv4 on transit link!) with `interface all`
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::1/64",
+            "set interfaces ge-0/0/0 unit 0 family iso",
+            "set interfaces lo0 unit 0 family inet6 address 2001:db8:1::1/128",
+            "set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0001.00",
+            "set protocols isis interface all",
+            "set protocols isis interface lo0.0 passive",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::2/64",
+            "set interfaces ge-0/0/0 unit 0 family iso",
+            "set interfaces lo0 unit 0 family inet6 address 2001:db8:2::1/128",
+            "set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0002.00",
+            "set protocols isis interface all",
+            "set protocols isis interface lo0.0 passive",
+        ],
+    );
+
+    // 1. `show isis interface` must NOT hide pure-IPv6 interface configured via `interface all`
+    let (if_err, if_out) = op(&mut topo, &mut engine, r1, "show isis interface");
+    assert!(
+        !if_err && if_out.contains("ge-0/0/0.0"),
+        "pure-IPv6 interface must appear in show isis interface:\n{if_out}"
+    );
+
+    // 2. `show isis route` & `show isis overview` must include IPv6 IS-IS routes & counts
+    let (rt_err, rt_out) = op(&mut topo, &mut engine, r1, "show isis route");
+    assert!(
+        !rt_err && rt_out.contains("2001:db8:2::1/128") && !rt_out.contains("(no IS-IS routes)"),
+        "show isis route must display IPv6 IS-IS routes:\n{rt_out}"
+    );
+    let (ov_err, ov_out) = op(&mut topo, &mut engine, r1, "show isis overview");
+    assert!(
+        !ov_err && ov_out.contains("IPv6: 1") && !ov_out.contains("IS-IS routes: 0"),
+        "show isis overview must count IPv6 IS-IS routes:\n{ov_out}"
+    );
+
+    // 3. `r4_16`: `set protocols isis no-ipv6-unicast` must parse, commit, and disable IPv6 IS-IS
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &["set protocols isis no-ipv6-unicast"],
+    );
+    let (_, rt_no_v6) = op(&mut topo, &mut engine, r1, "show isis route");
+    assert!(
+        !rt_no_v6.contains("2001:db8:2::1/128"),
+        "no-ipv6-unicast must suppress IPv6 IS-IS routes:\n{rt_no_v6}"
+    );
+
+    // 4. `r4_16`: `set protocols isis topologies ipv6-unicast` (RFC 5120 MT requires both peers) & `disable`
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "delete protocols isis no-ipv6-unicast",
+            "set protocols isis topologies ipv6-unicast",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &["set protocols isis topologies ipv6-unicast"],
+    );
+    let (_, rt_re_enabled) = op(&mut topo, &mut engine, r1, "show isis route");
+    assert!(
+        rt_re_enabled.contains("2001:db8:2::1/128"),
+        "topologies ipv6-unicast on both peers must allow IPv6 IS-IS routes:\n{rt_re_enabled}"
+    );
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &["set protocols isis topologies ipv6-unicast disable"],
+    );
+    let (_, rt_top_dis) = op(&mut topo, &mut engine, r1, "show isis route");
+    assert!(
+        !rt_top_dis.contains("2001:db8:2::1/128"),
+        "topologies ipv6-unicast disable must suppress IPv6 IS-IS routes:\n{rt_top_dis}"
+    );
+
+    // Help completion checks for both syntaxes
+    let mut sess = CliSession::default();
+    assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "configure").is_error);
+    assert!(
+        help_keys(&topo, r1, &sess, "set protocols isis ").contains(&"no-ipv6-unicast".into())
+    );
+    let topo_opts = help_keys(&topo, r1, &sess, "set protocols isis topologies ipv6-unicast ");
+    assert!(
+        topo_opts.contains(&"[Enter]".into()) && topo_opts.contains(&"disable".into()),
+        "expected [Enter] and disable under topologies ipv6-unicast, got: {topo_opts:?}"
+    );
+}
+
+#[test]
+fn test_s41c_h09_h11_config_tree_sticky_qnh_pir_validation_and_router_st0() {
+    use junos_core::model::RouteNextHop;
+
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [200.0, 0.0]);
+
+    // 1. H-11: Router MUST reject static `next-hop st0.0` & `qualified-next-hop st0.0` at commit
+    {
+        let mut sess = CliSession::default();
+        assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "configure").is_error);
+        let s = execute_cli_line(
+            &mut topo,
+            &mut engine,
+            r1,
+            &mut sess,
+            "set routing-options static route 10.90.0.0/24 next-hop st0.0",
+        );
+        assert!(!s.is_error, "set should stage: {}", s.text);
+        let cm = execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "commit");
+        assert!(
+            cm.is_error && cm.text.contains("st0.0"),
+            "Router must reject static next-hop st0.0 at commit, got:\n{}",
+            cm.text
+        );
+        assert!(!execute_cli_line(&mut topo, &mut engine, r1, &mut sess, "rollback 0").is_error);
+    }
+
+    // 2. H-09 + H-11: SRX accepts interface-based QNH (`st0.0` & `ge-0/0/1.0`) and QNH inherits route-level preference!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces st0 unit 0 family inet address 169.254.1.1/30",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/30",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+            "set routing-options static route 10.60.0.0/24 preference 20 next-hop 10.0.0.2",
+            "set routing-options static route 10.60.0.0/24 qualified-next-hop st0.0",
+            "set routing-options static route 10.60.0.0/24 qualified-next-hop ge-0/0/1.0 preference 30",
+            "set routing-options rib inet6.0 static route 2001:db8:60::/48 preference 25 next-hop 2001:db8:1::2",
+            "set routing-options rib inet6.0 static route 2001:db8:60::/48 qualified-next-hop 2001:db8:1::3",
+        ],
+    );
+    let srx_dev = &topo.devices[&srx];
+    assert!(
+        srx_dev.static_routes.iter().any(|r| {
+            r.prefix.to_string() == "10.60.0.0/24"
+                && r.next_hop == RouteNextHop::Interface("st0.0".into())
+                && r.preference == 20
+        }),
+        "SRX interface QNH st0.0 must be parsed and inherit route preference 20: {:?}",
+        srx_dev.static_routes
+    );
+    assert!(
+        srx_dev.static_routes.iter().any(|r| {
+            r.prefix.to_string() == "10.60.0.0/24"
+                && r.next_hop == RouteNextHop::Interface("ge-0/0/1.0".into())
+                && r.preference == 30
+        }),
+        "SRX interface QNH ge-0/0/1.0 must keep explicit preference 30: {:?}",
+        srx_dev.static_routes
+    );
+    assert!(
+        srx_dev.static_routes_v6.iter().any(|r| {
+            r.prefix.to_string() == "2001:db8:60::/48"
+                && r.next_hop.to_string() == "to 2001:db8:1::3"
+                && r.preference == 25
+        }),
+        "IPv6 QNH without explicit preference must inherit route-level preference 25: {:?}",
+        srx_dev.static_routes_v6
+    );
+
+    // 3. H-09: Sticky overwrite of `next-table`, `rib-group`, and `interface-routes rib-group inet|inet6`
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set routing-instances VR-A instance-type virtual-router",
+            "set routing-instances VR-B instance-type virtual-router",
+            "set routing-options rib-groups RG1 import-rib [ inet.0 VR-A.inet.0 ]",
+            "set routing-options rib-groups RG2 import-rib [ inet.0 VR-B.inet.0 ]",
+            "set routing-options rib-groups RG6-1 import-rib [ inet6.0 VR-A.inet6.0 ]",
+            "set routing-options rib-groups RG6-2 import-rib [ inet6.0 VR-B.inet6.0 ]",
+            "set routing-instances VR-A routing-options static route 10.50.0.0/24 next-table VR-B.inet.0",
+            "set protocols ospf rib-group RG1",
+            "set routing-options interface-routes rib-group inet RG1",
+            "set routing-options interface-routes rib-group inet6 RG6-1",
+        ],
+    );
+    // Overwrite all four directly WITHOUT `delete` first!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set routing-instances VR-A routing-options static route 10.50.0.0/24 next-table inet.0",
+            "set protocols ospf rib-group RG2",
+            "set routing-options interface-routes rib-group inet RG2",
+            "set routing-options interface-routes rib-group inet6 RG6-2",
+        ],
+    );
+    let r1_dev = &topo.devices[&r1];
+    let vra_rt = &r1_dev.routing_instances["VR-A"].static_routes;
+    assert_eq!(
+        vra_rt.len(),
+        1,
+        "next-table overwrite must replace old value cleanly: {vra_rt:?}"
+    );
+    assert_eq!(vra_rt[0].next_hop, RouteNextHop::NextTable("inet.0".into()));
+    let active = effective_active_config(r1_dev);
+    let ospf_rgs: Vec<_> = active
+        .get_path(&["protocols".into(), "ospf".into(), "rib-group".into()])
+        .unwrap()
+        .ordered_children()
+        .into_iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(ospf_rgs, vec!["RG2"]);
+    let if_inet_rgs: Vec<_> = active
+        .get_path(&[
+            "routing-options".into(),
+            "interface-routes".into(),
+            "rib-group".into(),
+            "inet".into(),
+        ])
+        .unwrap()
+        .ordered_children()
+        .into_iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let if_inet6_rgs: Vec<_> = active
+        .get_path(&[
+            "routing-options".into(),
+            "interface-routes".into(),
+            "rib-group".into(),
+            "inet6".into(),
+        ])
+        .unwrap()
+        .ordered_children()
+        .into_iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(if_inet_rgs, vec!["RG2"]);
+    assert_eq!(if_inet6_rgs, vec!["RG6-2"]);
+
+    // 4. H-09: PIR commit validation (undefined rib-group, bad next-table syntax/AF, next-table loops)
+    let expect_commit_err = |topo: &mut Topology, engine: &mut SimEngine, cmds: &[&str], needle: &str| {
+        let mut sess = CliSession::default();
+        assert!(!execute_cli_line(topo, engine, r1, &mut sess, "configure").is_error);
+        for c in cmds {
+            let out = execute_cli_line(topo, engine, r1, &mut sess, c);
+            assert!(!out.is_error, "stage '{c}' failed unexpectedly: {}", out.text);
+        }
+        let cm = execute_cli_line(topo, engine, r1, &mut sess, "commit");
+        assert!(
+            cm.is_error && cm.text.contains(needle),
+            "expected commit error containing '{needle}' for {cmds:?}, got:\n{}",
+            cm.text
+        );
+        assert!(!execute_cli_line(topo, engine, r1, &mut sess, "rollback 0").is_error);
+    };
+
+    expect_commit_err(
+        &mut topo,
+        &mut engine,
+        &["set protocols ospf rib-group NO_SUCH_RG"],
+        "not defined under 'routing-options rib-groups'",
+    );
+    expect_commit_err(
+        &mut topo,
+        &mut engine,
+        &["set routing-options static route 10.70.0.0/24 next-table bogus.tbl"],
+        "invalid next-table",
+    );
+    expect_commit_err(
+        &mut topo,
+        &mut engine,
+        &["set routing-options static route 10.70.0.0/24 next-table inet6.0"],
+        "address-family mismatch",
+    );
+    expect_commit_err(
+        &mut topo,
+        &mut engine,
+        &["set routing-options rib inet6.0 static route 2001:db8:70::/48 next-table inet.0"],
+        "address-family mismatch",
+    );
+    expect_commit_err(
+        &mut topo,
+        &mut engine,
+        &["set routing-instances VR-A routing-options static route 10.71.0.0/24 next-table VR-A.inet.0"],
+        "Next-table may loop",
+    );
+    expect_commit_err(
+        &mut topo,
+        &mut engine,
+        &[
+            "set routing-instances VR-A routing-options static route 10.99.0.0/24 next-table VR-B.inet.0",
+            "set routing-instances VR-B routing-options static route 10.99.0.0/24 next-table VR-A.inet.0",
+        ],
+        "Next-table may loop",
+    );
+    expect_commit_err(
+        &mut topo,
+        &mut engine,
+        &[
+            "set routing-instances VR-A routing-options rib VR-A.inet6.0 static route 2001:db8:99::/48 next-table VR-B.inet6.0",
+            "set routing-instances VR-B routing-options rib VR-B.inet6.0 static route 2001:db8:99::/48 next-table VR-A.inet6.0",
+        ],
+        "Next-table may loop",
+    );
+
+    // Disjoint-prefix bidirectional next-table MUST still commit cleanly!
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set routing-instances VR-A routing-options static route 10.20.0.0/24 next-table VR-B.inet.0",
+            "set routing-instances VR-B routing-options static route 10.10.0.0/24 next-table VR-A.inet.0",
+        ],
+    );
+
+    // Compound `aggregate ... as-path origin igp full` & `as-path atomic-aggregate community`
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set routing-options aggregate route 10.80.0.0/16 as-path origin igp full",
+            "set routing-options aggregate route 10.81.0.0/16 as-path atomic-aggregate community 65000:100",
+        ],
+    );
+    let act2 = effective_active_config(&topo.devices[&r1]);
+    assert!(
+        act2.get_path(&[
+            "routing-options".into(),
+            "aggregate".into(),
+            "route".into(),
+            "10.80.0.0/16".into(),
+            "full".into()
+        ])
+        .is_some_and(|n| n.active),
+        "compound `as-path origin igp full` must split cleanly into separate `full` leaf"
+    );
+    assert!(
+        act2.get_path(&[
+            "routing-options".into(),
+            "aggregate".into(),
+            "route".into(),
+            "10.80.0.0/16".into(),
+            "as-path".into(),
+            "origin".into(),
+            "igp".into()
+        ])
+        .is_some_and(|n| n.active)
+    );
+}
+
+#[test]
+fn test_s41c_p2_clear_ospf3_show_polish_unnumbered_ping6_and_ecmp_v6() {
+    use junos_core::junos::config_tree::forwarding_table_allows_ecmp_for_route_v6;
+
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+    let r3 = topo.add_device(DeviceKind::Router, [400.0, 0.0]);
+    topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+    topo.connect(r1, "ge-0/0/1", r2, "ge-0/0/1").unwrap();
+    topo.connect(r2, "ge-0/0/2", r3, "ge-0/0/0").unwrap();
+
+    // R1 <-> R2:
+    // - ge-0/0/0: unnumbered `family inet6` in master OSPFv3 + lo0 global IPv6 (for unnumbered ping/traceroute!)
+    // - ge-0/0/1: dual-stack VRF-A running OSPFv2 + OSPFv3 (for `show route instance`, per-instance OSPF/OSPF3 overview/route!)
+    // - ge-0/0/2 (R2 <-> R3): pure IPv6 eBGP peer (for clean `show bgp summary` without bogus IPv4 act:0/rcv:0!)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+            "set interfaces ge-0/0/0 unit 0 family inet6",
+            "set interfaces lo0 unit 0 family inet address 1.1.1.1/32",
+            "set interfaces lo0 unit 0 family inet6 address 2001:db8:1::1/128",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.100.0.1/30",
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:a0::1/64",
+            "set interfaces ge-0/0/2 unit 0 family inet6 address 2001:db8:d00d::1/64",
+            "set interfaces ge-0/0/2 disable",
+            "set routing-options router-id 1.1.1.1",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+            "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+            "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0",
+            "set protocols ospf3 area 0.0.0.0 interface lo0.0 passive",
+            "set routing-instances VRF-A instance-type virtual-router",
+            "set routing-instances VRF-A interface ge-0/0/1.0",
+            "set routing-instances VRF-A routing-options router-id 10.100.0.1",
+            "set routing-instances VRF-A protocols ospf area 0.0.0.0 interface ge-0/0/1.0",
+            "set routing-instances VRF-A protocols ospf3 area 0.0.0.0 interface ge-0/0/1.0",
+            // IPv6 forwarding-table ECMP policy matching only PL-V6
+            "set policy-options prefix-list PL-V6 2001:db8:2::1/128",
+            "set policy-options prefix-list PL-V4 10.2.2.2/32",
+            "set policy-options policy-statement ECMP-V6 term t1 from prefix-list PL-V6",
+            "set policy-options policy-statement ECMP-V6 term t1 then load-balance per-packet",
+            "set routing-options forwarding-table export ECMP-V6",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set system services ssh",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+            "set interfaces ge-0/0/0 unit 0 family inet6",
+            "set interfaces lo0 unit 0 family inet address 2.2.2.2/32",
+            "set interfaces lo0 unit 0 family inet6 address 2001:db8:2::1/128",
+            "set interfaces ge-0/0/1 unit 0 family inet address 10.100.0.2/30",
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:a0::2/64",
+            "set interfaces ge-0/0/2 unit 0 family inet6 address 2001:db8:23::1/64",
+            "set routing-options router-id 2.2.2.2",
+            "set routing-options autonomous-system 65002",
+            "set routing-options rib inet6.0 static route 2001:db8:200::/48 discard",
+            "set routing-options rib inet6.0 static route 2001:db8:201::/48 discard",
+            "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+            "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+            "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0",
+            "set protocols ospf3 area 0.0.0.0 interface lo0.0 passive",
+            "set routing-instances VRF-A instance-type virtual-router",
+            "set routing-instances VRF-A interface ge-0/0/1.0",
+            "set routing-instances VRF-A routing-options router-id 10.100.0.2",
+            "set routing-instances VRF-A routing-options static route 10.101.0.0/24 discard",
+            "set routing-instances VRF-A routing-options rib VRF-A.inet6.0 static route 2001:db8:a1::/48 discard",
+            "set policy-options policy-statement EXP-ST term t1 from protocol static",
+            "set policy-options policy-statement EXP-ST term t1 then accept",
+            "set routing-instances VRF-A protocols ospf export EXP-ST",
+            "set routing-instances VRF-A protocols ospf area 0.0.0.0 interface ge-0/0/1.0",
+            "set routing-instances VRF-A protocols ospf3 export EXP-ST",
+            "set routing-instances VRF-A protocols ospf3 area 0.0.0.0 interface ge-0/0/1.0",
+            "set protocols bgp group EBGP6 type external",
+            "set protocols bgp group EBGP6 family inet6 unicast",
+            "set protocols bgp group EBGP6 peer-as 65003",
+            "set protocols bgp group EBGP6 neighbor 2001:db8:23::2",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r3,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:23::2/64",
+            "set interfaces lo0 unit 0 family inet6 address 2001:db8:3::1/128",
+            "set routing-options router-id 3.3.3.3",
+            "set routing-options autonomous-system 65003",
+            "set policy-options policy-statement ADV6 term t1 from protocol direct",
+            "set policy-options policy-statement ADV6 term t1 then accept",
+            "set protocols bgp group EBGP6 type external",
+            "set protocols bgp group EBGP6 family inet6 unicast",
+            "set protocols bgp group EBGP6 export ADV6",
+            "set protocols bgp group EBGP6 peer-as 65002",
+            "set protocols bgp group EBGP6 neighbor 2001:db8:23::1",
+        ],
+    );
+
+    // 1. `clear ospf3` commands & completions
+    let op_sess = CliSession::default();
+    assert!(help_keys(&topo, r1, &op_sess, "clear ").contains(&"ospf3".into()));
+    let c_o3_opts = help_keys(&topo, r1, &op_sess, "clear ospf3 ");
+    assert!(
+        c_o3_opts.contains(&"neighbor".into()) && c_o3_opts.contains(&"database".into()),
+        "clear ospf3 completions missing neighbor/database: {c_o3_opts:?}"
+    );
+    for cmd in [
+        "clear ospf3 neighbor",
+        "clear ospf3 neighbor all",
+        "clear ospf3 neighbor area 0.0.0.0",
+        "clear ospf3 neighbor instance VRF-A",
+        "clear ospf3 database",
+    ] {
+        let (err, out) = op(&mut topo, &mut engine, r1, cmd);
+        assert!(!err && out.contains("Cleared OSPF3"), "`{cmd}` failed:\n{out}");
+    }
+    let (bad_o3, _) = op(&mut topo, &mut engine, r1, "clear ospf3 bogus");
+    assert!(bad_o3, "clear ospf3 bogus must fail");
+
+    // 2. `show route instance VRF-A` shows BOTH VRF-A.inet.0 and VRF-A.inet6.0
+    let (inst_err, inst_out) = op(&mut topo, &mut engine, r1, "show route instance VRF-A");
+    assert!(
+        !inst_err
+            && inst_out.contains("VRF-A.inet.0:")
+            && inst_out.contains("10.101.0.0/24")
+            && inst_out.contains("VRF-A.inet6.0:")
+            && inst_out.contains("2001:db8:a1::/48"),
+        "show route instance VRF-A must display both inet.0 and inet6.0:\n{inst_out}"
+    );
+
+    // 3. `show route table inet6.0 summary` counts all IPv6 destinations accurately (not 1!)
+    let (sum6_err, sum6_out) = op(&mut topo, &mut engine, r2, "show route table inet6.0 summary");
+    assert!(
+        !sum6_err && !sum6_out.contains("inet6.0: 1 destinations"),
+        "show route table inet6.0 summary must count all IPv6 destinations:\n{sum6_out}"
+    );
+    assert!(
+        sum6_out.contains("inet6.0: ") && sum6_out.contains("Static:"),
+        "expected inet6.0 summary breakdown:\n{sum6_out}"
+    );
+
+    // 4. `show bgp summary` for pure IPv6 peer omits bogus IPv4 `(act:0/rcv:0)` clutter
+    let (bgp_err, bgp_out) = op(&mut topo, &mut engine, r2, "show bgp summary");
+    assert!(
+        !bgp_err
+            && bgp_out.contains("2001:db8:23::2")
+            && bgp_out.contains("inet6.0:")
+            && !bgp_out.contains("(act:0/rcv:0)"),
+        "pure IPv6 BGP peer must NOT display bogus IPv4 (act:0/rcv:0):\n{bgp_out}"
+    );
+
+    // 5. `show ospf` & `show ospf3` `overview` & `route` grouped cleanly per instance
+    let (_, o_ov) = op(&mut topo, &mut engine, r1, "show ospf overview");
+    assert!(
+        o_ov.contains("Instance: master") && o_ov.contains("Instance: VRF-A"),
+        "show ospf overview must group master and VRF-A separately:\n{o_ov}"
+    );
+    let (_, o_rt) = op(&mut topo, &mut engine, r1, "show ospf route");
+    assert!(
+        o_rt.contains("Topology default Route Table:")
+            && o_rt.contains("Topology VRF-A Route Table:"),
+        "show ospf route must group default and VRF-A separately:\n{o_rt}"
+    );
+    let (_, o3_ov) = op(&mut topo, &mut engine, r1, "show ospf3 overview");
+    assert!(
+        o3_ov.contains("Instance: master") && o3_ov.contains("Instance: VRF-A"),
+        "show ospf3 overview must group master and VRF-A separately:\n{o3_ov}"
+    );
+    let (_, o3_rt) = op(&mut topo, &mut engine, r1, "show ospf3 route");
+    assert!(
+        o3_rt.contains("Topology default Route Table:")
+            && o3_rt.contains("Topology VRF-A Route Table:"),
+        "show ospf3 route must group default and VRF-A separately:\n{o3_rt}"
+    );
+
+    // 6. Unnumbered `family inet6` interface `ping`/`traceroute <v6> interface ge-0/0/0.0` succeeds!
+    let (p6_err, p6_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ping 2001:db8:2::1 interface ge-0/0/0.0 count 2",
+    );
+    assert!(
+        !p6_err && p6_out.contains("bytes from 2001:db8:2::1"),
+        "ping <v6> interface on unnumbered family inet6 must succeed:\n{p6_out}"
+    );
+    let (t6_err, t6_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "traceroute 2001:db8:2::1 interface ge-0/0/0.0",
+    );
+    assert!(
+        !t6_err && t6_out.contains("2001:db8:2::1"),
+        "traceroute <v6> interface on unnumbered family inet6 must succeed:\n{t6_out}"
+    );
+
+    // 7. IPv6 `ssh`/`telnet` source pre-check rejects down (`disable`) interface's IPv6 address
+    let (ssh_down_err, ssh_down_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ssh admin@2001:db8:2::1 source 2001:db8:d00d::1",
+    );
+    assert!(
+        ssh_down_err && ssh_down_out.contains("Can't assign requested address"),
+        "IPv6 ssh with disabled interface source must fail bind check:\n{ssh_down_out}"
+    );
+
+    // 8. `compute_forwarding_table_ecmp` & `forwarding_table_allows_ecmp_for_route_v6`
+    let r1_dev = &topo.devices[&r1];
+    assert!(
+        r1_dev.ecmp_load_balance,
+        "IPv6 prefix-list ECMP policy must set dev.ecmp_load_balance = true"
+    );
+    assert!(
+        forwarding_table_allows_ecmp_for_route_v6(
+            r1_dev,
+            "2001:db8:2::1/128".parse().unwrap(),
+            Some(RoutingProtocol::Ospf),
+            Some("ge-0/0/0")
+        ),
+        "matching IPv6 prefix in PL-V6 must allow ECMP"
+    );
+    assert!(
+        !forwarding_table_allows_ecmp_for_route_v6(
+            r1_dev,
+            "2001:db8:99::/48".parse().unwrap(),
+            Some(RoutingProtocol::Ospf),
+            Some("ge-0/0/0")
+        ),
+        "non-matching IPv6 prefix must NOT allow ECMP"
+    );
+}

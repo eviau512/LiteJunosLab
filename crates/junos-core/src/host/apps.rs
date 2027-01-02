@@ -1,7 +1,10 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::engine::{HttpProbeResult, PacketTraceRecord, SimEngine, SimMode};
+use crate::engine::{
+    iface_egress_vlan, make_mpls_stack, mpls_no_propagate_ttl, HttpProbeResult, PacketTraceRecord,
+    SimEngine, SimMode,
+};
 use crate::host::state::{
     evaluate_ipv6_firewall, EmailMessage, FirewallAction, FirewallProto,
 };
@@ -11,11 +14,11 @@ use crate::model::{
 };
 use crate::packet::{
     default_tcp_flags_for, DnsOp, DnsPacket, Dot1QTag, EthernetFrame, Ipv6Packet, L2Payload,
-    L3Payload, ServiceProto, TcpFlags, ETHERTYPE_IPV6,
+    L3Payload, MplsLabel, ServiceProto, TcpFlags, ETHERTYPE_IPV6, ETHERTYPE_MPLS,
 };
 use crate::protocols::firewall_policy::FirewallEvalResult;
 use crate::protocols::security::SecurityPolicyAction;
-use crate::protocols::types::FirewallActionKind;
+use crate::protocols::types::{FirewallActionKind, MplsAction};
 
 #[derive(Debug, Clone)]
 pub enum BrowserFetchResult {
@@ -111,6 +114,7 @@ struct V6RouteMatch {
     next_hop_ip: Ipv6Addr,
     egress_vlan: Option<u16>,
     src_ip: Ipv6Addr,
+    mpls_push_labels: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +166,7 @@ fn resolve_v6_route_for_probe(dev: &Device, dst_ip: Ipv6Addr) -> Option<V6RouteR
             next_hop_ip: r.next_hop_ip,
             egress_vlan: r.egress_vlan,
             src_ip: r.src_ip,
+            mpls_push_labels: r.mpls_push_labels,
         })),
         Some(Err("discard")) => Some(V6RouteResolution::Discard),
         Some(Err(_)) => Some(V6RouteResolution::Reject),
@@ -243,7 +248,7 @@ fn resolve_l3_ingress_if_v6(
         if dev
             .interfaces
             .get(&sub_direct)
-            .is_some_and(|i| i.is_up() && !i.ipv6.is_empty())
+            .is_some_and(|i| i.is_up() && iface_owns_v6_nh(dev, i, expected_ip))
         {
             return Some(sub_direct);
         }
@@ -252,7 +257,7 @@ fn resolve_l3_ingress_if_v6(
             if dev
                 .interfaces
                 .get(&sub_ae)
-                .is_some_and(|i| i.is_up() && !i.ipv6.is_empty())
+                .is_some_and(|i| i.is_up() && iface_owns_v6_nh(dev, i, expected_ip))
             {
                 return Some(sub_ae);
             }
@@ -470,6 +475,544 @@ fn find_l2_peer_v6(
     None
 }
 
+/// Resolves the logical L3 IPv4 ingress interface on `dev` receiving a frame on `phys_if`
+/// (used for 6PE / 6VPE MPLS hops across IPv4-only LDP cores).
+fn resolve_l3_ingress_if_v4(
+    dev: &Device,
+    phys_if: &str,
+    vlan_tag: Option<u16>,
+    expected_ip: Ipv4Addr,
+) -> Option<String> {
+    let owns_v4 = |i: &crate::model::Interface| i.is_up() && i.ipv4.iter().any(|c| c.addr == expected_ip);
+    if let Some(vid) = vlan_tag {
+        let sub_direct = format!("{phys_if}.{vid}");
+        if dev.interfaces.get(&sub_direct).is_some_and(owns_v4) {
+            return Some(sub_direct);
+        }
+        if let Some(ae) = dev.lag_members.get(phys_if) {
+            let sub_ae = format!("{ae}.{vid}");
+            if dev.interfaces.get(&sub_ae).is_some_and(owns_v4) {
+                return Some(sub_ae);
+            }
+        }
+    }
+    if let Some(iface) = dev.interfaces.get(phys_if) {
+        if let Some(vid) = port_accepts_vlan(&iface.port_mode, vlan_tag) {
+            if let Some(svi_name) = dev.vlans.get(&vid).and_then(|v| v.l3_interface.as_deref()) {
+                if dev.interfaces.get(svi_name).is_some_and(owns_v4) {
+                    return Some(svi_name.to_string());
+                }
+            }
+            for prefix in ["irb", "vlan"] {
+                let cand = format!("{prefix}.{vid}");
+                if dev.interfaces.get(&cand).is_some_and(owns_v4) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Some(ae) = dev.lag_members.get(phys_if) {
+        if dev.interfaces.get(ae).is_some_and(owns_v4) {
+            return Some(ae.clone());
+        }
+    }
+    if dev.interfaces.get(phys_if).is_some_and(owns_v4) {
+        return Some(phys_if.to_string());
+    }
+    if dev
+        .interfaces
+        .get(phys_if)
+        .is_some_and(|i| i.is_up() && matches!(i.port_mode, SwitchPortMode::Routed))
+        && dev.primary_l3_ips().iter().any(|(_, c)| c.addr == expected_ip)
+    {
+        return Some(phys_if.to_string());
+    }
+    None
+}
+
+/// Traverses the L2 broadcast domain from `(from_dev, egress_if, egress_vlan)` to locate the
+/// IPv4 L3/MPLS peer owning `next_hop_ip`.
+fn find_l2_peer_v4(
+    topo: &Topology,
+    from_dev: DeviceId,
+    egress_if: &str,
+    egress_vlan: Option<u16>,
+    next_hop_ip: Ipv4Addr,
+) -> Option<(DeviceId, String, MacAddr)> {
+    let start_dev = topo.devices.get(&from_dev)?;
+    let src_mac = start_dev
+        .interfaces
+        .get(egress_if)
+        .or_else(|| start_dev.interfaces.get(physical_base_if(egress_if)))
+        .map(|i| i.mac)
+        .unwrap_or(MacAddr::ZERO);
+
+    let mut queue: VecDeque<(DeviceId, String, Option<u16>)> = VecDeque::new();
+    let mut visited: BTreeSet<(DeviceId, String, Option<u16>)> = BTreeSet::new();
+
+    if is_svi_name(egress_if) {
+        let vid = egress_vlan.or_else(|| start_dev.svi_vlan_id(egress_if))?;
+        for iface in start_dev.physical_interfaces() {
+            if !iface.is_up() || is_port_blocked_l2(start_dev, &iface.name, Some(vid), src_mac) {
+                continue;
+            }
+            if let Some(out_tag) = port_egress_tag_for_vlan(&iface.port_mode, vid) {
+                queue.push_back((from_dev, iface.name.clone(), out_tag));
+            }
+        }
+    } else {
+        let base = physical_base_if(egress_if);
+        if base.starts_with("ae") {
+            for (phys, ae) in &start_dev.lag_members {
+                if ae == base && start_dev.interfaces.get(phys).is_some_and(|i| i.is_up()) {
+                    queue.push_back((from_dev, phys.clone(), egress_vlan));
+                }
+            }
+        } else if start_dev.interfaces.get(base).is_some_and(|i| i.is_up()) {
+            queue.push_back((from_dev, base.to_string(), egress_vlan));
+        }
+    }
+
+    while let Some((cur_dev_id, out_phys, out_tag)) = queue.pop_front() {
+        if !visited.insert((cur_dev_id, out_phys.clone(), out_tag)) {
+            continue;
+        }
+        for link in topo.links.values() {
+            if !link.up {
+                continue;
+            }
+            let peer = if link.a_dev == cur_dev_id && link.a_if == out_phys {
+                Some((link.b_dev, link.b_if.as_str()))
+            } else if link.b_dev == cur_dev_id && link.b_if == out_phys {
+                Some((link.a_dev, link.a_if.as_str()))
+            } else {
+                None
+            };
+            let Some((peer_id, peer_phys)) = peer else {
+                continue;
+            };
+            if peer_id == from_dev {
+                continue;
+            }
+            let Some(peer_dev) = topo.devices.get(&peer_id) else {
+                continue;
+            };
+            let Some(peer_iface) = peer_dev.interfaces.get(peer_phys) else {
+                continue;
+            };
+            let ingress_vid = port_accepts_vlan(&peer_iface.port_mode, out_tag).or(out_tag);
+            if !peer_iface.is_up()
+                || is_port_blocked_l2(peer_dev, peer_phys, ingress_vid, src_mac)
+            {
+                continue;
+            }
+
+            if let Some(logical_if) =
+                resolve_l3_ingress_if_v4(peer_dev, peer_phys, out_tag, next_hop_ip)
+            {
+                let dst_mac = peer_dev
+                    .interfaces
+                    .get(&logical_if)
+                    .map(|i| i.mac)
+                    .unwrap_or(peer_iface.mac);
+                return Some((peer_id, logical_if, dst_mac));
+            }
+
+            if let Some(vid) = port_accepts_vlan(&peer_iface.port_mode, out_tag) {
+                let in_lag = peer_dev.lag_members.get(peer_phys);
+                for other_if in peer_dev.physical_interfaces() {
+                    if other_if.name == peer_phys || !other_if.is_up() {
+                        continue;
+                    }
+                    if in_lag.is_some() && peer_dev.lag_members.get(&other_if.name) == in_lag {
+                        continue;
+                    }
+                    if is_port_blocked_l2(peer_dev, &other_if.name, Some(vid), src_mac) {
+                        continue;
+                    }
+                    if let Some(next_tag) = port_egress_tag_for_vlan(&other_if.port_mode, vid) {
+                        queue.push_back((peer_id, other_if.name.clone(), next_tag));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+struct MplsExitV6 {
+    dev_id: DeviceId,
+    in_if: String,
+    prev_src_mac: MacAddr,
+    dst_mac: MacAddr,
+    vrf_override: Option<String>,
+    pop_decision: Option<String>,
+}
+
+/// Forwards an IPv6 L4 probe across a 6PE / 6VPE IPv4 MPLS LDP core (`Swap`, `PHP`,
+/// Explicit Null Label `2`, and `PopVrf`), returning control to `probe_ipv6_l4` at the
+/// egress PE so SRX zones, `junos-host`, firewall filters, and CE forwarding run normally.
+#[allow(clippy::too_many_arguments)]
+fn traverse_mpls_core_v6(
+    topo: &Topology,
+    engine: &mut SimEngine,
+    start_dev_id: DeviceId,
+    start_egress_if: &str,
+    start_egress_vlan: Option<u16>,
+    start_v4_nh: Ipv4Addr,
+    push_labels: &[u32],
+    pkt_src: Ipv6Addr,
+    pkt_dst: Ipv6Addr,
+    hop_limit: &mut u8,
+    next_header: u8,
+    payload: &L3Payload,
+) -> Result<MplsExitV6, String> {
+    let start_dev = topo
+        .devices
+        .get(&start_dev_id)
+        .ok_or_else(|| "Ingress PE device missing".to_string())?;
+    let mut stack = make_mpls_stack(push_labels, *hop_limit, mpls_no_propagate_ttl(start_dev));
+    let mut cur_dev_id = start_dev_id;
+    let mut cur_egress_if = start_egress_if.to_string();
+    let mut cur_egress_vlan = start_egress_vlan;
+    let mut cur_v4_nh = start_v4_nh;
+
+    for _mpls_hop in 0..16 {
+        let m_src_mac = topo
+            .devices
+            .get(&cur_dev_id)
+            .and_then(|d| {
+                d.interfaces
+                    .get(&cur_egress_if)
+                    .or_else(|| d.interfaces.get(physical_base_if(&cur_egress_if)))
+                    .map(|i| i.mac)
+            })
+            .unwrap_or(MacAddr::ZERO);
+        let Some((p_dev_id, p_in_if, p_dst_mac)) = find_l2_peer_v4(
+            topo,
+            cur_dev_id,
+            &cur_egress_if,
+            cur_egress_vlan,
+            cur_v4_nh,
+        ) else {
+            return Err(format!(
+                "MPLS IPv6 next-hop {cur_v4_nh} unreachable from {}",
+                topo.devices
+                    .get(&cur_dev_id)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("PE")
+            ));
+        };
+
+        let p_dev = topo
+            .devices
+            .get(&p_dev_id)
+            .ok_or_else(|| "MPLS transit/egress device missing".to_string())?;
+
+        if stack.is_empty() {
+            return Ok(MplsExitV6 {
+                dev_id: p_dev_id,
+                in_if: p_in_if,
+                prev_src_mac: m_src_mac,
+                dst_mac: p_dst_mac,
+                vrf_override: None,
+                pop_decision: None,
+            });
+        }
+
+        let in_stack = stack.clone();
+        let top = stack.remove(0);
+        let no_prop = mpls_no_propagate_ttl(p_dev);
+
+        // RFC 4798 (6PE): Label 2 is IPv6 Explicit Null -> pop and hand off to global inet6.0
+        if top.label == 2 {
+            let local_v6_if = p_dev
+                .l3_ipv6s_in_vrf(None)
+                .into_iter()
+                .find(|(_, cidr)| cidr.addr == pkt_dst)
+                .map(|(ifn, _)| ifn);
+            if let Some(v6_if) = local_v6_if {
+                if !no_prop {
+                    *hop_limit = (*hop_limit).min(top.ttl);
+                }
+                let local_mac = p_dev
+                    .interfaces
+                    .get(&v6_if)
+                    .map(|i| i.mac)
+                    .unwrap_or(p_dst_mac);
+                return Ok(MplsExitV6 {
+                    dev_id: p_dev_id,
+                    in_if: v6_if.clone(),
+                    prev_src_mac: m_src_mac,
+                    dst_mac: local_mac,
+                    vrf_override: None,
+                    pop_decision: Some(format!(
+                        "MPLS Pop IPv6 Explicit Null (Label=2) -> local inet6.0 interface {v6_if} (MPLS TTL={})",
+                        top.ttl
+                    )),
+                });
+            }
+            if top.ttl <= 1 {
+                return Err(format!(
+                    "MPLS IPv6 Explicit Null TTL expired at {}",
+                    p_dev.name
+                ));
+            }
+            if !no_prop {
+                *hop_limit = (*hop_limit).min(top.ttl);
+            }
+            return Ok(MplsExitV6 {
+                dev_id: p_dev_id,
+                in_if: p_in_if,
+                prev_src_mac: m_src_mac,
+                dst_mac: p_dst_mac,
+                vrf_override: None,
+                pop_decision: Some(format!(
+                    "MPLS Pop IPv6 Explicit Null (Label=2) -> inet6.0 lookup (MPLS TTL={})",
+                    top.ttl
+                )),
+            });
+        }
+
+        let Some(lfib) = p_dev.mpls_lfib.get(&top.label) else {
+            return Err(format!(
+                "MPLS label {} not in LFIB on {}",
+                top.label, p_dev.name
+            ));
+        };
+
+        let make_mpls_frame = |fid: u64,
+                               smac: MacAddr,
+                               dmac: MacAddr,
+                               vlan: Option<u16>,
+                               labels: Vec<MplsLabel>,
+                               hl: u8| {
+            let etype = if labels.is_empty() {
+                ETHERTYPE_IPV6
+            } else {
+                ETHERTYPE_MPLS
+            };
+            let mut f = EthernetFrame::new(
+                fid,
+                smac,
+                dmac,
+                vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+                etype,
+                L2Payload::Ipv6(Ipv6Packet {
+                    src_ip: pkt_src,
+                    dst_ip: pkt_dst,
+                    hop_limit: hl,
+                    next_header,
+                    payload: payload.clone(),
+                }),
+            );
+            f.mpls_labels = labels;
+            f
+        };
+
+        match &lfib.action {
+            MplsAction::Swap {
+                out_label,
+                next_hop_ip,
+                egress_if,
+            } => {
+                if top.ttl <= 1 {
+                    return Err(format!(
+                        "MPLS TTL expired at {} (Swap label {})",
+                        p_dev.name, top.label
+                    ));
+                }
+                let out_ttl = top.ttl - 1;
+                let bos = stack.is_empty();
+                stack.insert(
+                    0,
+                    MplsLabel {
+                        label: *out_label,
+                        exp: 0,
+                        bos,
+                        ttl: out_ttl,
+                    },
+                );
+                let out_vlan = p_dev
+                    .interfaces
+                    .get(egress_if)
+                    .and_then(|i| iface_egress_vlan(p_dev, i));
+                let out_src_mac = p_dev
+                    .interfaces
+                    .get(egress_if)
+                    .or_else(|| p_dev.interfaces.get(physical_base_if(egress_if)))
+                    .map(|i| i.mac)
+                    .unwrap_or(MacAddr::ZERO);
+                let out_dst_mac =
+                    find_l2_peer_v4(topo, p_dev_id, egress_if, out_vlan, *next_hop_ip)
+                        .map(|(_, _, m)| m)
+                        .unwrap_or(MacAddr::BROADCAST);
+                engine.tick += 1;
+                let tid = engine.alloc_trace_id();
+                let in_fid = engine.alloc_frame_id();
+                let out_fid = engine.alloc_frame_id();
+                let in_frame = make_mpls_frame(
+                    in_fid,
+                    m_src_mac,
+                    p_dst_mac,
+                    cur_egress_vlan,
+                    in_stack,
+                    *hop_limit,
+                );
+                let out_frame = make_mpls_frame(
+                    out_fid,
+                    out_src_mac,
+                    out_dst_mac,
+                    out_vlan,
+                    stack.clone(),
+                    *hop_limit,
+                );
+                engine.push_trace_record(PacketTraceRecord {
+                    id: tid,
+                    tick: engine.tick,
+                    frame_id: in_fid,
+                    device_id: p_dev_id,
+                    device_name: p_dev.name.clone(),
+                    ingress_if: p_in_if,
+                    inbound_frame: in_frame,
+                    decisions: vec![format!(
+                        "MPLS Swap {} -> {} via {} ({}) (TTL={out_ttl})",
+                        top.label, out_label, egress_if, next_hop_ip
+                    )],
+                    outputs: vec![(egress_if.clone(), out_frame)],
+                    dropped_reason: None,
+                });
+                cur_dev_id = p_dev_id;
+                cur_egress_if = egress_if.clone();
+                cur_egress_vlan = out_vlan;
+                cur_v4_nh = *next_hop_ip;
+            }
+            MplsAction::Pop {
+                next_hop_ip,
+                egress_if,
+            } => {
+                if top.ttl <= 1 {
+                    return Err(format!(
+                        "MPLS TTL expired at {} (Pop label {})",
+                        p_dev.name, top.label
+                    ));
+                }
+                let out_ttl = top.ttl - 1;
+                if let Some(inner) = stack.first_mut() {
+                    if !no_prop {
+                        inner.ttl = inner.ttl.min(out_ttl);
+                    }
+                } else if !no_prop {
+                    *hop_limit = (*hop_limit).min(out_ttl);
+                }
+                let out_vlan = p_dev
+                    .interfaces
+                    .get(egress_if)
+                    .and_then(|i| iface_egress_vlan(p_dev, i));
+                let out_src_mac = p_dev
+                    .interfaces
+                    .get(egress_if)
+                    .or_else(|| p_dev.interfaces.get(physical_base_if(egress_if)))
+                    .map(|i| i.mac)
+                    .unwrap_or(MacAddr::ZERO);
+                let out_dst_mac =
+                    find_l2_peer_v4(topo, p_dev_id, egress_if, out_vlan, *next_hop_ip)
+                        .map(|(_, _, m)| m)
+                        .unwrap_or(MacAddr::BROADCAST);
+                engine.tick += 1;
+                let tid = engine.alloc_trace_id();
+                let in_fid = engine.alloc_frame_id();
+                let out_fid = engine.alloc_frame_id();
+                let in_frame = make_mpls_frame(
+                    in_fid,
+                    m_src_mac,
+                    p_dst_mac,
+                    cur_egress_vlan,
+                    in_stack,
+                    *hop_limit,
+                );
+                let out_frame = make_mpls_frame(
+                    out_fid,
+                    out_src_mac,
+                    out_dst_mac,
+                    out_vlan,
+                    stack.clone(),
+                    *hop_limit,
+                );
+                engine.push_trace_record(PacketTraceRecord {
+                    id: tid,
+                    tick: engine.tick,
+                    frame_id: in_fid,
+                    device_id: p_dev_id,
+                    device_name: p_dev.name.clone(),
+                    ingress_if: p_in_if,
+                    inbound_frame: in_frame,
+                    decisions: vec![format!(
+                        "MPLS Pop/PHP label {} -> forwarding via {} ({}) (TTL={out_ttl})",
+                        top.label, egress_if, next_hop_ip
+                    )],
+                    outputs: vec![(egress_if.clone(), out_frame)],
+                    dropped_reason: None,
+                });
+                cur_dev_id = p_dev_id;
+                cur_egress_if = egress_if.clone();
+                cur_egress_vlan = out_vlan;
+                cur_v4_nh = *next_hop_ip;
+            }
+            MplsAction::PopVrf { vrf_name, .. } => {
+                let local_vrf_if = p_dev
+                    .l3_ipv6s_in_vrf(Some(vrf_name.as_str()))
+                    .into_iter()
+                    .find(|(_, cidr)| cidr.addr == pkt_dst)
+                    .map(|(ifn, _)| ifn);
+                if let Some(vrf_if) = local_vrf_if {
+                    if !no_prop {
+                        *hop_limit = (*hop_limit).min(top.ttl);
+                    }
+                    let local_mac = p_dev
+                        .interfaces
+                        .get(&vrf_if)
+                        .map(|i| i.mac)
+                        .unwrap_or(p_dst_mac);
+                    return Ok(MplsExitV6 {
+                        dev_id: p_dev_id,
+                        in_if: vrf_if.clone(),
+                        prev_src_mac: m_src_mac,
+                        dst_mac: local_mac,
+                        vrf_override: Some(vrf_name.clone()),
+                        pop_decision: Some(format!(
+                            "MPLS PopVrf VPN label {} -> local VRF '{vrf_name}' IPv6 interface {vrf_if} (MPLS TTL={})",
+                            top.label, top.ttl
+                        )),
+                    });
+                }
+                if top.ttl <= 1 {
+                    return Err(format!(
+                        "MPLS VPN TTL expired at {} (label {})",
+                        p_dev.name, top.label
+                    ));
+                }
+                if !no_prop {
+                    *hop_limit = (*hop_limit).min(top.ttl);
+                }
+                return Ok(MplsExitV6 {
+                    dev_id: p_dev_id,
+                    in_if: p_in_if,
+                    prev_src_mac: m_src_mac,
+                    dst_mac: p_dst_mac,
+                    vrf_override: Some(vrf_name.clone()),
+                    pop_decision: Some(format!(
+                        "MPLS PopVrf VPN label {} -> VRF '{vrf_name}' IPv6 lookup (MPLS TTL={})",
+                        top.label, top.ttl
+                    )),
+                });
+            }
+        }
+    }
+
+    Err("MPLS hop limit exceeded while forwarding IPv6 probe".to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_junos_v6_filter(
     topo: &mut Topology,
@@ -610,31 +1153,66 @@ fn probe_ipv6_l4(
     let mut reached_target: Option<DeviceId> = None;
 
     for _hop in 0..32 {
-        let src_mac = topo
-            .devices
-            .get(&cur_dev_id)
-            .and_then(|d| {
-                d.interfaces
-                    .get(&cur_route.egress_if)
-                    .or_else(|| d.interfaces.get(physical_base_if(&cur_route.egress_if)))
-                    .map(|i| i.mac)
-            })
-            .unwrap_or(MacAddr::ZERO);
-
-        let Some((next_dev_id, in_if, dst_mac)) = find_l2_peer_v6(
-            topo,
-            cur_dev_id,
-            &cur_route.egress_if,
-            cur_route.egress_vlan,
-            cur_route.next_hop_ip,
-        ) else {
-            return Err(format!(
-                "IPv6 {} probe to [{dst_ip6}]:{} timed out (next-hop {} unreachable)",
-                spec.fw_proto.label(),
-                spec.dst_port,
-                cur_route.next_hop_ip
-            ));
-        };
+        let (next_dev_id, in_if, src_mac, dst_mac, mpls_vrf_override, mpls_pop_decision, ingress_vlan) =
+            if !cur_route.mpls_push_labels.is_empty() {
+                let Some(v4_nh) = cur_route.next_hop_ip.to_ipv4_mapped() else {
+                    return Err(format!(
+                        "IPv6 {} probe to [{dst_ip6}]:{} failed (invalid MPLS next-hop {})",
+                        spec.fw_proto.label(),
+                        spec.dst_port,
+                        cur_route.next_hop_ip
+                    ));
+                };
+                let exit = traverse_mpls_core_v6(
+                    topo,
+                    engine,
+                    cur_dev_id,
+                    &cur_route.egress_if,
+                    cur_route.egress_vlan,
+                    v4_nh,
+                    &cur_route.mpls_push_labels,
+                    src_ip6,
+                    dst_ip6,
+                    &mut hop_limit,
+                    spec.next_header,
+                    &req_payload,
+                )?;
+                (
+                    exit.dev_id,
+                    exit.in_if,
+                    exit.prev_src_mac,
+                    exit.dst_mac,
+                    exit.vrf_override,
+                    exit.pop_decision,
+                    None,
+                )
+            } else {
+                let smac = topo
+                    .devices
+                    .get(&cur_dev_id)
+                    .and_then(|d| {
+                        d.interfaces
+                            .get(&cur_route.egress_if)
+                            .or_else(|| d.interfaces.get(physical_base_if(&cur_route.egress_if)))
+                            .map(|i| i.mac)
+                    })
+                    .unwrap_or(MacAddr::ZERO);
+                let Some((ndid, iif, dmac)) = find_l2_peer_v6(
+                    topo,
+                    cur_dev_id,
+                    &cur_route.egress_if,
+                    cur_route.egress_vlan,
+                    cur_route.next_hop_ip,
+                ) else {
+                    return Err(format!(
+                        "IPv6 {} probe to [{dst_ip6}]:{} timed out (next-hop {} unreachable)",
+                        spec.fw_proto.label(),
+                        spec.dst_port,
+                        cur_route.next_hop_ip
+                    ));
+                };
+                (ndid, iif, smac, dmac, None, None, cur_route.egress_vlan)
+            };
 
         let pkt = Ipv6Packet {
             src_ip: src_ip6,
@@ -649,10 +1227,15 @@ fn probe_ipv6_l4(
                 .devices
                 .get(&next_dev_id)
                 .ok_or_else(|| "Next-hop device missing".to_string())?;
-            let is_local = ndev
-                .primary_l3_ipv6s()
-                .iter()
-                .any(|(_, c)| c.addr == dst_ip6);
+            let is_local = if let Some(ref vrf) = mpls_vrf_override {
+                ndev.l3_ipv6s_in_vrf(Some(vrf.as_str()))
+                    .iter()
+                    .any(|(_, c)| c.addr == dst_ip6)
+            } else {
+                ndev.primary_l3_ipv6s()
+                    .iter()
+                    .any(|(_, c)| c.addr == dst_ip6)
+            };
             let in_filter = ndev.interfaces.get(&in_if).and_then(|i| {
                 i.filter_input_v6.clone().or_else(|| {
                     i.filter_input.clone().filter(|n| {
@@ -661,10 +1244,11 @@ fn probe_ipv6_l4(
                     })
                 })
             });
-            let ivrf = ndev
-                .interfaces
-                .get(&in_if)
-                .and_then(|i| i.routing_instance.clone());
+            let ivrf = mpls_vrf_override.clone().or_else(|| {
+                ndev.interfaces
+                    .get(&in_if)
+                    .and_then(|i| i.routing_instance.clone())
+            });
             (
                 ndev.name.clone(),
                 is_local,
@@ -675,6 +1259,9 @@ fn probe_ipv6_l4(
         };
 
         let mut decisions = Vec::new();
+        if let Some(pop_dec) = mpls_pop_decision {
+            decisions.push(pop_dec);
+        }
         let mut fbf_vrf: Option<String> = None;
         let mut filter_packet_mode = false;
 
@@ -998,6 +1585,7 @@ fn probe_ipv6_l4(
                         next_hop_ip: r.next_hop_ip,
                         egress_vlan: r.egress_vlan,
                         src_ip: r.src_ip,
+                        mpls_push_labels: r.mpls_push_labels,
                     })),
                     Some(Err("discard")) => Some(V6RouteResolution::Discard),
                     Some(Err(_)) => Some(V6RouteResolution::Reject),
@@ -1009,7 +1597,7 @@ fn probe_ipv6_l4(
             match resolved {
                 Some(V6RouteResolution::Forward(r)) => r,
                 Some(V6RouteResolution::Discard | V6RouteResolution::Reject) => {
-                    let msg = format!("IPv6 static discard/reject route matched on {next_name}");
+                    let msg = format!("IPv6 discard/reject route matched on {next_name}");
                     decisions.push(msg.clone());
                     push_v6_trace(
                         engine,
@@ -1232,15 +1820,40 @@ fn probe_ipv6_l4(
                     .map(|i| i.mac)
             })
             .unwrap_or(MacAddr::ZERO);
-        let out_dst_mac = find_l2_peer_v6(
-            topo,
-            next_dev_id,
-            &next_route.egress_if,
-            next_route.egress_vlan,
-            next_route.next_hop_ip,
-        )
-        .map(|(_, _, m)| m)
-        .unwrap_or(MacAddr::BROADCAST);
+        let (out_dst_mac, out_etype, out_mpls_labels) =
+            if !next_route.mpls_push_labels.is_empty() {
+                let dmac = next_route
+                    .next_hop_ip
+                    .to_ipv4_mapped()
+                    .and_then(|v4_nh| {
+                        find_l2_peer_v4(
+                            topo,
+                            next_dev_id,
+                            &next_route.egress_if,
+                            next_route.egress_vlan,
+                            v4_nh,
+                        )
+                    })
+                    .map(|(_, _, m)| m)
+                    .unwrap_or(MacAddr::BROADCAST);
+                let no_prop = topo
+                    .devices
+                    .get(&next_dev_id)
+                    .is_some_and(mpls_no_propagate_ttl);
+                let labels = make_mpls_stack(&next_route.mpls_push_labels, hop_limit, no_prop);
+                (dmac, ETHERTYPE_MPLS, labels)
+            } else {
+                let dmac = find_l2_peer_v6(
+                    topo,
+                    next_dev_id,
+                    &next_route.egress_if,
+                    next_route.egress_vlan,
+                    next_route.next_hop_ip,
+                )
+                .map(|(_, _, m)| m)
+                .unwrap_or(MacAddr::BROADCAST);
+                (dmac, ETHERTYPE_IPV6, Vec::new())
+            };
         let out_pkt = Ipv6Packet {
             src_ip: src_ip6,
             dst_ip: dst_ip6,
@@ -1248,20 +1861,31 @@ fn probe_ipv6_l4(
             next_header: spec.next_header,
             payload: req_payload.clone(),
         };
-        let out_frame = EthernetFrame::new(
+        let mut out_frame = EthernetFrame::new(
             engine.alloc_frame_id(),
             out_src_mac,
             out_dst_mac,
             next_route.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
-            ETHERTYPE_IPV6,
+            out_etype,
             L2Payload::Ipv6(out_pkt),
         );
-        decisions.push(format!(
-            "Forwarded IPv6 {} via {} toward {}",
-            spec.fw_proto.label(),
-            next_route.egress_if,
-            next_route.next_hop_ip
-        ));
+        out_frame.mpls_labels = out_mpls_labels;
+        decisions.push(if next_route.mpls_push_labels.is_empty() {
+            format!(
+                "Forwarded IPv6 {} via {} toward {}",
+                spec.fw_proto.label(),
+                next_route.egress_if,
+                next_route.next_hop_ip
+            )
+        } else {
+            format!(
+                "MPLS Push labels {:?} for IPv6 {} via {} toward {}",
+                next_route.mpls_push_labels,
+                spec.fw_proto.label(),
+                next_route.egress_if,
+                next_route.next_hop_ip
+            )
+        });
         push_v6_trace(
             engine,
             next_dev_id,
@@ -1269,7 +1893,7 @@ fn probe_ipv6_l4(
             in_if,
             src_mac,
             dst_mac,
-            cur_route.egress_vlan,
+            ingress_vlan,
             pkt,
             decisions,
             vec![(next_route.egress_if.clone(), out_frame)],
@@ -1309,25 +1933,58 @@ fn probe_ipv6_l4(
     let mut ret_hop_limit = 64u8;
     let mut ret_reached = false;
     for _hop in 0..32 {
-        let r_src_mac = topo
-            .devices
-            .get(&ret_dev_id)
-            .and_then(|d| {
-                d.interfaces
-                    .get(&ret_route.egress_if)
-                    .or_else(|| d.interfaces.get(physical_base_if(&ret_route.egress_if)))
-                    .map(|i| i.mac)
-            })
-            .unwrap_or(MacAddr::ZERO);
-        let Some((next_dev_id, in_if, dst_mac)) = find_l2_peer_v6(
-            topo,
-            ret_dev_id,
-            &ret_route.egress_if,
-            ret_route.egress_vlan,
-            ret_route.next_hop_ip,
-        ) else {
-            break;
-        };
+        let (next_dev_id, in_if, r_src_mac, dst_mac, ret_mpls_vrf, ret_mpls_pop, ret_in_vlan) =
+            if !ret_route.mpls_push_labels.is_empty() {
+                let Some(v4_nh) = ret_route.next_hop_ip.to_ipv4_mapped() else {
+                    break;
+                };
+                let Ok(exit) = traverse_mpls_core_v6(
+                    topo,
+                    engine,
+                    ret_dev_id,
+                    &ret_route.egress_if,
+                    ret_route.egress_vlan,
+                    v4_nh,
+                    &ret_route.mpls_push_labels,
+                    dst_ip6,
+                    src_ip6,
+                    &mut ret_hop_limit,
+                    spec.next_header,
+                    &reply_payload,
+                ) else {
+                    break;
+                };
+                (
+                    exit.dev_id,
+                    exit.in_if,
+                    exit.prev_src_mac,
+                    exit.dst_mac,
+                    exit.vrf_override,
+                    exit.pop_decision,
+                    None,
+                )
+            } else {
+                let smac = topo
+                    .devices
+                    .get(&ret_dev_id)
+                    .and_then(|d| {
+                        d.interfaces
+                            .get(&ret_route.egress_if)
+                            .or_else(|| d.interfaces.get(physical_base_if(&ret_route.egress_if)))
+                            .map(|i| i.mac)
+                    })
+                    .unwrap_or(MacAddr::ZERO);
+                let Some((ndid, iif, dmac)) = find_l2_peer_v6(
+                    topo,
+                    ret_dev_id,
+                    &ret_route.egress_if,
+                    ret_route.egress_vlan,
+                    ret_route.next_hop_ip,
+                ) else {
+                    break;
+                };
+                (ndid, iif, smac, dmac, None, None, ret_route.egress_vlan)
+            };
         let rep_pkt = Ipv6Packet {
             src_ip: dst_ip6,
             dst_ip: src_ip6,
@@ -1349,7 +2006,7 @@ fn probe_ipv6_l4(
                 in_if,
                 r_src_mac,
                 dst_mac,
-                ret_route.egress_vlan,
+                ret_in_vlan,
                 rep_pkt,
                 vec![format!(
                     "Received IPv6 {} reply from [{dst_ip6}]:{}",
@@ -1364,6 +2021,9 @@ fn probe_ipv6_l4(
         }
         // Check return ingress filter on transit routers (full context)
         let mut ret_decisions = Vec::new();
+        if let Some(pop_dec) = ret_mpls_pop {
+            ret_decisions.push(pop_dec);
+        }
         let mut ret_fbf_vrf: Option<String> = None;
         let ret_in_filter = topo.devices.get(&next_dev_id).and_then(|d| {
             d.interfaces.get(&in_if).and_then(|i| {
@@ -1424,10 +2084,11 @@ fn probe_ipv6_l4(
             let r_vrf = match ret_fbf_vrf.as_deref() {
                 Some("master" | "default" | "inet6.0") => None,
                 Some(ri) => Some(ri),
-                None => ndev
-                    .interfaces
-                    .get(&in_if)
-                    .and_then(|i| i.routing_instance.as_deref()),
+                None => ret_mpls_vrf.as_deref().or_else(|| {
+                    ndev.interfaces
+                        .get(&in_if)
+                        .and_then(|i| i.routing_instance.as_deref())
+                }),
             };
             if r_vrf.is_some() {
                 match SimEngine::resolve_v6_route_for_host_in_vrf(ndev, r_vrf, src_ip6) {
@@ -1436,6 +2097,7 @@ fn probe_ipv6_l4(
                         next_hop_ip: r.next_hop_ip,
                         egress_vlan: r.egress_vlan,
                         src_ip: r.src_ip,
+                        mpls_push_labels: r.mpls_push_labels,
                     }),
                     _ => None,
                 }
@@ -1459,15 +2121,33 @@ fn probe_ipv6_l4(
                     .map(|i| i.mac)
             })
             .unwrap_or(MacAddr::ZERO);
-        let r_out_dst_mac = find_l2_peer_v6(
-            topo,
-            next_dev_id,
-            &r.egress_if,
-            r.egress_vlan,
-            r.next_hop_ip,
-        )
-        .map(|(_, _, m)| m)
-        .unwrap_or(MacAddr::BROADCAST);
+        let (r_out_dst_mac, r_out_etype, r_out_mpls) = if !r.mpls_push_labels.is_empty() {
+            let dmac = r
+                .next_hop_ip
+                .to_ipv4_mapped()
+                .and_then(|v4_nh| {
+                    find_l2_peer_v4(topo, next_dev_id, &r.egress_if, r.egress_vlan, v4_nh)
+                })
+                .map(|(_, _, m)| m)
+                .unwrap_or(MacAddr::BROADCAST);
+            let no_prop = topo
+                .devices
+                .get(&next_dev_id)
+                .is_some_and(mpls_no_propagate_ttl);
+            let labels = make_mpls_stack(&r.mpls_push_labels, ret_hop_limit, no_prop);
+            (dmac, ETHERTYPE_MPLS, labels)
+        } else {
+            let dmac = find_l2_peer_v6(
+                topo,
+                next_dev_id,
+                &r.egress_if,
+                r.egress_vlan,
+                r.next_hop_ip,
+            )
+            .map(|(_, _, m)| m)
+            .unwrap_or(MacAddr::BROADCAST);
+            (dmac, ETHERTYPE_IPV6, Vec::new())
+        };
         let r_out_pkt = Ipv6Packet {
             src_ip: dst_ip6,
             dst_ip: src_ip6,
@@ -1475,14 +2155,15 @@ fn probe_ipv6_l4(
             next_header: spec.next_header,
             payload: reply_payload.clone(),
         };
-        let r_out_frame = EthernetFrame::new(
+        let mut r_out_frame = EthernetFrame::new(
             engine.alloc_frame_id(),
             r_out_src_mac,
             r_out_dst_mac,
             r.egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
-            ETHERTYPE_IPV6,
+            r_out_etype,
             L2Payload::Ipv6(r_out_pkt),
         );
+        r_out_frame.mpls_labels = r_out_mpls;
         ret_decisions.push(format!(
             "Forwarded IPv6 {} reply via {} toward {}",
             spec.fw_proto.label(),
@@ -1496,7 +2177,7 @@ fn probe_ipv6_l4(
             in_if,
             r_src_mac,
             dst_mac,
-            ret_route.egress_vlan,
+            ret_in_vlan,
             rep_pkt,
             ret_decisions,
             vec![(r.egress_if.clone(), r_out_frame)],

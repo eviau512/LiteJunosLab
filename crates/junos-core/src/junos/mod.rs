@@ -9,5 +9,5 @@ pub use cli::{
 };
 pub use config_tree::{
     apply_junos_config, effective_active_config, forwarding_table_allows_ecmp_for_route,
-    ConfigNode, JunosConfigState, RollbackEntry,
+    forwarding_table_allows_ecmp_for_route_v6, ConfigNode, JunosConfigState, RollbackEntry,
 };

@@ -2323,7 +2323,11 @@ fn execute_operational(
     }
 }
 
-fn resolve_if_source_ip(dev: &Device, if_spec: &str, want_v6: bool) -> Result<std::net::IpAddr, String> {
+fn resolve_if_source_ip(
+    dev: &Device,
+    if_spec: &str,
+    want_v6: bool,
+) -> Result<Option<std::net::IpAddr>, String> {
     let base = if_spec.strip_suffix(".0").unwrap_or(if_spec);
     let iface = dev
         .interfaces
@@ -2331,18 +2335,28 @@ fn resolve_if_source_ip(dev: &Device, if_spec: &str, want_v6: bool) -> Result<st
         .or_else(|| dev.interfaces.get(base))
         .ok_or_else(|| format!("error: interface '{if_spec}' not found on {}", dev.name))?;
     if want_v6 {
-        iface
+        if let Some(ip) = iface
             .ipv6
             .iter()
             .find(|c| !c.addr.is_unicast_link_local())
             .or_else(|| iface.ipv6.first())
             .map(|c| std::net::IpAddr::V6(c.addr))
-            .ok_or_else(|| format!("error: interface '{if_spec}' has no IPv6 address"))
+        {
+            return Ok(Some(ip));
+        }
+        if crate::protocols::ospf::interface_has_ipv6_active(dev, &iface.name)
+            || crate::protocols::ospf::interface_has_ipv6_active(dev, if_spec)
+        {
+            // Unnumbered `family inet6` interface: allow engine to choose VRF/loopback global
+            // IPv6 or auto-derived EUI-64 link-local source address.
+            return Ok(None);
+        }
+        Err(format!("error: interface '{if_spec}' has no IPv6 address"))
     } else {
         iface
             .ipv4
             .first()
-            .map(|c| std::net::IpAddr::V4(c.addr))
+            .map(|c| Some(std::net::IpAddr::V4(c.addr)))
             .ok_or_else(|| format!("error: interface '{if_spec}' has no IPv4 address"))
     }
 }
@@ -2521,7 +2535,7 @@ fn execute_ping(
             Err(e) => return CliOutput::err(e),
         };
         if source_ip.is_none() {
-            source_ip = Some(resolved_if_ip);
+            source_ip = resolved_if_ip;
         }
     }
 
@@ -2857,7 +2871,7 @@ fn execute_traceroute(
             Err(e) => return CliOutput::err(e),
         };
         if source_ip.is_none() {
-            source_ip = Some(resolved_if_ip);
+            source_ip = resolved_if_ip;
         }
     }
 
@@ -2880,6 +2894,11 @@ fn execute_traceroute(
                 Some(std::net::IpAddr::V6(s)) => {
                     let owns = topo.devices.get(&dev_id).is_some_and(|d| {
                         d.l3_ipv6s_in_vrf(norm_vrf).iter().any(|(_, c)| c.addr == s)
+                            || d.interfaces.iter().any(|(ifn, iface)| {
+                                iface.routing_instance.as_deref() == norm_vrf
+                                    && crate::protocols::ospf::effective_link_local_ipv6(d, ifn)
+                                        == Some(s)
+                            })
                     });
                     if !owns {
                         return CliOutput::err(format!(
@@ -3019,7 +3038,9 @@ fn validate_service_probe_options(
         }
         Some(std::net::IpAddr::V6(sip)) => {
             let owns = dev.interfaces.values().any(|i| {
-                i.routing_instance.as_deref() == vrf && i.ipv6.iter().any(|c| c.addr == sip)
+                i.is_up()
+                    && i.routing_instance.as_deref() == vrf
+                    && i.ipv6.iter().any(|c| c.addr == sip)
             });
             if !owns {
                 return Err(format!(
@@ -3379,6 +3400,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
         "ipv6",
         "lldp",
         "ospf",
+        "ospf3",
         "security",
         "system",
     ];
@@ -3401,7 +3423,7 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
     let allowed = match resolved_clear {
         "arp" | "interfaces" | "ipv6" | "lldp" | "system" => true,
         "dot1x" | "ethernet-switching" => has_switching,
-        "bgp" | "dhcp" | "firewall" | "ospf" => is_l3,
+        "bgp" | "dhcp" | "firewall" | "ospf" | "ospf3" => is_l3,
         "security" => dev.kind == DeviceKind::Srx,
         _ => false,
     };
@@ -3662,6 +3684,123 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
             };
             recompute_control_plane(topo);
             CliOutput::ok(format!("Cleared OSPF neighbor {target}."))
+        }
+        "ospf3" => {
+            let Some(sub2) = tokens.get(2).map(|s| s.to_ascii_lowercase()) else {
+                return CliOutput::err("error: incomplete 'clear ospf3' command");
+            };
+            let resolved_ospf3 = match resolve_command_typed(
+                &sub2,
+                &[
+                    "database",
+                    "io-statistics",
+                    "neighbor",
+                    "overload",
+                    "statistics",
+                ],
+            ) {
+                Ok(v) => v,
+                Err(CommandResolveError::Ambiguous(e)) => return CliOutput::err(e),
+                Err(CommandResolveError::Unknown) => {
+                    return CliOutput::err(syntax_caret(tokens, 2, "unknown clear ospf3 target"));
+                }
+            };
+            if resolved_ospf3 != "neighbor" {
+                if tokens.len() > 3 {
+                    return CliOutput::err(syntax_caret(tokens, 3, "unexpected argument"));
+                }
+                recompute_control_plane(topo);
+                return CliOutput::ok(format!("Cleared OSPF3 {resolved_ospf3}."));
+            }
+            let target = match tokens.get(3).map(|s| s.as_str()) {
+                None => "all".to_string(),
+                Some(t) => {
+                    let low = t.to_ascii_lowercase();
+                    match resolve_command_typed(&low, &["all", "area", "instance", "interface"]) {
+                        Ok("all") => {
+                            if tokens.len() > 4 {
+                                return CliOutput::err(syntax_caret(
+                                    tokens,
+                                    4,
+                                    "unexpected argument",
+                                ));
+                            }
+                            "all".to_string()
+                        }
+                        Ok(kw) => {
+                            let Some(val) = tokens.get(4) else {
+                                return CliOutput::err(format!(
+                                    "error: missing argument after '{kw}'"
+                                ));
+                            };
+                            if tokens.len() > 5 {
+                                return CliOutput::err(syntax_caret(
+                                    tokens,
+                                    5,
+                                    "unexpected argument",
+                                ));
+                            }
+                            if kw == "interface"
+                                && !dev.interfaces.contains_key(val.as_str())
+                                && !dev.interfaces.contains_key(&format!("{val}.0"))
+                            {
+                                return CliOutput::err(syntax_caret(
+                                    tokens,
+                                    4,
+                                    "unknown OSPFv3 interface",
+                                ));
+                            }
+                            if kw == "area"
+                                && val.parse::<std::net::Ipv4Addr>().is_err()
+                                && val.parse::<u32>().is_err()
+                            {
+                                return CliOutput::err(syntax_caret(
+                                    tokens,
+                                    4,
+                                    "invalid OSPFv3 area ID",
+                                ));
+                            }
+                            if kw == "instance"
+                                && !val.eq_ignore_ascii_case("master")
+                                && !val.eq_ignore_ascii_case("default")
+                                && !dev.routing_instances.contains_key(val.as_str())
+                            {
+                                return CliOutput::err(format!(
+                                    "error: routing-instance '{val}' not found"
+                                ));
+                            }
+                            format!("{kw} {val}")
+                        }
+                        Err(CommandResolveError::Ambiguous(e)) => {
+                            return CliOutput::err(e);
+                        }
+                        Err(CommandResolveError::Unknown) => {
+                            if t.parse::<std::net::Ipv4Addr>().is_ok()
+                                || t.parse::<std::net::Ipv6Addr>().is_ok()
+                                || dev.interfaces.contains_key(t)
+                                || dev.interfaces.contains_key(&format!("{t}.0"))
+                            {
+                                if tokens.len() > 4 {
+                                    return CliOutput::err(syntax_caret(
+                                        tokens,
+                                        4,
+                                        "unexpected argument",
+                                    ));
+                                }
+                                t.to_string()
+                            } else {
+                                return CliOutput::err(syntax_caret(
+                                    tokens,
+                                    3,
+                                    "invalid OSPFv3 neighbor target",
+                                ));
+                            }
+                        }
+                    }
+                }
+            };
+            recompute_control_plane(topo);
+            CliOutput::ok(format!("Cleared OSPF3 neighbor {target}."))
         }
         "dot1x" => {
             if tokens

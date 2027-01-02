@@ -8,6 +8,7 @@ use crate::protocols::expanded_active;
 use crate::protocols::ospf::{
     discover_l2_peers_v4, ipv6_network_cidr, is_ipv6_link_local, static_routes_v6_in_vrf,
 };
+use crate::protocols::pir::{is_static_route_active_v4, is_static_route_active_v6};
 use crate::protocols::types::{
     DynamicRoute, DynamicRouteV6, InstanceType, MplsAction, MplsLfibEntry, RoutingProtocol,
     VrrpGroupState,
@@ -973,36 +974,52 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             {
                 continue;
             }
-            // Collect CE-facing connected subnets, static routes, AND PE-CE dynamic routes (OSPF/IS-IS/RIP/BGP)
-            // preserving AS_PATH / local_pref / med when originating from PE-CE VRF BGP!
-            let mut exported_nets: BTreeMap<Ipv4Cidr, (Vec<u32>, u32, u32)> = BTreeMap::new();
+            // Collect CE-facing connected subnets, active static routes, AND PE-CE dynamic routes
+            // (OSPF/IS-IS/RIP/BGP), selecting the winning route per prefix by `(preference, metric)`
+            // so floating static routes NEVER overwrite active dynamic route attributes!
+            let mut exported_nets: BTreeMap<Ipv4Cidr, (u32, u32, Vec<u32>, u32, u32)> =
+                BTreeMap::new();
+            let mut consider_v4 =
+                |pfx: Ipv4Cidr, pref: u32, metric: u32, as_path: Vec<u32>, lp: u32, med: u32| {
+                    let net = pfx.network_cidr();
+                    let replace = exported_nets
+                        .get(&net)
+                        .is_none_or(|(cp, cm, _, _, _)| (pref, metric) < (*cp, *cm));
+                    if replace {
+                        exported_nets.insert(net, (pref, metric, as_path, lp, med));
+                    }
+                };
             for ifn in &eg_ri.interfaces {
                 if let Some(iface) = eg_dev.interfaces.get(ifn) {
                     if iface.is_up() {
                         for c in &iface.ipv4 {
-                            exported_nets
-                                .entry(c.network_cidr())
-                                .or_insert_with(|| (Vec::new(), 100, 0));
+                            consider_v4(c.network_cidr(), 0, 0, Vec::new(), 100, 0);
                         }
                     }
                 }
             }
             for sr in &eg_ri.static_routes {
-                exported_nets
-                    .entry(sr.prefix)
-                    .or_insert_with(|| (Vec::new(), 100, 0));
+                if !is_static_route_active_v4(eg_dev, Some(eg_vrf_name), sr) {
+                    continue;
+                }
+                consider_v4(sr.prefix, sr.preference, 0, Vec::new(), 100, 0);
             }
             for dr in &eg_dev.dynamic_routes {
                 if dr.vrf.as_deref() == Some(eg_vrf_name.as_str())
                     && !matches!(dr.protocol, RoutingProtocol::L3Vpn | RoutingProtocol::Ldp)
                 {
-                    exported_nets
-                        .entry(dr.prefix)
-                        .or_insert_with(|| (dr.as_path.clone(), dr.local_pref, dr.med));
+                    consider_v4(
+                        dr.prefix,
+                        dr.preference,
+                        dr.metric,
+                        dr.as_path.clone(),
+                        dr.local_pref,
+                        dr.med,
+                    );
                 }
             }
 
-            for (prefix, (orig_as_path, orig_lp, orig_med)) in exported_nets {
+            for (prefix, (_, _, orig_as_path, orig_lp, orig_med)) in exported_nets {
                 let idx = svc_counter.entry(eg_pe).or_insert(0);
                 let svc_label = 500_000 + *idx;
                 *idx += 1;
@@ -1015,6 +1032,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                         action: MplsAction::PopVrf {
                             vrf_name: eg_vrf_name.clone(),
                             dst_prefix: prefix,
+                            v6_prefix: None,
                         },
                     },
                 );
@@ -1115,10 +1133,18 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
     }
 
     // 6VPE (RFC 4659): exchange VRF IPv6 routes between PEs with RD + matching vrf-target (RT)
+    // + `protocols mpls ipv6-tunneling` on BOTH ingress and egress PEs
     // + bidirectionally established MP-BGP (`family inet6-vpn unicast`) + IPv4 LDP LSP in `inet.3`.
-    let mut vpn_routes_v6: BTreeMap<DeviceId, Vec<DynamicRouteV6>> = BTreeMap::new();
+    // Multi-PE best-path selection per `(in_pe, in_vrf, prefix_v6)` chooses by
+    // `(local_pref desc, as_path.len asc, med asc, igp_cost asc, egress_pe_lo asc)`.
+    type BestVpnV6Key = (Reverse<u32>, usize, u32, u32, Ipv4Addr);
+    let mut best_vpn_v6: BTreeMap<(DeviceId, String, Ipv6Cidr), (BestVpnV6Key, DynamicRouteV6)> =
+        BTreeMap::new();
     for &eg_pe in &pe_ids {
         let eg_dev = &topo.devices[&eg_pe];
+        if !has_mpls_ipv6_tunneling(eg_dev) {
+            continue;
+        }
         let Some(eg_lo) = loopback_of(eg_dev) else {
             continue;
         };
@@ -1130,36 +1156,51 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
             {
                 continue;
             }
-            let mut exported_nets_v6: BTreeMap<Ipv6Cidr, (Vec<u32>, u32, u32)> = BTreeMap::new();
+            let mut exported_nets_v6: BTreeMap<Ipv6Cidr, (u32, u32, Vec<u32>, u32, u32)> =
+                BTreeMap::new();
+            let mut consider_v6 =
+                |pfx: Ipv6Cidr, pref: u32, metric: u32, as_path: Vec<u32>, lp: u32, med: u32| {
+                    let net = ipv6_network_cidr(pfx);
+                    let replace = exported_nets_v6
+                        .get(&net)
+                        .is_none_or(|(cp, cm, _, _, _)| (pref, metric) < (*cp, *cm));
+                    if replace {
+                        exported_nets_v6.insert(net, (pref, metric, as_path, lp, med));
+                    }
+                };
             for ifn in &eg_ri.interfaces {
                 if let Some(iface) = eg_dev.interfaces.get(ifn) {
                     if iface.is_up() {
                         for c in &iface.ipv6 {
                             if !is_ipv6_link_local(c.addr) {
-                                exported_nets_v6
-                                    .entry(ipv6_network_cidr(*c))
-                                    .or_insert_with(|| (Vec::new(), 100, 0));
+                                consider_v6(*c, 0, 0, Vec::new(), 100, 0);
                             }
                         }
                     }
                 }
             }
             for sr in static_routes_v6_in_vrf(eg_dev, Some(eg_vrf_name)) {
-                exported_nets_v6
-                    .entry(ipv6_network_cidr(sr.prefix))
-                    .or_insert_with(|| (Vec::new(), 100, 0));
+                if !is_static_route_active_v6(eg_dev, Some(eg_vrf_name), &sr) {
+                    continue;
+                }
+                consider_v6(sr.prefix, sr.preference, 0, Vec::new(), 100, 0);
             }
             for dr in &eg_dev.dynamic_routes_v6 {
                 if dr.vrf.as_deref() == Some(eg_vrf_name.as_str())
                     && !matches!(dr.protocol, RoutingProtocol::L3Vpn | RoutingProtocol::Ldp)
                 {
-                    exported_nets_v6
-                        .entry(ipv6_network_cidr(dr.prefix))
-                        .or_insert_with(|| (dr.as_path.clone(), dr.local_pref, dr.med));
+                    consider_v6(
+                        dr.prefix,
+                        dr.preference,
+                        dr.metric,
+                        dr.as_path.clone(),
+                        dr.local_pref,
+                        dr.med,
+                    );
                 }
             }
 
-            for (prefix_v6, (orig_as_path, orig_lp, orig_med)) in exported_nets_v6 {
+            for (prefix_v6, (_, _, orig_as_path, orig_lp, orig_med)) in exported_nets_v6 {
                 let idx = svc_counter.entry(eg_pe).or_insert(0);
                 let svc_label = 500_000 + *idx;
                 *idx += 1;
@@ -1178,6 +1219,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                                 addr: Ipv4Addr::UNSPECIFIED,
                                 prefix_len: 0,
                             },
+                            v6_prefix: Some(prefix_v6),
                         },
                     },
                 );
@@ -1187,13 +1229,16 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                         continue;
                     }
                     let in_dev = &topo.devices[&in_pe];
+                    if !has_mpls_ipv6_tunneling(in_dev) {
+                        continue;
+                    }
                     if !can_exchange_vpn_family(topo, eg_pe, in_pe, "inet6-vpn") {
                         continue;
                     }
                     if resolve_igp_for_fec(in_dev, eg_lo).is_none() {
                         continue;
                     }
-                    let Some((out_if, out_nh_v4, mut stack)) = ldp_routes
+                    let Some((out_if, out_nh_v4, mut stack, igp_cost)) = ldp_routes
                         .get(&in_pe)
                         .and_then(|rs| rs.iter().find(|r| r.prefix.addr == eg_lo))
                         .map(|r| {
@@ -1201,6 +1246,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                                 r.egress_if.clone(),
                                 r.next_hop_ip,
                                 r.mpls_push_labels.clone(),
+                                r.metric,
                             )
                         })
                     else {
@@ -1229,7 +1275,15 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                             if beaten_by_local_vrf_bgp {
                                 continue;
                             }
-                            vpn_routes_v6.entry(in_pe).or_default().push(DynamicRouteV6 {
+                            let rank: BestVpnV6Key = (
+                                Reverse(orig_lp),
+                                orig_as_path.len(),
+                                orig_med,
+                                igp_cost,
+                                eg_lo,
+                            );
+                            let key = (in_pe, in_vrf_name.clone(), prefix_v6);
+                            let cand = DynamicRouteV6 {
                                 protocol: RoutingProtocol::L3Vpn,
                                 prefix: prefix_v6,
                                 next_hop_ip: out_nh_v4.to_ipv6_mapped(),
@@ -1242,12 +1296,22 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                                 local_pref: orig_lp,
                                 med: orig_med,
                                 ecmp_next_hops: Vec::new(),
-                            });
+                            };
+                            if best_vpn_v6
+                                .get(&key)
+                                .is_none_or(|(cur_rank, _)| rank < *cur_rank)
+                            {
+                                best_vpn_v6.insert(key, (rank, cand));
+                            }
                         }
                     }
                 }
             }
         }
+    }
+    let mut vpn_routes_v6: BTreeMap<DeviceId, Vec<DynamicRouteV6>> = BTreeMap::new();
+    for ((in_pe, _, _), (_, dr6)) in best_vpn_v6 {
+        vpn_routes_v6.entry(in_pe).or_default().push(dr6);
     }
 
     for (did, lfib) in lfib_map {

@@ -7,10 +7,11 @@ use crate::model::{
     Device, DeviceId, Ipv4Cidr, Ipv6Cidr, RouteNextHop, StaticRoute, SwitchPortMode, Topology,
 };
 use crate::protocols::firewall_policy::{
-    evaluate_export_policy_v6_with_context, evaluate_export_policy_with_if, PolicyEvalDecision,
-    PolicyRouteContext,
+    evaluate_export_policy_v6_with_context, evaluate_export_policy_with_context,
+    PolicyEvalDecision, PolicyRouteContext,
 };
 use crate::protocols::mpls_vrf::interface_has_family;
+use crate::protocols::pir::{is_static_route_active_v4, is_static_route_active_v6};
 use crate::protocols::security::{
     allows_host_inbound_protocol_for_dev, allows_host_inbound_protocol_v6_for_dev,
 };
@@ -1485,7 +1486,14 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                     continue;
                 };
 
-                let mut candidates: Vec<(Ipv4Cidr, RoutingProtocol, Option<String>)> = Vec::new();
+                type OspfExportCandV4 = (
+                    Ipv4Cidr,
+                    RoutingProtocol,
+                    Option<String>,
+                    Vec<u32>,
+                    Vec<String>,
+                );
+                let mut candidates: Vec<OspfExportCandV4> = Vec::new();
                 let dest_statics: &[StaticRoute] = if let Some(vname) = dest_vrf.as_deref() {
                     dest_dev
                         .routing_instances
@@ -1496,12 +1504,23 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                     dest_dev.static_routes.as_slice()
                 };
                 for sr in dest_statics {
-                    let (RouteNextHop::Ip(_) | RouteNextHop::Discard | RouteNextHop::Reject) =
-                        sr.next_hop
+                    let (RouteNextHop::Ip(_)
+                    | RouteNextHop::Interface(_)
+                    | RouteNextHop::Discard
+                    | RouteNextHop::Reject) = sr.next_hop
                     else {
                         continue;
                     };
-                    candidates.push((sr.prefix, RoutingProtocol::Static, None));
+                    if !is_static_route_active_v4(dest_dev, dest_vrf.as_deref(), sr) {
+                        continue;
+                    }
+                    candidates.push((
+                        sr.prefix,
+                        RoutingProtocol::Static,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                    ));
                 }
                 for (ifn, iface) in &dest_dev.interfaces {
                     if !iface.is_up() || iface.routing_instance.as_deref() != dest_vrf.as_deref() {
@@ -1512,6 +1531,8 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                             cidr.network_cidr(),
                             RoutingProtocol::Direct,
                             Some(ifn.clone()),
+                            Vec::new(),
+                            Vec::new(),
                         ));
                     }
                 }
@@ -1526,12 +1547,30 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                         } else {
                             dr.protocol
                         };
-                        candidates.push((dr.prefix, policy_proto, Some(dr.egress_if.clone())));
+                        let comms = if matches!(
+                            dr.protocol,
+                            RoutingProtocol::Aggregate | RoutingProtocol::Generate
+                        ) {
+                            dest_dev
+                                .aggregate_communities
+                                .get(&(dest_vrf.clone(), dr.prefix.to_string()))
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        candidates.push((
+                            dr.prefix,
+                            policy_proto,
+                            Some(dr.egress_if.clone()),
+                            dr.as_path.clone(),
+                            comms,
+                        ));
                     }
                 }
 
                 let dest_pol_opts = effective_policy_options(dest_dev);
-                for (prefix, proto, src_if) in candidates {
+                for (prefix, proto, src_if, as_path, communities) in candidates {
                     if local_nets.contains(&prefix) {
                         continue;
                     }
@@ -1539,12 +1578,18 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                     let mut pol_metric: Option<u32> = None;
                     let mut external_type: Option<u8> = None;
                     for pol in &dest_cfg.export_policies {
-                        let ev = evaluate_export_policy_with_if(
+                        let ev = evaluate_export_policy_with_context(
                             &dest_pol_opts,
                             pol,
                             prefix,
-                            Some(proto),
-                            src_if.as_deref(),
+                            &PolicyRouteContext {
+                                source_proto: Some(proto),
+                                source_proto_name: None,
+                                source_if: src_if.as_deref(),
+                                source_instance: dest_vrf.as_deref(),
+                                as_path: &as_path,
+                                communities: &communities,
+                            },
                         );
                         match ev.decision {
                             PolicyEvalDecision::Accept => {
@@ -1926,7 +1971,14 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
 
         // Self-originated External (Type 5 / NSSA Type 7) LSAs when `root` is an ASBR
         if !root_cfg.export_policies.is_empty() && !is_pure_stub_router(root_cfg) {
-            let mut self_candidates: Vec<(Ipv4Cidr, RoutingProtocol, Option<String>)> = Vec::new();
+            type OspfSelfExportCandV4 = (
+                Ipv4Cidr,
+                RoutingProtocol,
+                Option<String>,
+                Vec<u32>,
+                Vec<String>,
+            );
+            let mut self_candidates: Vec<OspfSelfExportCandV4> = Vec::new();
             let self_statics: &[StaticRoute] = if let Some(vname) = root_vrf.as_deref() {
                 root_dev
                     .routing_instances
@@ -1937,12 +1989,23 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                 root_dev.static_routes.as_slice()
             };
             for sr in self_statics {
-                let (RouteNextHop::Ip(_) | RouteNextHop::Discard | RouteNextHop::Reject) =
-                    sr.next_hop
+                let (RouteNextHop::Ip(_)
+                | RouteNextHop::Interface(_)
+                | RouteNextHop::Discard
+                | RouteNextHop::Reject) = sr.next_hop
                 else {
                     continue;
                 };
-                self_candidates.push((sr.prefix, RoutingProtocol::Static, None));
+                if !is_static_route_active_v4(root_dev, root_vrf.as_deref(), sr) {
+                    continue;
+                }
+                self_candidates.push((
+                    sr.prefix,
+                    RoutingProtocol::Static,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                ));
             }
             for (ifn, iface) in &root_dev.interfaces {
                 if !iface.is_up() || iface.routing_instance.as_deref() != root_vrf.as_deref() {
@@ -1953,6 +2016,8 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                         cidr.network_cidr(),
                         RoutingProtocol::Direct,
                         Some(ifn.clone()),
+                        Vec::new(),
+                        Vec::new(),
                     ));
                 }
             }
@@ -1965,21 +2030,45 @@ fn solve_ospf(topo: &Topology) -> OspfSolved {
                     } else {
                         dr.protocol
                     };
-                    self_candidates.push((dr.prefix, policy_proto, Some(dr.egress_if.clone())));
+                    let comms = if matches!(
+                        dr.protocol,
+                        RoutingProtocol::Aggregate | RoutingProtocol::Generate
+                    ) {
+                        root_dev
+                            .aggregate_communities
+                            .get(&(root_vrf.clone(), dr.prefix.to_string()))
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    self_candidates.push((
+                        dr.prefix,
+                        policy_proto,
+                        Some(dr.egress_if.clone()),
+                        dr.as_path.clone(),
+                        comms,
+                    ));
                 }
             }
             let self_pol_opts = effective_policy_options(root_dev);
-            for (prefix, proto, src_if) in self_candidates {
+            for (prefix, proto, src_if, as_path, communities) in self_candidates {
                 let mut accepted = false;
                 let mut pol_metric: Option<u32> = None;
                 let mut external_type: Option<u8> = None;
                 for pol in &root_cfg.export_policies {
-                    let ev = evaluate_export_policy_with_if(
+                    let ev = evaluate_export_policy_with_context(
                         &self_pol_opts,
                         pol,
                         prefix,
-                        Some(proto),
-                        src_if.as_deref(),
+                        &PolicyRouteContext {
+                            source_proto: Some(proto),
+                            source_proto_name: None,
+                            source_if: src_if.as_deref(),
+                            source_instance: root_vrf.as_deref(),
+                            as_path: &as_path,
+                            communities: &communities,
+                        },
                     );
                     match ev.decision {
                         PolicyEvalDecision::Accept => {
@@ -2423,15 +2512,13 @@ pub(crate) fn effective_link_local_ipv6(dev: &Device, if_name: &str) -> Option<I
     Some(iface.mac.link_local_ipv6().addr)
 }
 
-/// Parses IPv6 static routes for `dev` in `vrf` (`None` -> global `dev.static_routes_v6`,
-/// `Some(ri)` -> `[edit routing-instances <ri> routing-options [rib <ri>.inet6.0] static route]`).
-pub(crate) fn static_routes_v6_in_vrf(dev: &Device, vrf: Option<&str>) -> Vec<StaticRouteV6> {
-    let Some(vrf_name) = vrf else {
-        return dev.static_routes_v6.clone();
-    };
-    let Some(active) = expanded_active(dev) else {
-        return Vec::new();
-    };
+/// Parses VRF IPv6 static routes from an expanded active `ConfigNode` for `vrf_name`,
+/// supporting `next-hop`, `qualified-next-hop` (with inherited preference & `resolve`),
+/// `next-table`, `discard`, and `reject`.
+pub(crate) fn parse_vrf_static_routes_v6_from_node(
+    active: &ConfigNode,
+    vrf_name: &str,
+) -> Vec<StaticRouteV6> {
     let mut out = Vec::new();
     let rib_name = format!("{vrf_name}.inet6.0");
     let paths: [Vec<String>; 2] = [
@@ -2463,6 +2550,7 @@ pub(crate) fn static_routes_v6_in_vrf(dev: &Device, vrf: Option<&str>) -> Vec<St
             let Ok(prefix) = pfx_str.parse::<Ipv6Cidr>() else {
                 continue;
             };
+            let net_pfx = ipv6_network_cidr(prefix);
             let pref = rnode
                 .children
                 .get("preference")
@@ -2473,7 +2561,7 @@ pub(crate) fn static_routes_v6_in_vrf(dev: &Device, vrf: Option<&str>) -> Vec<St
             let route_resolve = rnode.children.get("resolve").is_some_and(|n| n.active);
             if rnode.children.get("discard").is_some_and(|n| n.active) {
                 out.push(StaticRouteV6 {
-                    prefix: ipv6_network_cidr(prefix),
+                    prefix: net_pfx,
                     next_hop: RouteNextHopV6::Discard,
                     preference: pref,
                     resolve: false,
@@ -2481,11 +2569,21 @@ pub(crate) fn static_routes_v6_in_vrf(dev: &Device, vrf: Option<&str>) -> Vec<St
             }
             if rnode.children.get("reject").is_some_and(|n| n.active) {
                 out.push(StaticRouteV6 {
-                    prefix: ipv6_network_cidr(prefix),
+                    prefix: net_pfx,
                     next_hop: RouteNextHopV6::Reject,
                     preference: pref,
                     resolve: false,
                 });
+            }
+            if let Some(nt_node) = rnode.children.get("next-table").filter(|n| n.active) {
+                if let Some(tname) = first_active_key(nt_node) {
+                    out.push(StaticRouteV6 {
+                        prefix: net_pfx,
+                        next_hop: RouteNextHopV6::NextTable(tname.clone()),
+                        preference: pref,
+                        resolve: false,
+                    });
+                }
             }
             if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
                 for (nh_str, c) in nh_node.ordered_children() {
@@ -2496,7 +2594,7 @@ pub(crate) fn static_routes_v6_in_vrf(dev: &Device, vrf: Option<&str>) -> Vec<St
                         let nh_resolve =
                             route_resolve || c.children.get("resolve").is_some_and(|n| n.active);
                         out.push(StaticRouteV6 {
-                            prefix: ipv6_network_cidr(prefix),
+                            prefix: net_pfx,
                             next_hop: RouteNextHopV6::Ip(ip),
                             preference: pref,
                             resolve: nh_resolve,
@@ -2504,9 +2602,49 @@ pub(crate) fn static_routes_v6_in_vrf(dev: &Device, vrf: Option<&str>) -> Vec<St
                     }
                 }
             }
+            if let Some(qnh_node) = rnode
+                .children
+                .get("qualified-next-hop")
+                .filter(|n| n.active)
+            {
+                for (nh_str, qnode) in qnh_node.ordered_children() {
+                    if !qnode.active {
+                        continue;
+                    }
+                    if let Ok(ip) = nh_str.parse::<Ipv6Addr>() {
+                        let qpref = qnode
+                            .children
+                            .get("preference")
+                            .filter(|n| n.active)
+                            .and_then(first_active_key)
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(pref);
+                        let qresolve = route_resolve
+                            || qnode.children.get("resolve").is_some_and(|n| n.active);
+                        out.push(StaticRouteV6 {
+                            prefix: net_pfx,
+                            next_hop: RouteNextHopV6::Ip(ip),
+                            preference: qpref,
+                            resolve: qresolve,
+                        });
+                    }
+                }
+            }
         }
     }
     out
+}
+
+/// Parses IPv6 static routes for `dev` in `vrf` (`None` -> global `dev.static_routes_v6`,
+/// `Some(ri)` -> `[edit routing-instances <ri> routing-options [rib <ri>.inet6.0] static route]`).
+pub(crate) fn static_routes_v6_in_vrf(dev: &Device, vrf: Option<&str>) -> Vec<StaticRouteV6> {
+    let Some(vrf_name) = vrf else {
+        return dev.static_routes_v6.clone();
+    };
+    let Some(active) = expanded_active(dev) else {
+        return Vec::new();
+    };
+    parse_vrf_static_routes_v6_from_node(&active, vrf_name)
 }
 
 /// Discovers IPv6 L3 peers reachable across a point-to-point link OR across up L2 switches,
@@ -2716,6 +2854,40 @@ struct Ospf3DeviceCfg {
     router_id: Ipv4Addr,
     areas: BTreeMap<String, Ospf3AreaCfg>,
     export_policies: Vec<String>,
+    preference: u32,
+    external_preference: u32,
+}
+
+fn parse_ospf_bandwidth_bps(raw: &str) -> Option<u64> {
+    let low = raw.trim().to_ascii_lowercase();
+    if let Some(num) = low.strip_suffix('g') {
+        num.parse::<u64>()
+            .ok()
+            .map(|v| v.saturating_mul(1_000_000_000))
+    } else if let Some(num) = low.strip_suffix('m') {
+        num.parse::<u64>().ok().map(|v| v.saturating_mul(1_000_000))
+    } else if let Some(num) = low.strip_suffix('k') {
+        num.parse::<u64>().ok().map(|v| v.saturating_mul(1_000))
+    } else {
+        low.parse::<u64>().ok()
+    }
+}
+
+fn ospf_default_if_cost(if_name: &str, ref_bw_bps: u64) -> u32 {
+    if is_loopback_if(if_name) {
+        return 0;
+    }
+    let if_bw_bps: u64 = if if_name.starts_with("et-") {
+        100_000_000_000
+    } else if if_name.starts_with("xe-") {
+        10_000_000_000
+    } else if if_name.starts_with("fe-") {
+        100_000_000
+    } else {
+        // ge-*, ae*, irb.*, st0.*, etc. default to 1 Gbps
+        1_000_000_000
+    };
+    (ref_bw_bps / if_bw_bps).clamp(1, u32::MAX as u64) as u32
 }
 
 fn ipv6_prefix_lsa_id(net: Ipv6Cidr) -> Ipv4Addr {
@@ -2796,6 +2968,27 @@ fn parse_ospf3_cfg(dev: &Device, vrf: Option<&str>) -> Option<Ospf3DeviceCfg> {
             }
         }
     }
+    let ref_bw_bps = ospf3_node
+        .children
+        .get("reference-bandwidth")
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+        .and_then(|s| parse_ospf_bandwidth_bps(s))
+        .unwrap_or(100_000_000);
+    let preference = ospf3_node
+        .children
+        .get("preference")
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(10);
+    let external_preference = ospf3_node
+        .children
+        .get("external-preference")
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(150);
 
     let mut areas: BTreeMap<String, Ospf3AreaCfg> = BTreeMap::new();
     if let Some(area_root) = ospf3_node.children.get("area").filter(|n| n.active) {
@@ -2941,7 +3134,7 @@ fn parse_ospf3_cfg(dev: &Device, vrf: Option<&str>) -> Option<Ospf3DeviceCfg> {
                 .iter()
                 .map(
                     |(phys, (passive, cost_opt, hello, dead, mtu_ignore, priority, is_p2p))| {
-                        let default_cost = if is_loopback_if(phys) { 0 } else { 1 };
+                        let default_cost = ospf_default_if_cost(phys, ref_bw_bps);
                         Ospf3IfaceCfg {
                             if_name: phys.clone(),
                             passive: *passive,
@@ -2975,7 +3168,7 @@ fn parse_ospf3_cfg(dev: &Device, vrf: Option<&str>) -> Option<Ospf3DeviceCfg> {
                     }
                     let phys = crate::protocols::security::normalize_protocol_if_name(ifn);
                     if !disabled_ifs.contains(&phys) && seen.insert(phys.clone()) {
-                        let default_cost = if is_loopback_if(&phys) { 0 } else { 1 };
+                        let default_cost = ospf_default_if_cost(&phys, ref_bw_bps);
                         let p2p = all_p2p || phys.starts_with("st0");
                         ifs.push(Ospf3IfaceCfg {
                             if_name: phys,
@@ -3030,6 +3223,8 @@ fn parse_ospf3_cfg(dev: &Device, vrf: Option<&str>) -> Option<Ospf3DeviceCfg> {
         router_id,
         areas,
         export_policies,
+        preference,
+        external_preference,
     })
 }
 
@@ -3733,7 +3928,7 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                                         Ospf3RouteInsert {
                                             net: default_pfx,
                                             rank: OspfRouteRank::InterArea,
-                                            preference: 10,
+                                            preference: root_cfg.preference,
                                             metric: abr_cost
                                                 .saturating_add(abr_area_cfg.default_metric),
                                             tiebreak_cost: 0,
@@ -3758,7 +3953,7 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                                             Ospf3RouteInsert {
                                                 net: default_pfx,
                                                 rank: OspfRouteRank::InterArea,
-                                                preference: 10,
+                                                preference: root_cfg.preference,
                                                 metric: abr_cost
                                                     .saturating_add(abr_area_cfg.default_metric),
                                                 tiebreak_cost: 0,
@@ -3781,7 +3976,7 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                                             Ospf3RouteInsert {
                                                 net: default_pfx,
                                                 rank: OspfRouteRank::ExternalE2,
-                                                preference: 150,
+                                                preference: root_cfg.external_preference,
                                                 metric: abr_area_cfg.default_metric,
                                                 tiebreak_cost: *abr_cost,
                                                 vrf: root_vrf.as_deref(),
@@ -3929,7 +4124,7 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                             Ospf3RouteInsert {
                                 net,
                                 rank,
-                                preference: 10,
+                                preference: root_cfg.preference,
                                 metric,
                                 tiebreak_cost: 0,
                                 vrf: root_vrf.as_deref(),
@@ -3983,7 +4178,14 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                     continue;
                 };
 
-                let mut candidates: Vec<(Ipv6Cidr, RoutingProtocol, Option<String>)> = Vec::new();
+                type Ospf3ExportCandV6 = (
+                    Ipv6Cidr,
+                    RoutingProtocol,
+                    Option<String>,
+                    Vec<u32>,
+                    Vec<String>,
+                );
+                let mut candidates: Vec<Ospf3ExportCandV6> = Vec::new();
                 for sr in static_routes_v6_in_vrf(dest_dev, dest_vrf.as_deref()) {
                     let (RouteNextHopV6::Ip(_)
                     | RouteNextHopV6::Discard
@@ -3991,7 +4193,16 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                     else {
                         continue;
                     };
-                    candidates.push((ipv6_network_cidr(sr.prefix), RoutingProtocol::Static, None));
+                    if !is_static_route_active_v6(dest_dev, dest_vrf.as_deref(), &sr) {
+                        continue;
+                    }
+                    candidates.push((
+                        ipv6_network_cidr(sr.prefix),
+                        RoutingProtocol::Static,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                    ));
                 }
                 for (ifn, iface) in &dest_dev.interfaces {
                     if !iface.is_up() || iface.routing_instance.as_deref() != dest_vrf.as_deref() {
@@ -4003,6 +4214,8 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                                 ipv6_network_cidr(*cidr),
                                 RoutingProtocol::Direct,
                                 Some(ifn.clone()),
+                                Vec::new(),
+                                Vec::new(),
                             ));
                         }
                     }
@@ -4016,16 +4229,30 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                         } else {
                             dr.protocol
                         };
+                        let comms = if matches!(
+                            dr.protocol,
+                            RoutingProtocol::Aggregate | RoutingProtocol::Generate
+                        ) {
+                            dest_dev
+                                .aggregate_communities
+                                .get(&(dest_vrf.clone(), dr.prefix.to_string()))
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         candidates.push((
                             ipv6_network_cidr(dr.prefix),
                             policy_proto,
                             Some(dr.egress_if.clone()),
+                            dr.as_path.clone(),
+                            comms,
                         ));
                     }
                 }
 
                 let dest_pol_opts = effective_policy_options(dest_dev);
-                for (prefix, proto, src_if) in candidates {
+                for (prefix, proto, src_if, as_path, communities) in candidates {
                     if local_nets.contains(&prefix) {
                         continue;
                     }
@@ -4042,8 +4269,8 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                                 source_proto_name: None,
                                 source_if: src_if.as_deref(),
                                 source_instance: dest_vrf.as_deref(),
-                                as_path: &[],
-                                communities: &[],
+                                as_path: &as_path,
+                                communities: &communities,
                             },
                         );
                         match ev.decision {
@@ -4129,6 +4356,29 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                             let translator_rid = translator_abr
                                 .map(|abr| cfgs[abr].router_id)
                                 .unwrap_or(dest_cfg.router_id);
+                            let translator_in_same_area = translator_abr.is_some_and(|abr| {
+                                root_cfg
+                                    .areas
+                                    .keys()
+                                    .any(|a| cfgs[abr].areas.contains_key(a))
+                            });
+                            if !translator_in_same_area {
+                                if let Some(lsa_area) = root_cfg.areas.keys().next() {
+                                    let adv_rtr = area_abr_rid
+                                        .get(lsa_area)
+                                        .copied()
+                                        .unwrap_or(translator_rid);
+                                    push_lsa(OspfLsaEntry {
+                                        area: Some(lsa_area.clone()),
+                                        lsa_type: OspfLsaType::AsbrSummary,
+                                        lsa_id: translator_rid,
+                                        advertising_router: adv_rtr,
+                                        metric: total_cost,
+                                        prefix_len: None,
+                                        external_type: None,
+                                    });
+                                }
+                            }
                             push_lsa(OspfLsaEntry {
                                 area: None,
                                 lsa_type: OspfLsaType::External,
@@ -4176,7 +4426,7 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                                 Ospf3RouteInsert {
                                     net: prefix,
                                     rank: OspfRouteRank::ExternalE1,
-                                    preference: 150,
+                                    preference: root_cfg.external_preference,
                                     metric: total_cost.saturating_add(ext_seed),
                                     tiebreak_cost: 0,
                                     vrf: root_vrf.as_deref(),
@@ -4189,7 +4439,7 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                                 Ospf3RouteInsert {
                                     net: prefix,
                                     rank: OspfRouteRank::ExternalE2,
-                                    preference: 150,
+                                    preference: root_cfg.external_preference,
                                     metric: ext_seed,
                                     tiebreak_cost: total_cost,
                                     vrf: root_vrf.as_deref(),
@@ -4234,7 +4484,7 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                         Ospf3RouteInsert {
                             net: range_pfx,
                             rank: OspfRouteRank::InterArea,
-                            preference: 10,
+                            preference: root_cfg.preference,
                             metric: summary_cost,
                             tiebreak_cost: 0,
                             vrf: root_vrf.as_deref(),
@@ -4284,6 +4534,273 @@ fn solve_ospf3(topo: &Topology) -> Ospf3Solved {
                         }
                     }
                     OspfAreaType::Normal => {}
+                }
+            }
+
+            // Inter-area Summary LSAs honoring `area-range` summarization & `restrict`
+            for (src_area, src_acfg) in &root_cfg.areas {
+                let mut src_prefixes: BTreeMap<Ipv6Cidr, u32> = BTreeMap::new();
+                for ic in &src_acfg.interfaces {
+                    if let Some(iface) = root_dev.interfaces.get(&ic.if_name) {
+                        if !iface.is_up()
+                            || iface.routing_instance.as_deref() != root_vrf.as_deref()
+                        {
+                            continue;
+                        }
+                        for cidr in &iface.ipv6 {
+                            if !is_ipv6_link_local(cidr.addr) {
+                                let net = ipv6_network_cidr(*cidr);
+                                let entry = src_prefixes.entry(net).or_insert(ic.cost);
+                                *entry = (*entry).min(ic.cost);
+                            }
+                        }
+                    }
+                }
+                for (dest_node, states) in &by_dest {
+                    let (dest_id, dest_vrf) = dest_node;
+                    let dest_dev = &topo.devices[dest_id];
+                    let dest_cfg = &cfgs[dest_node];
+                    let Some(intra_cost) = states
+                        .iter()
+                        .filter(|(p, _, _)| matches!(p, OspfPathPhase::IntraArea(a) if a == src_area))
+                        .map(|(_, c, _)| *c)
+                        .min()
+                    else {
+                        continue;
+                    };
+                    if let Some(dacfg) = dest_cfg.areas.get(src_area) {
+                        for ic in &dacfg.interfaces {
+                            if let Some(iface) = dest_dev.interfaces.get(&ic.if_name) {
+                                if !iface.is_up()
+                                    || iface.routing_instance.as_deref() != dest_vrf.as_deref()
+                                {
+                                    continue;
+                                }
+                                let total = intra_cost.saturating_add(ic.cost);
+                                for cidr in &iface.ipv6 {
+                                    if !is_ipv6_link_local(cidr.addr) {
+                                        let net = ipv6_network_cidr(*cidr);
+                                        let entry = src_prefixes.entry(net).or_insert(total);
+                                        *entry = (*entry).min(total);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut unsummarized: Vec<(Ipv6Cidr, u32)> = Vec::new();
+                let mut active_ranges: BTreeMap<Ipv6Cidr, (bool, Option<u32>, u32)> =
+                    BTreeMap::new();
+                for (net, cost) in src_prefixes {
+                    let matching_ranges: Vec<&Ospf3AreaRange> = src_acfg
+                        .ranges
+                        .iter()
+                        .filter(|ar| {
+                            ar.prefix.contains(net.addr) && net.prefix_len >= ar.prefix.prefix_len
+                        })
+                        .collect();
+                    if matching_ranges.is_empty() {
+                        unsummarized.push((net, cost));
+                    } else {
+                        for ar in matching_ranges {
+                            let entry = active_ranges
+                                .entry(ar.prefix)
+                                .or_insert((ar.restrict, ar.override_metric, 0));
+                            entry.2 = entry.2.max(cost);
+                        }
+                    }
+                }
+
+                for (dst_area, dst_acfg) in &root_cfg.areas {
+                    if src_area == dst_area || dst_acfg.no_summaries {
+                        continue;
+                    }
+                    for &(net, cost) in &unsummarized {
+                        push_lsa(OspfLsaEntry {
+                            area: Some(dst_area.clone()),
+                            lsa_type: OspfLsaType::Summary,
+                            lsa_id: ipv6_prefix_lsa_id(net),
+                            advertising_router: root_cfg.router_id,
+                            metric: cost,
+                            prefix_len: Some(net.prefix_len),
+                            external_type: None,
+                        });
+                    }
+                    for (&range_pfx, &(restrict, override_metric, max_cost)) in &active_ranges {
+                        if restrict {
+                            continue;
+                        }
+                        push_lsa(OspfLsaEntry {
+                            area: Some(dst_area.clone()),
+                            lsa_type: OspfLsaType::Summary,
+                            lsa_id: ipv6_prefix_lsa_id(range_pfx),
+                            advertising_router: root_cfg.router_id,
+                            metric: override_metric.unwrap_or(max_cost),
+                            prefix_len: Some(range_pfx.prefix_len),
+                            external_type: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Self-originated External (Type 5 / NSSA Type 7) LSAs when `root` is an ASBR
+        if !root_cfg.export_policies.is_empty() && !is_pure_stub_router_v3(root_cfg) {
+            type Ospf3SelfExportCandV6 = (
+                Ipv6Cidr,
+                RoutingProtocol,
+                Option<String>,
+                Vec<u32>,
+                Vec<String>,
+            );
+            let mut self_candidates: Vec<Ospf3SelfExportCandV6> = Vec::new();
+            for sr in static_routes_v6_in_vrf(root_dev, root_vrf.as_deref()) {
+                let (RouteNextHopV6::Ip(_)
+                | RouteNextHopV6::Discard
+                | RouteNextHopV6::Reject) = sr.next_hop
+                else {
+                    continue;
+                };
+                if !is_static_route_active_v6(root_dev, root_vrf.as_deref(), &sr) {
+                    continue;
+                }
+                self_candidates.push((
+                    ipv6_network_cidr(sr.prefix),
+                    RoutingProtocol::Static,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                ));
+            }
+            for (ifn, iface) in &root_dev.interfaces {
+                if !iface.is_up() || iface.routing_instance.as_deref() != root_vrf.as_deref() {
+                    continue;
+                }
+                for cidr in &iface.ipv6 {
+                    if !is_ipv6_link_local(cidr.addr) {
+                        self_candidates.push((
+                            ipv6_network_cidr(*cidr),
+                            RoutingProtocol::Direct,
+                            Some(ifn.clone()),
+                            Vec::new(),
+                            Vec::new(),
+                        ));
+                    }
+                }
+            }
+            for dr in &root_dev.dynamic_routes_v6 {
+                if dr.vrf.as_deref() == root_vrf.as_deref()
+                    && !matches!(dr.protocol, RoutingProtocol::Ospf | RoutingProtocol::Ldp)
+                {
+                    let policy_proto = if dr.protocol == RoutingProtocol::L3Vpn {
+                        RoutingProtocol::Bgp
+                    } else {
+                        dr.protocol
+                    };
+                    let comms = if matches!(
+                        dr.protocol,
+                        RoutingProtocol::Aggregate | RoutingProtocol::Generate
+                    ) {
+                        root_dev
+                            .aggregate_communities
+                            .get(&(root_vrf.clone(), dr.prefix.to_string()))
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    self_candidates.push((
+                        ipv6_network_cidr(dr.prefix),
+                        policy_proto,
+                        Some(dr.egress_if.clone()),
+                        dr.as_path.clone(),
+                        comms,
+                    ));
+                }
+            }
+            let self_pol_opts = effective_policy_options(root_dev);
+            for (prefix, proto, src_if, as_path, communities) in self_candidates {
+                let mut accepted = false;
+                let mut pol_metric: Option<u32> = None;
+                let mut external_type: Option<u8> = None;
+                for pol in &root_cfg.export_policies {
+                    let ev = evaluate_export_policy_v6_with_context(
+                        &self_pol_opts,
+                        pol,
+                        prefix,
+                        &PolicyRouteContext {
+                            source_proto: Some(proto),
+                            source_proto_name: None,
+                            source_if: src_if.as_deref(),
+                            source_instance: root_vrf.as_deref(),
+                            as_path: &as_path,
+                            communities: &communities,
+                        },
+                    );
+                    match ev.decision {
+                        PolicyEvalDecision::Accept => {
+                            if ev.metric.is_some() {
+                                pol_metric = ev.metric;
+                            }
+                            if ev.external_type.is_some() {
+                                external_type = ev.external_type;
+                            }
+                            accepted = true;
+                            break;
+                        }
+                        PolicyEvalDecision::Reject => {
+                            accepted = false;
+                            break;
+                        }
+                        PolicyEvalDecision::NextPolicy => {
+                            if ev.metric.is_some() {
+                                pol_metric = ev.metric;
+                            }
+                            if ev.external_type.is_some() {
+                                external_type = ev.external_type;
+                            }
+                        }
+                    }
+                }
+                if accepted {
+                    let ext_seed = pol_metric.unwrap_or(0);
+                    let ext_kind = if external_type == Some(1) { 1 } else { 2 };
+                    let lsa_id = ipv6_prefix_lsa_id(prefix);
+                    if let Some((ref nssa_area, OspfAreaType::Nssa)) = root_special_area {
+                        push_lsa(OspfLsaEntry {
+                            area: Some(nssa_area.clone()),
+                            lsa_type: OspfLsaType::NssaExternal,
+                            lsa_id,
+                            advertising_router: root_cfg.router_id,
+                            metric: ext_seed,
+                            prefix_len: Some(prefix.prefix_len),
+                            external_type: Some(ext_kind),
+                        });
+                    } else if !is_pure_stub_router_v3(root_cfg) {
+                        for (aname, acfg) in &root_cfg.areas {
+                            if acfg.area_type == OspfAreaType::Nssa {
+                                push_lsa(OspfLsaEntry {
+                                    area: Some(aname.clone()),
+                                    lsa_type: OspfLsaType::NssaExternal,
+                                    lsa_id,
+                                    advertising_router: root_cfg.router_id,
+                                    metric: ext_seed,
+                                    prefix_len: Some(prefix.prefix_len),
+                                    external_type: Some(ext_kind),
+                                });
+                            }
+                        }
+                        push_lsa(OspfLsaEntry {
+                            area: None,
+                            lsa_type: OspfLsaType::External,
+                            lsa_id,
+                            advertising_router: root_cfg.router_id,
+                            metric: ext_seed,
+                            prefix_len: Some(prefix.prefix_len),
+                            external_type: Some(ext_kind),
+                        });
+                    }
                 }
             }
         }

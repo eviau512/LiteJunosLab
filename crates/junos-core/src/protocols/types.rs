@@ -700,6 +700,8 @@ pub enum MplsAction {
     PopVrf {
         vrf_name: String,
         dst_prefix: Ipv4Cidr,
+        #[serde(default)]
+        v6_prefix: Option<Ipv6Cidr>,
     },
 }
 

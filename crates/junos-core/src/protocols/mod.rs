@@ -187,13 +187,17 @@ fn snapshot_control_plane(topo: &Topology) -> Vec<DeviceControlFingerprint> {
                     MplsAction::PopVrf {
                         vrf_name,
                         dst_prefix,
+                        v6_prefix,
                     } => LfibFingerprint {
                         in_label: e.in_label,
                         prefix: e.prefix,
                         action_tag: 3,
                         out_label: dst_prefix.prefix_len as u32,
                         nh: dst_prefix.addr,
-                        text: vrf_name.clone(),
+                        text: match v6_prefix {
+                            Some(v6) => format!("{vrf_name}|{v6}"),
+                            None => vrf_name.clone(),
+                        },
                     },
                 })
                 .collect();

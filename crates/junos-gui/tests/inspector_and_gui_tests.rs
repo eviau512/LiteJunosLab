@@ -8,10 +8,10 @@ use junos_core::engine::PingOptionsV6;
 use junos_core::labs::{all_labs, build_lab, verify_lab};
 use junos_core::{
     execute_cli_line, recompute_control_plane, CliSession, DeviceId, DeviceKind, DhcpOp,
-    DhcpPacket, DnsOp, DnsPacket, DynamicRouteV6, EmbeddedFlowV4, EmbeddedFlowV6, EspHeader,
-    EthernetFrame, HostState, IcmpPacket, InFlightPacket, Ipv4Cidr, Ipv4Packet, Ipv6Cidr,
-    Ipv6Packet, L2Payload, L3Payload, MacAddr, MplsAction, MplsLfibEntry, PacketTraceRecord,
-    RoutingProtocol, ServiceProto, SimEngine, SimMode, SwitchOsMode, Topology,
+    DhcpPacket, DnsOp, DnsPacket, EmbeddedFlowV4, EmbeddedFlowV6, EspHeader, EthernetFrame,
+    HostState, IcmpPacket, InFlightPacket, Ipv4Cidr, Ipv4Packet, Ipv6Cidr, Ipv6Packet, L2Payload,
+    L3Payload, MacAddr, PacketTraceRecord, ServiceProto, SimEngine, SimMode, SwitchOsMode,
+    Topology,
 };
 use junos_gui::app_state::{sim_auto_step_interval, LabApp, PendingDiscardAction};
 use junos_gui::canvas::{
@@ -3140,145 +3140,169 @@ fn verify_ipv6_l4_checksum_bytes(src_ip: &[u8], dst_ip: &[u8], next_hdr: u8, l4:
 fn e2e_ipv6_over_mpls_6pe_6vpe_inspector_osi_and_pcap_wire_verification() {
     let mut all_traces: Vec<PacketTraceRecord> = Vec::new();
 
-    // 1. Real SimEngine 6PE (Push [100, 2] -> P1 PHP [2] -> PE2 Pop Explicit Null Label 2)
+    // 1. Genuine CLI-driven 6PE (`CE1 -- PE1 -- P1 -- P2 -- PE2 -- CE2`) over pure-IPv4 LDP core:
+    //    PE1 Push [L_ldp, 2] -> P1 Swap -> P2 PHP [2] -> PE2 Pop Explicit Null (Label=2) -> CE2.
+    //    ZERO manual `dynamic_routes_v6` or `mpls_lfib` injection!
     {
         let mut topo = Topology::new();
         let ce1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
         let pe1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
         let p1 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
-        let pe2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
-        let ce2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
-        topo.connect(ce1, "ge-0/0/0", pe1, "ge-0/0/0").unwrap();
-        topo.connect(pe1, "ge-0/0/1", p1, "ge-0/0/0").unwrap();
-        topo.connect(p1, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
+        let p2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
+        let ce2 = topo.add_device(DeviceKind::Router, [750.0, 0.0]);
+        topo.connect(ce1, "ge-0/0/0", pe1, "ge-0/0/1").unwrap();
+        topo.connect(pe1, "ge-0/0/0", p1, "ge-0/0/0").unwrap();
+        topo.connect(p1, "ge-0/0/1", p2, "ge-0/0/0").unwrap();
+        topo.connect(p2, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
         topo.connect(pe2, "ge-0/0/1", ce2, "ge-0/0/0").unwrap();
 
         configure_junos_cli(
             &mut topo,
-            ce1,
-            &[
-                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::2/64",
-                "set routing-options rib inet6.0 static route 2001:db8:2::/64 next-hop 2001:db8:1::1",
-            ],
-        );
-        configure_junos_cli(
-            &mut topo,
-            pe1,
-            &[
-                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
-                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.12.1/30",
-                "set interfaces ge-0/0/1 unit 0 family mpls",
-            ],
-        );
-        configure_junos_cli(
-            &mut topo,
             p1,
             &[
+                "set system host-name P1",
+                "set routing-options router-id 2.2.2.2",
+                "set interfaces lo0 unit 0 family inet address 2.2.2.2/32",
                 "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
                 "set interfaces ge-0/0/0 unit 0 family mpls",
                 "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.1/30",
                 "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set protocols ospf area 0.0.0.0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
             ],
         );
         configure_junos_cli(
             &mut topo,
-            pe2,
+            p2,
             &[
+                "set system host-name P2",
+                "set routing-options router-id 3.3.3.3",
+                "set interfaces lo0 unit 0 family inet address 3.3.3.3/32",
                 "set interfaces ge-0/0/0 unit 0 family inet address 10.0.23.2/30",
                 "set interfaces ge-0/0/0 unit 0 family mpls",
-                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.34.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set protocols ospf area 0.0.0.0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            ce1,
+            &[
+                "set system host-name CE1",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::2/64",
+                "set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:1::1",
             ],
         );
         configure_junos_cli(
             &mut topo,
             ce2,
             &[
+                "set system host-name CE2",
                 "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:2::2/64",
-                "set routing-options rib inet6.0 static route 2001:db8:1::/64 next-hop 2001:db8:2::1",
+                "set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:2::1",
             ],
         );
+        configure_junos_cli(
+            &mut topo,
+            pe1,
+            &[
+                "set system host-name PE1",
+                "set routing-options router-id 1.1.1.1",
+                "set routing-options autonomous-system 65000",
+                "set interfaces lo0 unit 0 family inet address 1.1.1.1/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+                "set protocols mpls interface ge-0/0/0.0",
+                "set protocols mpls ipv6-tunneling",
+                "set protocols ldp interface ge-0/0/0.0",
+                "set policy-options policy-statement EXP6 term T1 from protocol direct",
+                "set policy-options policy-statement EXP6 term T1 then accept",
+                "set protocols bgp group CORE type internal",
+                "set protocols bgp group CORE local-address 1.1.1.1",
+                "set protocols bgp group CORE family inet6 labeled-unicast explicit-null",
+                "set protocols bgp group CORE export EXP6",
+                "set protocols bgp group CORE neighbor 4.4.4.4",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            pe2,
+            &[
+                "set system host-name PE2",
+                "set routing-options router-id 4.4.4.4",
+                "set routing-options autonomous-system 65000",
+                "set interfaces lo0 unit 0 family inet address 4.4.4.4/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.34.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+                "set protocols mpls interface ge-0/0/0.0",
+                "set protocols mpls ipv6-tunneling",
+                "set protocols ldp interface ge-0/0/0.0",
+                "set policy-options policy-statement EXP6 term T1 from protocol direct",
+                "set policy-options policy-statement EXP6 term T1 then accept",
+                "set protocols bgp group CORE type internal",
+                "set protocols bgp group CORE local-address 4.4.4.4",
+                "set protocols bgp group CORE family inet6 labeled-unicast explicit-null",
+                "set protocols bgp group CORE export EXP6",
+                "set protocols bgp group CORE neighbor 1.1.1.1",
+            ],
+        );
+        recompute_control_plane(&mut topo);
 
-        topo.devices.get_mut(&pe1).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
-            protocol: RoutingProtocol::Bgp,
-            prefix: "2001:db8:2::/64".parse::<Ipv6Cidr>().unwrap(),
-            next_hop_ip: Ipv4Addr::new(10, 0, 12, 2).to_ipv6_mapped(),
-            egress_if: "ge-0/0/1".into(),
-            preference: 170,
-            metric: 0,
-            vrf: None,
-            mpls_push_labels: vec![100, 2],
-            as_path: vec![65002],
-            local_pref: 100,
-            med: 0,
-            ecmp_next_hops: Vec::new(),
-        });
-        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
-            100,
-            MplsLfibEntry {
-                in_label: 100,
-                prefix: "10.0.23.2/32".parse::<Ipv4Cidr>().unwrap(),
-                action: MplsAction::Pop {
-                    next_hop_ip: Ipv4Addr::new(10, 0, 23, 2),
-                    egress_if: "ge-0/0/1".into(),
-                },
-            },
-        );
-        topo.devices.get_mut(&pe2).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
-            protocol: RoutingProtocol::Bgp,
-            prefix: "2001:db8:1::/64".parse::<Ipv6Cidr>().unwrap(),
-            next_hop_ip: Ipv4Addr::new(10, 0, 23, 1).to_ipv6_mapped(),
-            egress_if: "ge-0/0/0".into(),
-            preference: 170,
-            metric: 0,
-            vrf: None,
-            mpls_push_labels: vec![200, 2],
-            as_path: vec![65001],
-            local_pref: 100,
-            med: 0,
-            ecmp_next_hops: Vec::new(),
-        });
-        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
-            200,
-            MplsLfibEntry {
-                in_label: 200,
-                prefix: "10.0.12.1/32".parse::<Ipv4Cidr>().unwrap(),
-                action: MplsAction::Pop {
-                    next_hop_ip: Ipv4Addr::new(10, 0, 12, 1),
-                    egress_if: "ge-0/0/0".into(),
-                },
-            },
-        );
+        // Verify pure-IPv4 P core (zero IPv6 addresses on P1 & P2)
+        assert!(topo.devices[&p1].interfaces.values().all(|i| i.ipv6.is_empty()));
+        assert!(topo.devices[&p2].interfaces.values().all(|i| i.ipv6.is_empty()));
 
         let mut eng = SimEngine::new();
         eng.mode = SimMode::Realtime;
         // Warm ARP/NDP caches cleanly with first ping, then capture clean Simulation Mode trace
         let warm = eng.run_ping_v6(&mut topo, ce1, "2001:db8:2::2".parse().unwrap(), 1);
-        assert_eq!(warm.received, 1);
+        assert_eq!(warm.received, 1, "6PE warm ping failed: {:?}", warm.lines);
 
         eng.trace_log.clear();
         eng.mode = SimMode::Simulation;
         let _ = eng.run_ping_v6(&mut topo, ce1, "2001:db8:2::2".parse().unwrap(), 1);
-        step_sim_to_completion(&mut eng, &mut topo, 48);
+        step_sim_to_completion(&mut eng, &mut topo, 64);
 
         let mut saw_push_osi = false;
-        let mut saw_php_osi = false;
+        let mut saw_p1_swap_osi = false;
+        let mut saw_p2_php_osi = false;
         let mut saw_explicit_null_pop_osi = false;
         let mut saw_ipv6_l3_under_mpls = false;
 
         for rec in &eng.trace_log {
             let rows = build_osi_layer_comparison(rec);
+            assert!(
+                rows.len() == 6
+                    && rows.iter().any(|r| r.layer.contains("Layer 1"))
+                    && rows.iter().any(|r| r.layer.contains("Layer 2 ("))
+                    && rows.iter().any(|r| r.layer.contains("Layer 2.5"))
+                    && rows.iter().any(|r| r.layer.contains("Layer 3"))
+                    && rows.iter().any(|r| r.layer.contains("Layer 4"))
+                    && rows.iter().any(|r| r.layer.contains("Layer 7")),
+                "Inspector must render full OSI Layers 1, 2, 2.5, 3, 4, 7 on every 6PE hop"
+            );
             let l25 = rows.iter().find(|r| r.layer.contains("2.5")).unwrap();
             let l3 = rows.iter().find(|r| r.layer.contains("Layer 3")).unwrap();
             if rec.device_id == pe1
                 && l25
                     .change_note
                     .as_deref()
-                    .is_some_and(|n| n.contains("MPLS Push") && n.contains("100") && n.contains("Explicit Null"))
+                    .is_some_and(|n| n.contains("MPLS Push") && n.contains("Explicit Null"))
             {
                 saw_push_osi = true;
                 assert!(
-                    l25.outbound.contains("Label=100")
-                        && l25.outbound.contains("Label=2 (Explicit Null)")
+                    l25.outbound.contains("Label=2 (Explicit Null)")
                         && l25.outbound.contains("S=0")
                         && l25.outbound.contains("S=1"),
                     "PE1 Layer 2.5 outbound must render full 6PE dual-label stack: {}",
@@ -3296,12 +3320,27 @@ fn e2e_ipv6_over_mpls_6pe_6vpe_inspector_osi_and_pcap_wire_verification() {
                 && l25
                     .change_note
                     .as_deref()
-                    .is_some_and(|n| n.contains("MPLS PHP") && n.contains("100"))
+                    .is_some_and(|n| n.contains("MPLS Swap"))
+                && l25.outbound.contains("Label=2 (Explicit Null)")
             {
-                saw_php_osi = true;
+                saw_p1_swap_osi = true;
                 assert!(
-                    l25.outbound.contains("Label=2 (Explicit Null)") && l25.outbound.contains("S=1"),
-                    "P1 PHP outbound must preserve Label 2 (Explicit Null): {}",
+                    l25.outbound.contains("S=0") && l25.outbound.contains("S=1"),
+                    "P1 Swap outbound must preserve 2-label stack with Explicit Null BoS: {}",
+                    l25.outbound
+                );
+            }
+            if rec.device_id == p2
+                && l25
+                    .change_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("MPLS PHP"))
+                && l25.outbound.contains("Label=2 (Explicit Null)")
+            {
+                saw_p2_php_osi = true;
+                assert!(
+                    l25.outbound.contains("S=1"),
+                    "P2 PHP outbound must preserve Label 2 (Explicit Null) BoS: {}",
                     l25.outbound
                 );
             }
@@ -3314,66 +3353,101 @@ fn e2e_ipv6_over_mpls_6pe_6vpe_inspector_osi_and_pcap_wire_verification() {
                 saw_explicit_null_pop_osi = true;
             }
         }
-        assert!(saw_push_osi, "Inspector missed 6PE MPLS Push [100 -> 2 (Explicit Null)]");
-        assert!(saw_php_osi, "Inspector missed 6PE MPLS PHP (Pop Label=100)");
-        assert!(saw_explicit_null_pop_osi, "Inspector missed 6PE MPLS Pop Explicit Null (2)");
+        assert!(saw_push_osi, "Inspector missed 6PE PE1 MPLS Push [L_ldp -> 2 (Explicit Null)]");
+        assert!(saw_p1_swap_osi, "Inspector missed 6PE P1 MPLS Swap");
+        assert!(saw_p2_php_osi, "Inspector missed 6PE P2 MPLS PHP");
+        assert!(saw_explicit_null_pop_osi, "Inspector missed 6PE PE2 Pop Explicit Null (2)");
         assert!(saw_ipv6_l3_under_mpls, "Inspector missed inner IPv6 Layer 3 under MPLS");
         all_traces.extend(eng.trace_log);
     }
 
-    // 2. Real SimEngine 6VPE (Push [300, 16] -> P1 Swap 300->301 -> P2 PHP [16] -> PE2 PopVrf)
-    //    plus an ICMPv6 Packet Too Big (Type 2 Code 0) trace for .pcap verification!
+    // 2. Genuine CLI-driven 6VPE (`CE1 -- PE1 -- P1 -- P2 -- PE2 -- CE2`):
+    //    PE1 Push [L_ldp, L_vrf] -> P1 Swap -> P2 PHP [L_vrf] -> PE2 PopVrf -> CE2
+    //    plus an ICMPv6 Packet Too Big (Type 2 Code 0, MTU=1400) trace for `.pcap` verification!
     {
         let mut topo = Topology::new();
         let ce1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
         let pe1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
         let p1 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
-        let pe2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
-        let ce2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
-        topo.connect(ce1, "ge-0/0/0", pe1, "ge-0/0/0").unwrap();
-        topo.connect(pe1, "ge-0/0/1", p1, "ge-0/0/0").unwrap();
-        topo.connect(p1, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
+        let p2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
+        let ce2 = topo.add_device(DeviceKind::Router, [750.0, 0.0]);
+        topo.connect(ce1, "ge-0/0/0", pe1, "ge-0/0/1").unwrap();
+        topo.connect(pe1, "ge-0/0/0", p1, "ge-0/0/0").unwrap();
+        topo.connect(p1, "ge-0/0/1", p2, "ge-0/0/0").unwrap();
+        topo.connect(p2, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
         topo.connect(pe2, "ge-0/0/1", ce2, "ge-0/0/0").unwrap();
 
         configure_junos_cli(
             &mut topo,
+            p1,
+            &[
+                "set system host-name P1",
+                "set routing-options router-id 2.2.2.2",
+                "set interfaces lo0 unit 0 family inet address 2.2.2.2/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.12.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.2.23.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set protocols ospf area 0.0.0.0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            p2,
+            &[
+                "set system host-name P2",
+                "set routing-options router-id 3.3.3.3",
+                "set interfaces lo0 unit 0 family inet address 3.3.3.3/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.23.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.2.34.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set protocols ospf area 0.0.0.0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
             ce1,
             &[
+                "set system host-name CE1",
                 "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:b1::2/64",
-                "set routing-options rib inet6.0 static route 2001:db8:b2::/64 next-hop 2001:db8:b1::1",
+                "set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:b1::1",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            ce2,
+            &[
+                "set system host-name CE2",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:b2::2/64",
+                "set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:b2::1",
             ],
         );
         configure_junos_cli(
             &mut topo,
             pe1,
             &[
-                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:b1::1/64",
-                "set interfaces ge-0/0/1 unit 0 family inet address 10.2.12.1/30",
-                "set interfaces ge-0/0/1 unit 0 family mpls",
-                "set routing-instances V6VPN instance-type vrf",
-                "set routing-instances V6VPN interface ge-0/0/0.0",
-                "set routing-instances V6VPN route-distinguisher 65000:66",
-                "set routing-instances V6VPN vrf-target target:65000:66",
-            ],
-        );
-        configure_junos_cli(
-            &mut topo,
-            p1,
-            &[
-                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.12.2/30",
+                "set system host-name PE1",
+                "set routing-options router-id 1.1.1.1",
+                "set routing-options autonomous-system 65000",
+                "set interfaces lo0 unit 0 family inet address 1.1.1.1/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.12.1/30",
                 "set interfaces ge-0/0/0 unit 0 family mpls",
-                "set interfaces ge-0/0/1 unit 0 family inet address 10.2.23.1/30",
-                "set interfaces ge-0/0/1 unit 0 family mpls",
-            ],
-        );
-        configure_junos_cli(
-            &mut topo,
-            pe2,
-            &[
-                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.23.2/30",
-                "set interfaces ge-0/0/0 unit 0 family mpls",
-                "set interfaces ge-0/0/1 mtu 1400",
-                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:b2::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:b1::1/64",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+                "set protocols mpls interface ge-0/0/0.0",
+                "set protocols mpls ipv6-tunneling",
+                "set protocols ldp interface ge-0/0/0.0",
+                "set protocols bgp group CORE type internal",
+                "set protocols bgp group CORE local-address 1.1.1.1",
+                "set protocols bgp group CORE family inet6-vpn unicast",
+                "set protocols bgp group CORE neighbor 4.4.4.4",
                 "set routing-instances V6VPN instance-type vrf",
                 "set routing-instances V6VPN interface ge-0/0/1.0",
                 "set routing-instances V6VPN route-distinguisher 65000:66",
@@ -3382,99 +3456,110 @@ fn e2e_ipv6_over_mpls_6pe_6vpe_inspector_osi_and_pcap_wire_verification() {
         );
         configure_junos_cli(
             &mut topo,
-            ce2,
+            pe2,
             &[
-                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:b2::2/64",
-                "set routing-options rib inet6.0 static route 2001:db8:b1::/64 next-hop 2001:db8:b2::1",
+                "set system host-name PE2",
+                "set routing-options router-id 4.4.4.4",
+                "set routing-options autonomous-system 65000",
+                "set interfaces lo0 unit 0 family inet address 4.4.4.4/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.34.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 mtu 1400",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:b2::1/64",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+                "set protocols mpls interface ge-0/0/0.0",
+                "set protocols mpls ipv6-tunneling",
+                "set protocols ldp interface ge-0/0/0.0",
+                "set protocols bgp group CORE type internal",
+                "set protocols bgp group CORE local-address 4.4.4.4",
+                "set protocols bgp group CORE family inet6-vpn unicast",
+                "set protocols bgp group CORE neighbor 1.1.1.1",
+                "set routing-instances V6VPN instance-type vrf",
+                "set routing-instances V6VPN interface ge-0/0/1.0",
+                "set routing-instances V6VPN route-distinguisher 65000:67",
+                "set routing-instances V6VPN vrf-target target:65000:66",
             ],
         );
+        recompute_control_plane(&mut topo);
 
-        topo.devices.get_mut(&pe1).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
-            protocol: RoutingProtocol::L3Vpn,
-            prefix: "2001:db8:b2::/64".parse::<Ipv6Cidr>().unwrap(),
-            next_hop_ip: Ipv4Addr::new(10, 2, 12, 2).to_ipv6_mapped(),
-            egress_if: "ge-0/0/1".into(),
-            preference: 170,
-            metric: 0,
-            vrf: Some("V6VPN".into()),
-            mpls_push_labels: vec![300, 16],
-            as_path: Vec::new(),
-            local_pref: 100,
-            med: 0,
-            ecmp_next_hops: Vec::new(),
-        });
-        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
-            300,
-            MplsLfibEntry {
-                in_label: 300,
-                prefix: "10.2.23.2/32".parse::<Ipv4Cidr>().unwrap(),
-                action: MplsAction::Pop {
-                    next_hop_ip: Ipv4Addr::new(10, 2, 23, 2),
-                    egress_if: "ge-0/0/1".into(),
-                },
-            },
-        );
-        topo.devices.get_mut(&pe2).unwrap().mpls_lfib.insert(
-            16,
-            MplsLfibEntry {
-                in_label: 16,
-                prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
-                action: MplsAction::PopVrf {
-                    vrf_name: "V6VPN".into(),
-                    dst_prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
-                },
-            },
-        );
-        topo.devices.get_mut(&pe2).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
-            protocol: RoutingProtocol::L3Vpn,
-            prefix: "2001:db8:b1::/64".parse::<Ipv6Cidr>().unwrap(),
-            next_hop_ip: Ipv4Addr::new(10, 2, 23, 1).to_ipv6_mapped(),
-            egress_if: "ge-0/0/0".into(),
-            preference: 170,
-            metric: 0,
-            vrf: Some("V6VPN".into()),
-            mpls_push_labels: vec![400, 17],
-            as_path: Vec::new(),
-            local_pref: 100,
-            med: 0,
-            ecmp_next_hops: Vec::new(),
-        });
-        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
-            400,
-            MplsLfibEntry {
-                in_label: 400,
-                prefix: "10.2.12.1/32".parse::<Ipv4Cidr>().unwrap(),
-                action: MplsAction::Pop {
-                    next_hop_ip: Ipv4Addr::new(10, 2, 12, 1),
-                    egress_if: "ge-0/0/0".into(),
-                },
-            },
-        );
-        topo.devices.get_mut(&pe1).unwrap().mpls_lfib.insert(
-            17,
-            MplsLfibEntry {
-                in_label: 17,
-                prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
-                action: MplsAction::PopVrf {
-                    vrf_name: "V6VPN".into(),
-                    dst_prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
-                },
-            },
-        );
+        // Verify pure-IPv4 P core (zero IPv6 addresses on P1 & P2)
+        assert!(topo.devices[&p1].interfaces.values().all(|i| i.ipv6.is_empty()));
+        assert!(topo.devices[&p2].interfaces.values().all(|i| i.ipv6.is_empty()));
 
         let mut eng = SimEngine::new();
-        // Warm ARP/NDP caches, then capture both normal 6VPE PopVrf AND oversized 6VPE PTB!
-        assert_eq!(
-            eng.run_ping_v6(&mut topo, ce1, "2001:db8:b2::2".parse().unwrap(), 1)
-                .received,
-            1
-        );
+        eng.mode = SimMode::Realtime;
+        // Warm ARP/NDP caches cleanly with first ping
+        let warm = eng.run_ping_v6(&mut topo, ce1, "2001:db8:b2::2".parse().unwrap(), 1);
+        assert_eq!(warm.received, 1, "6VPE warm ping failed: {:?}", warm.lines);
+
+        // Capture full Simulation Mode 6VPE trace (Push -> Swap -> PHP -> PopVrf)
         eng.trace_log.clear();
-        assert_eq!(
-            eng.run_ping_v6(&mut topo, ce1, "2001:db8:b2::2".parse().unwrap(), 1)
-                .received,
-            1
-        );
+        eng.mode = SimMode::Simulation;
+        let _ = eng.run_ping_v6(&mut topo, ce1, "2001:db8:b2::2".parse().unwrap(), 1);
+        step_sim_to_completion(&mut eng, &mut topo, 64);
+
+        let mut saw_6vpe_push = false;
+        let mut saw_6vpe_swap = false;
+        let mut saw_6vpe_php = false;
+        let mut saw_6vpe_popvrf = false;
+
+        for rec in &eng.trace_log {
+            let rows = build_osi_layer_comparison(rec);
+            assert!(
+                rows.len() == 6
+                    && rows.iter().any(|r| r.layer.contains("Layer 1"))
+                    && rows.iter().any(|r| r.layer.contains("Layer 2 ("))
+                    && rows.iter().any(|r| r.layer.contains("Layer 2.5"))
+                    && rows.iter().any(|r| r.layer.contains("Layer 3"))
+                    && rows.iter().any(|r| r.layer.contains("Layer 4"))
+                    && rows.iter().any(|r| r.layer.contains("Layer 7")),
+                "Inspector must render full OSI Layers 1, 2, 2.5, 3, 4, 7 on every 6VPE hop"
+            );
+            let l25 = rows.iter().find(|r| r.layer.contains("2.5")).unwrap();
+            if rec.device_id == pe1
+                && l25
+                    .change_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("MPLS Push") && !n.contains("Explicit Null"))
+                && l25.outbound.contains("S=0")
+                && l25.outbound.contains("S=1")
+            {
+                saw_6vpe_push = true;
+            }
+            if rec.device_id == p1
+                && l25
+                    .change_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("MPLS Swap"))
+            {
+                saw_6vpe_swap = true;
+            }
+            if rec.device_id == p2
+                && l25
+                    .change_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("MPLS PHP"))
+            {
+                saw_6vpe_php = true;
+            }
+            if rec.device_id == pe2
+                && l25
+                    .change_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("MPLS PopVrf (Label="))
+            {
+                saw_6vpe_popvrf = true;
+            }
+        }
+        assert!(saw_6vpe_push, "Inspector missed 6VPE PE1 MPLS Push [L_ldp -> L_vrf]");
+        assert!(saw_6vpe_swap, "Inspector missed 6VPE P1 MPLS Swap");
+        assert!(saw_6vpe_php, "Inspector missed 6VPE P2 MPLS PHP");
+        assert!(saw_6vpe_popvrf, "Inspector missed 6VPE PE2 MPLS PopVrf");
+        all_traces.append(&mut eng.trace_log);
+
+        // Capture oversized 6VPE ICMPv6 Packet Too Big (Type 2 Code 0, MTU=1400) trace
+        eng.mode = SimMode::Realtime;
         let ptb_vrf = eng.run_ping_v6_with_options(
             &mut topo,
             ce1,
@@ -3495,20 +3580,6 @@ fn e2e_ipv6_over_mpls_6pe_6vpe_inspector_osi_and_pcap_wire_verification() {
             "6VPE CE1 must receive ICMPv6 Packet Too Big back across MPLS core: {:?}",
             ptb_vrf.lines
         );
-        let saw_popvrf_osi = eng.trace_log.iter().any(|rec| {
-            rec.device_id == pe2
-                && build_osi_layer_comparison(rec)
-                    .iter()
-                    .find(|r| r.layer.contains("2.5"))
-                    .is_some_and(|l25| {
-                        l25.inbound.contains("Label=16")
-                            && l25
-                                .change_note
-                                .as_deref()
-                                .is_some_and(|n| n.contains("MPLS PopVrf (Label=16)"))
-                    })
-        });
-        assert!(saw_popvrf_osi, "Inspector must decode 6VPE MPLS PopVrf (Label=16)");
         all_traces.extend(eng.trace_log);
     }
 
@@ -3520,6 +3591,7 @@ fn e2e_ipv6_over_mpls_6pe_6vpe_inspector_osi_and_pcap_wire_verification() {
     let mut saw_mpls_6pe_dual = false;
     let mut saw_mpls_6pe_explicit_null_only = false;
     let mut saw_mpls_6vpe_dual = false;
+    let mut saw_mpls_6vpe_vpn_label_only = false;
     let mut saw_icmpv6_ptb_type2 = false;
 
     while off < pcap.len() {
@@ -3553,14 +3625,26 @@ fn e2e_ipv6_over_mpls_6pe_6vpe_inspector_osi_and_pcap_wire_verification() {
                 6,
                 "IPv6-over-MPLS frame must have IPv6 version nibble 6 immediately after MPLS stack"
             );
-            if labels == [(100, false), (2, true)] {
+            if labels.len() == 2
+                && labels[0].0 >= 16
+                && !labels[0].1
+                && labels[1] == (2, true)
+            {
                 saw_mpls_6pe_dual = true;
             }
             if labels == [(2, true)] {
                 saw_mpls_6pe_explicit_null_only = true;
             }
-            if labels == [(300, false), (16, true)] {
+            if labels.len() == 2
+                && labels[0].0 >= 16
+                && !labels[0].1
+                && labels[1].0 >= 16
+                && labels[1].1
+            {
                 saw_mpls_6vpe_dual = true;
+            }
+            if labels.len() == 1 && labels[0].0 >= 16 && labels[0].1 {
+                saw_mpls_6vpe_vpn_label_only = true;
             }
             ethertype = 0x86dd;
         }
@@ -3588,12 +3672,16 @@ fn e2e_ipv6_over_mpls_6pe_6vpe_inspector_osi_and_pcap_wire_verification() {
         }
     }
 
-    assert!(saw_mpls_6pe_dual, ".pcap missing 6PE dual-label [100(S=0), 2(S=1)] IPv6 frame");
+    assert!(saw_mpls_6pe_dual, ".pcap missing 6PE dual-label [L_ldp(S=0), 2(S=1)] IPv6 frame");
     assert!(
         saw_mpls_6pe_explicit_null_only,
         ".pcap missing 6PE PHP'd [2(S=1)] Explicit Null IPv6 frame"
     );
-    assert!(saw_mpls_6vpe_dual, ".pcap missing 6VPE dual-label [300(S=0), 16(S=1)] IPv6 frame");
+    assert!(saw_mpls_6vpe_dual, ".pcap missing 6VPE dual-label [L_ldp(S=0), L_vrf(S=1)] IPv6 frame");
+    assert!(
+        saw_mpls_6vpe_vpn_label_only,
+        ".pcap missing 6VPE PHP'd [L_vrf(S=1)] VPN service label IPv6 frame"
+    );
     assert!(
         saw_icmpv6_ptb_type2,
         ".pcap missing valid ICMPv6 Packet Too Big (Type 2 Code 0, MTU=1400) frame"

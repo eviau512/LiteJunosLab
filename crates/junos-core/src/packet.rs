@@ -116,9 +116,6 @@ impl EthernetFrame {
         if !self.mpls_labels.is_empty() {
             return "MPLS";
         }
-        if self.esp.is_some() {
-            return "ESP";
-        }
         match &self.payload {
             L2Payload::Arp(_) => "ARP",
             L2Payload::Lldp { .. } => "LLDP",

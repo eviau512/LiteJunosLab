@@ -2560,7 +2560,7 @@ pub fn draw_packet_inspector_panel(ui: &mut egui::Ui, app: &mut LabApp) {
                         let selected = app.selected_trace_id == Some(rec.id);
                         let status_col = if rec.dropped_reason.is_some() {
                             Color32::from_rgb(248, 113, 113)
-                        } else if rec.inbound_frame.esp.is_some() {
+                        } else if frame_is_outer_esp(&rec.inbound_frame) {
                             Color32::from_rgb(251, 191, 36)
                         } else if !rec.inbound_frame.mpls_labels.is_empty() {
                             Color32::from_rgb(192, 132, 252)

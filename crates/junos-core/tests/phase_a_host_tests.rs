@@ -1374,3 +1374,397 @@ fn test_r3_adv_3_ipv6_probe_l4_enforces_junos_host_policy() {
         "SRX security_logs must record RT_FLOW_SESSION_CREATE for junos-host permit"
     );
 }
+
+#[test]
+fn s41c_h08_pc_ipv6_http_and_dns_over_6pe_and_6vpe_mpls_core_and_srx_junos_host() {
+    // Part A: PC1 IPv6 HTTP `browser_fetch` & IPv6 DNS `resolve_hostname_v6` over pure-IPv4 LDP 6PE core
+    // Topology: PC1 -- PE1 -- P1 -- P2 -- PE2 -- SRV1 (P1 & P2 have ZERO IPv6!)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+
+        let pc1 = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+        let pe1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+        let p1 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+        let p2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
+        let srv1 = topo.add_device(DeviceKind::Pc, [750.0, 0.0]);
+
+        topo.connect(pc1, "eth0", pe1, "ge-0/0/1").unwrap();
+        topo.connect(pe1, "ge-0/0/0", p1, "ge-0/0/0").unwrap();
+        topo.connect(p1, "ge-0/0/1", p2, "ge-0/0/0").unwrap();
+        topo.connect(p2, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
+        topo.connect(pe2, "ge-0/0/1", srv1, "eth0").unwrap();
+
+        if let Some(d) = topo.devices.get_mut(&pc1) {
+            d.name = "PC-6PE".into();
+            if let Some(h) = &mut d.host {
+                h.eth0_ipv6 = "2001:db8:1::10/64".parse().ok();
+                h.ipv6_gateway = "2001:db8:1::1".parse().ok();
+                h.ipv6_dns = "2001:db8:2::10".parse().ok();
+            }
+            HostState::apply_to_device_interfaces(d);
+        }
+        if let Some(d) = topo.devices.get_mut(&srv1) {
+            d.name = "SRV-6PE".into();
+            if let Some(h) = &mut d.host {
+                h.eth0_ipv6 = "2001:db8:2::10/64".parse().ok();
+                h.ipv6_gateway = "2001:db8:2::1".parse().ok();
+                h.services.http_enabled = true;
+                h.services.http_title = "6PE Web Portal".into();
+                h.services.dns_enabled = true;
+                h.services.dns_records = vec![DnsRecord {
+                    hostname: "web.6pe.lab".into(),
+                    ipv4: None,
+                    ipv6: "2001:db8:2::10".parse().ok(),
+                }];
+            }
+            HostState::apply_to_device_interfaces(d);
+        }
+
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            p1,
+            &[
+                "configure",
+                "set system host-name P1",
+                "set routing-options router-id 2.2.2.2",
+                "set interfaces lo0 unit 0 family inet address 2.2.2.2/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set protocols ospf area 0.0.0.0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+                "commit",
+            ],
+        );
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            p2,
+            &[
+                "configure",
+                "set system host-name P2",
+                "set routing-options router-id 3.3.3.3",
+                "set interfaces lo0 unit 0 family inet address 3.3.3.3/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.23.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.34.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set protocols ospf area 0.0.0.0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+                "commit",
+            ],
+        );
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            pe1,
+            &[
+                "configure",
+                "set system host-name PE1",
+                "set routing-options router-id 1.1.1.1",
+                "set routing-options autonomous-system 65000",
+                "set interfaces lo0 unit 0 family inet address 1.1.1.1/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+                "set protocols mpls interface ge-0/0/0.0",
+                "set protocols mpls ipv6-tunneling",
+                "set protocols ldp interface ge-0/0/0.0",
+                "set policy-options policy-statement EXP6 term T1 from protocol direct",
+                "set policy-options policy-statement EXP6 term T1 then accept",
+                "set protocols bgp group CORE type internal",
+                "set protocols bgp group CORE local-address 1.1.1.1",
+                "set protocols bgp group CORE family inet6 labeled-unicast explicit-null",
+                "set protocols bgp group CORE export EXP6",
+                "set protocols bgp group CORE neighbor 4.4.4.4",
+                "commit",
+            ],
+        );
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            pe2,
+            &[
+                "configure",
+                "set system host-name PE2",
+                "set routing-options router-id 4.4.4.4",
+                "set routing-options autonomous-system 65000",
+                "set interfaces lo0 unit 0 family inet address 4.4.4.4/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.34.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+                "set protocols mpls interface ge-0/0/0.0",
+                "set protocols mpls ipv6-tunneling",
+                "set protocols ldp interface ge-0/0/0.0",
+                "set policy-options policy-statement EXP6 term T1 from protocol direct",
+                "set policy-options policy-statement EXP6 term T1 then accept",
+                "set protocols bgp group CORE type internal",
+                "set protocols bgp group CORE local-address 4.4.4.4",
+                "set protocols bgp group CORE family inet6 labeled-unicast explicit-null",
+                "set protocols bgp group CORE export EXP6",
+                "set protocols bgp group CORE neighbor 1.1.1.1",
+                "commit",
+            ],
+        );
+
+        assert!(topo.devices[&p1].interfaces.values().all(|i| i.ipv6.is_empty()));
+        assert!(topo.devices[&p2].interfaces.values().all(|i| i.ipv6.is_empty()));
+
+        engine.trace_log.clear();
+        let web = browser_fetch(&mut topo, &mut engine, pc1, "http://[2001:db8:2::10]/");
+        assert!(
+            matches!(web, BrowserFetchResult::WebPage { status_code: 200, ref title, .. } if title == "6PE Web Portal"),
+            "PC IPv6 browser_fetch over 6PE MPLS core must return HTTP 200: {web:?}"
+        );
+        assert!(
+            engine
+                .trace_log
+                .iter()
+                .any(|r| r.device_id == p1 && r.decisions.iter().any(|d| d.contains("MPLS Swap"))),
+            "6PE HTTP probe must traverse P1 via MPLS Swap"
+        );
+        assert!(
+            engine
+                .trace_log
+                .iter()
+                .any(|r| r.device_id == p2 && r.decisions.iter().any(|d| d.contains("MPLS Pop/PHP"))),
+            "6PE HTTP probe must traverse P2 via MPLS PHP"
+        );
+
+        let dns = resolve_hostname_v6(&mut topo, &mut engine, pc1, "web.6pe.lab");
+        assert_eq!(
+            dns,
+            Ok("2001:db8:2::10".parse::<Ipv6Addr>().unwrap()),
+            "PC IPv6 DNS query over 6PE MPLS core must resolve AAAA record"
+        );
+    }
+
+    // Part B: PC1 IPv6 HTTP & DNS over pure-IPv4 LDP 6VPE core + SRX `to-zone junos-host` deny/permit!
+    // Topology: PC1 -- PE1(VRF CUST_A) -- P1 -- P2 -- PE2(VRF CUST_A) -- SRX(junos-host) -- SRV2
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+
+        let pc1 = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+        let pe1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+        let p1 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+        let p2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
+        let srx = topo.add_device(DeviceKind::Srx, [750.0, 0.0]);
+        let srv2 = topo.add_device(DeviceKind::Pc, [900.0, 0.0]);
+
+        topo.connect(pc1, "eth0", pe1, "ge-0/0/1").unwrap();
+        topo.connect(pe1, "ge-0/0/0", p1, "ge-0/0/0").unwrap();
+        topo.connect(p1, "ge-0/0/1", p2, "ge-0/0/0").unwrap();
+        topo.connect(p2, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
+        topo.connect(pe2, "ge-0/0/1", srx, "ge-0/0/0").unwrap();
+        topo.connect(srx, "ge-0/0/1", srv2, "eth0").unwrap();
+
+        if let Some(d) = topo.devices.get_mut(&pc1) {
+            d.name = "PC-6VPE".into();
+            if let Some(h) = &mut d.host {
+                h.eth0_ipv6 = "2001:db8:a1::10/64".parse().ok();
+                h.ipv6_gateway = "2001:db8:a1::1".parse().ok();
+                h.ipv6_dns = "2001:db8:a3::10".parse().ok();
+            }
+            HostState::apply_to_device_interfaces(d);
+        }
+        if let Some(d) = topo.devices.get_mut(&srv2) {
+            d.name = "SRV-6VPE".into();
+            if let Some(h) = &mut d.host {
+                h.eth0_ipv6 = "2001:db8:a3::10/64".parse().ok();
+                h.ipv6_gateway = "2001:db8:a3::1".parse().ok();
+                h.services.http_enabled = true;
+                h.services.http_title = "6VPE Tenant Portal".into();
+                h.services.dns_enabled = true;
+                h.services.dns_records = vec![DnsRecord {
+                    hostname: "app.6vpe.lab".into(),
+                    ipv4: None,
+                    ipv6: "2001:db8:a3::10".parse().ok(),
+                }];
+            }
+            HostState::apply_to_device_interfaces(d);
+        }
+
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            p1,
+            &[
+                "configure",
+                "set system host-name P1",
+                "set routing-options router-id 2.2.2.2",
+                "set interfaces lo0 unit 0 family inet address 2.2.2.2/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.12.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.1.23.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set protocols ospf area 0.0.0.0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+                "commit",
+            ],
+        );
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            p2,
+            &[
+                "configure",
+                "set system host-name P2",
+                "set routing-options router-id 3.3.3.3",
+                "set interfaces lo0 unit 0 family inet address 3.3.3.3/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.23.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.1.34.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set protocols ospf area 0.0.0.0 interface all",
+                "set protocols mpls interface all",
+                "set protocols ldp interface all",
+                "commit",
+            ],
+        );
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            pe1,
+            &[
+                "configure",
+                "set system host-name PE1",
+                "set routing-options router-id 1.1.1.1",
+                "set routing-options autonomous-system 65000",
+                "set interfaces lo0 unit 0 family inet address 1.1.1.1/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.12.1/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:a1::1/64",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+                "set protocols mpls interface ge-0/0/0.0",
+                "set protocols mpls ipv6-tunneling",
+                "set protocols ldp interface ge-0/0/0.0",
+                "set protocols bgp group CORE type internal",
+                "set protocols bgp group CORE local-address 1.1.1.1",
+                "set protocols bgp group CORE family inet6-vpn unicast",
+                "set protocols bgp group CORE neighbor 4.4.4.4",
+                "set routing-instances CUST_A instance-type vrf",
+                "set routing-instances CUST_A interface ge-0/0/1.0",
+                "set routing-instances CUST_A route-distinguisher 65000:100",
+                "set routing-instances CUST_A vrf-target target:65000:100",
+                "commit",
+            ],
+        );
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            pe2,
+            &[
+                "configure",
+                "set system host-name PE2",
+                "set routing-options router-id 4.4.4.4",
+                "set routing-options autonomous-system 65000",
+                "set interfaces lo0 unit 0 family inet address 4.4.4.4/32",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.34.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:a2::1/64",
+                "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0",
+                "set protocols ospf area 0.0.0.0 interface lo0.0 passive",
+                "set protocols mpls interface ge-0/0/0.0",
+                "set protocols mpls ipv6-tunneling",
+                "set protocols ldp interface ge-0/0/0.0",
+                "set protocols bgp group CORE type internal",
+                "set protocols bgp group CORE local-address 4.4.4.4",
+                "set protocols bgp group CORE family inet6-vpn unicast",
+                "set protocols bgp group CORE neighbor 1.1.1.1",
+                "set routing-instances CUST_A instance-type vrf",
+                "set routing-instances CUST_A interface ge-0/0/1.0",
+                "set routing-instances CUST_A route-distinguisher 65000:200",
+                "set routing-instances CUST_A vrf-target target:65000:100",
+                "set routing-instances CUST_A routing-options rib CUST_A.inet6.0 static route 2001:db8:a3::/64 next-hop 2001:db8:a2::2",
+                "commit",
+            ],
+        );
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "configure",
+                "set system host-name SRX-CE2",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:a2::2/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:a3::1/64",
+                "set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:a2::1",
+                "set security zones security-zone wan interfaces ge-0/0/0.0 host-inbound-traffic system-services http",
+                "set security zones security-zone wan interfaces ge-0/0/0.0 host-inbound-traffic system-services dns",
+                "set security zones security-zone dmz interfaces ge-0/0/1.0",
+                "set security policies from-zone wan to-zone dmz policy allow-web-dns match source-address any destination-address any application junos-http",
+                "set security policies from-zone wan to-zone dmz policy allow-web-dns match application junos-dns-udp",
+                "set security policies from-zone wan to-zone dmz policy allow-web-dns then permit",
+                "set security policies from-zone wan to-zone junos-host policy guard-re match source-address any destination-address any application junos-http",
+                "set security policies from-zone wan to-zone junos-host policy guard-re then deny",
+                "commit",
+            ],
+        );
+
+        // 1. Transit HTTP & DNS across 6VPE + SRX wan->dmz permit succeed!
+        let web_6vpe = browser_fetch(&mut topo, &mut engine, pc1, "http://[2001:db8:a3::10]/");
+        assert!(
+            matches!(web_6vpe, BrowserFetchResult::WebPage { status_code: 200, ref title, .. } if title == "6VPE Tenant Portal"),
+            "PC IPv6 HTTP across 6VPE + SRX must return HTTP 200: {web_6vpe:?}"
+        );
+        let dns_6vpe = resolve_hostname_v6(&mut topo, &mut engine, pc1, "app.6vpe.lab");
+        assert_eq!(
+            dns_6vpe,
+            Ok("2001:db8:a3::10".parse::<Ipv6Addr>().unwrap()),
+            "PC IPv6 DNS across 6VPE + SRX must resolve AAAA record"
+        );
+
+        // 2. Targeting SRX's own IPv6 [2001:db8:a2::2] across 6VPE MUST obey `to-zone junos-host` deny!
+        let jh_denied = browser_fetch(&mut topo, &mut engine, pc1, "http://[2001:db8:a2::2]/");
+        assert!(
+            matches!(jh_denied, BrowserFetchResult::Error(ref e) if e.contains("junos-host") && e.contains("guard-re")),
+            "PC IPv6 HTTP to SRX across 6VPE must be denied by `to-zone junos-host`: {jh_denied:?}"
+        );
+
+        // 3. Permit `to-zone junos-host` via real CLI -> now reaches SRX cleanly!
+        run_junos_cmds(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "configure",
+                "delete security policies from-zone wan to-zone junos-host policy guard-re then deny",
+                "set security policies from-zone wan to-zone junos-host policy guard-re then permit",
+                "commit",
+            ],
+        );
+        let trace_mark = engine.trace_log.len();
+        let jh_permitted = browser_fetch(&mut topo, &mut engine, pc1, "http://[2001:db8:a2::2]/");
+        assert!(
+            matches!(jh_permitted, BrowserFetchResult::Error(ref e) if !e.contains("junos-host") && !e.contains("Security")),
+            "After permitting junos-host across 6VPE, HTTP must not be blocked by security policy: {jh_permitted:?}"
+        );
+        assert!(
+            engine.trace_log[trace_mark..].iter().any(|r| {
+                r.device_id == srx
+                    && r.dropped_reason.is_none()
+                    && r.decisions
+                        .iter()
+                        .any(|d| d.contains("Security junos-host policy 'guard-re' permit"))
+                    && r.decisions
+                        .iter()
+                        .any(|d| d.contains("Delivered IPv6 TCP packet to [2001:db8:a2::2]:80"))
+            }),
+            "Trace must show 6VPE traffic delivered to SRX after junos-host permit"
+        );
+    }
+}

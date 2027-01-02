@@ -7,6 +7,7 @@ use crate::protocols::firewall_policy::{
     evaluate_export_policy_v6_with_context, evaluate_export_policy_with_context, PolicyEvalDecision,
     PolicyRouteContext,
 };
+use crate::protocols::ospf::{is_ipv6_link_local, parse_vrf_static_routes_v6_from_node};
 use crate::protocols::types::{
     DynamicRoute, DynamicRouteV6, PolicyOptions, RouteNextHopV6, RoutingProtocol, StaticRouteV6,
 };
@@ -105,7 +106,7 @@ fn resolve_direct_v4(dev: &Device, vrf: Option<&str>, ip: Ipv4Addr) -> Option<St
 }
 
 fn resolve_direct_v6(dev: &Device, vrf: Option<&str>, ip: Ipv6Addr) -> Option<String> {
-    dev.interfaces.values().find_map(|i| {
+    if let Some(ifn) = dev.interfaces.values().find_map(|i| {
         if i.is_up()
             && i.routing_instance.as_deref() == vrf
             && i.ipv6.iter().any(|c| c.contains(ip))
@@ -114,12 +115,132 @@ fn resolve_direct_v6(dev: &Device, vrf: Option<&str>, ip: Ipv6Addr) -> Option<St
         } else {
             None
         }
-    })
+    }) {
+        return Some(ifn);
+    }
+    if is_ipv6_link_local(ip) {
+        if let Some(nbr) = dev.ospf3_neighbors.iter().find(|n| {
+            n.neighbor_link_local == ip
+                && dev
+                    .interfaces
+                    .get(&n.interface)
+                    .is_some_and(|i| i.is_up() && i.routing_instance.as_deref() == vrf)
+        }) {
+            return Some(nbr.interface.clone());
+        }
+    }
+    None
 }
 
-/// Resolves a static route's forwarding `(next_hop_ip, egress_if)` within `vrf`, supporting `resolve`
-/// (bounded recursive lookup over direct + dynamic routes in the same table).
-fn resolve_static_route_v4(
+fn resolve_ip_recursive_v4(
+    dev: &Device,
+    vrf: Option<&str>,
+    target_ip: Ipv4Addr,
+    depth: u8,
+    visited: &mut BTreeSet<Ipv4Addr>,
+) -> Option<(Ipv4Addr, String)> {
+    if let Some(ifn) = resolve_direct_v4(dev, vrf, target_ip) {
+        return Some((target_ip, ifn));
+    }
+    if depth == 0 || !visited.insert(target_ip) {
+        return None;
+    }
+
+    enum CandV4<'a> {
+        Dyn(&'a DynamicRoute),
+        Static(&'a StaticRoute),
+    }
+
+    let mut cands: Vec<(std::cmp::Reverse<u8>, u32, u32, CandV4<'_>)> = Vec::new();
+    for dr in &dev.dynamic_routes {
+        if dr.vrf.as_deref() == vrf
+            && !matches!(
+                dr.protocol,
+                RoutingProtocol::Ldp | RoutingProtocol::Aggregate | RoutingProtocol::Generate
+            )
+            && !matches!(dr.egress_if.as_str(), "Discard" | "Reject" | "")
+            && dr.prefix.contains(target_ip)
+        {
+            cands.push((
+                std::cmp::Reverse(dr.prefix.prefix_len),
+                dr.preference,
+                dr.metric,
+                CandV4::Dyn(dr),
+            ));
+        }
+    }
+    let statics: &[StaticRoute] = if let Some(ri_name) = vrf {
+        dev.routing_instances
+            .get(ri_name)
+            .map(|ri| ri.static_routes.as_slice())
+            .unwrap_or(&[])
+    } else {
+        dev.static_routes.as_slice()
+    };
+    for sr in statics {
+        if sr.prefix.contains(target_ip)
+            && matches!(sr.next_hop, RouteNextHop::Ip(_) | RouteNextHop::Interface(_))
+        {
+            cands.push((
+                std::cmp::Reverse(sr.prefix.prefix_len),
+                sr.preference,
+                0,
+                CandV4::Static(sr),
+            ));
+        }
+    }
+    cands.sort_by_key(|(rlen, pref, metric, _)| (*rlen, *pref, *metric));
+
+    let mut resolved = None;
+    for (_, _, _, cand) in cands {
+        match cand {
+            CandV4::Dyn(dr) => {
+                let eff_nh = if dr.next_hop_ip.is_unspecified() {
+                    target_ip
+                } else {
+                    dr.next_hop_ip
+                };
+                resolved = Some((eff_nh, dr.egress_if.clone()));
+                break;
+            }
+            CandV4::Static(sr) => match &sr.next_hop {
+                RouteNextHop::Interface(ifn) => {
+                    let norm = ifn.strip_suffix(".0").unwrap_or(ifn.as_str());
+                    if let Some(i) = dev
+                        .interfaces
+                        .get(ifn)
+                        .or_else(|| dev.interfaces.get(norm))
+                        .filter(|i| i.is_up() && i.routing_instance.as_deref() == vrf)
+                    {
+                        resolved = Some((Ipv4Addr::UNSPECIFIED, i.name.clone()));
+                        break;
+                    }
+                }
+                RouteNextHop::Ip(nh) => {
+                    if let Some(ifn) = resolve_direct_v4(dev, vrf, *nh) {
+                        resolved = Some((*nh, ifn));
+                        break;
+                    }
+                    if sr.resolve {
+                        if let Some(res) =
+                            resolve_ip_recursive_v4(dev, vrf, *nh, depth - 1, visited)
+                        {
+                            resolved = Some(res);
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    visited.remove(&target_ip);
+    resolved
+}
+
+/// Resolves an IPv4 static route's forwarding `(next_hop_ip, egress_if)` within `vrf`, supporting
+/// `resolve` with depth-8 multi-hop recursion across direct, static(`resolve`), and dynamic routes.
+pub fn resolve_static_route_v4(
     dev: &Device,
     vrf: Option<&str>,
     sr: &StaticRoute,
@@ -132,29 +253,8 @@ fn resolve_static_route_v4(
             if !sr.resolve {
                 return None;
             }
-            // Recursive resolution through dynamic routes (OSPF/IS-IS/RIP/BGP) in the same VRF
-            dev.dynamic_routes
-                .iter()
-                .filter(|dr| {
-                    dr.vrf.as_deref() == vrf
-                        && !matches!(
-                            dr.protocol,
-                            RoutingProtocol::Ldp
-                                | RoutingProtocol::Aggregate
-                                | RoutingProtocol::Generate
-                        )
-                        && !matches!(dr.egress_if.as_str(), "Discard" | "Reject" | "")
-                        && dr.prefix.contains(*nh)
-                })
-                .min_by_key(|dr| (std::cmp::Reverse(dr.prefix.prefix_len), dr.preference, dr.metric))
-                .map(|dr| {
-                    let eff_nh = if dr.next_hop_ip.is_unspecified() {
-                        *nh
-                    } else {
-                        dr.next_hop_ip
-                    };
-                    (eff_nh, dr.egress_if.clone())
-                })
+            let mut visited = BTreeSet::new();
+            resolve_ip_recursive_v4(dev, vrf, *nh, 8, &mut visited)
         }
         RouteNextHop::Interface(ifn) => {
             let norm = ifn.strip_suffix(".0").unwrap_or(ifn.as_str());
@@ -170,7 +270,127 @@ fn resolve_static_route_v4(
     }
 }
 
-fn resolve_static_route_v6(
+/// Returns true iff an IPv4 static route is active (directly connected, Discard/Reject, up Interface,
+/// or recursively resolvable via `resolve` within 8 hops).
+pub fn is_static_route_active_v4(dev: &Device, vrf: Option<&str>, sr: &StaticRoute) -> bool {
+    resolve_static_route_v4(dev, vrf, sr).is_some()
+}
+
+fn resolve_ip_recursive_v6(
+    dev: &Device,
+    vrf: Option<&str>,
+    vrf_statics: &[StaticRouteV6],
+    target_ip: Ipv6Addr,
+    depth: u8,
+    visited: &mut BTreeSet<Ipv6Addr>,
+) -> Option<(Ipv6Addr, String)> {
+    if let Some(ifn) = resolve_direct_v6(dev, vrf, target_ip) {
+        return Some((target_ip, ifn));
+    }
+    if depth == 0 || !visited.insert(target_ip) {
+        return None;
+    }
+
+    enum CandV6<'a> {
+        Dyn(&'a DynamicRouteV6),
+        Static(&'a StaticRouteV6),
+    }
+
+    let mut cands: Vec<(std::cmp::Reverse<u8>, u32, u32, CandV6<'_>)> = Vec::new();
+    for dr in &dev.dynamic_routes_v6 {
+        if dr.vrf.as_deref() == vrf
+            && !matches!(
+                dr.protocol,
+                RoutingProtocol::Ldp | RoutingProtocol::Aggregate | RoutingProtocol::Generate
+            )
+            && !matches!(dr.egress_if.as_str(), "Discard" | "Reject" | "")
+            && dr.prefix.contains(target_ip)
+        {
+            cands.push((
+                std::cmp::Reverse(dr.prefix.prefix_len),
+                dr.preference,
+                dr.metric,
+                CandV6::Dyn(dr),
+            ));
+        }
+    }
+    for sr in vrf_statics {
+        if sr.prefix.contains(target_ip) && matches!(sr.next_hop, RouteNextHopV6::Ip(_)) {
+            cands.push((
+                std::cmp::Reverse(sr.prefix.prefix_len),
+                sr.preference,
+                0,
+                CandV6::Static(sr),
+            ));
+        }
+    }
+    cands.sort_by_key(|(rlen, pref, metric, _)| (*rlen, *pref, *metric));
+
+    let mut resolved = None;
+    for (_, _, _, cand) in cands {
+        match cand {
+            CandV6::Dyn(dr) => {
+                let eff_nh = if dr.next_hop_ip.is_unspecified() {
+                    target_ip
+                } else {
+                    dr.next_hop_ip
+                };
+                resolved = Some((eff_nh, dr.egress_if.clone()));
+                break;
+            }
+            CandV6::Static(sr) => {
+                if let RouteNextHopV6::Ip(nh) = &sr.next_hop {
+                    if let Some(ifn) = resolve_direct_v6(dev, vrf, *nh) {
+                        resolved = Some((*nh, ifn));
+                        break;
+                    }
+                    if sr.resolve {
+                        if let Some(res) = resolve_ip_recursive_v6(
+                            dev,
+                            vrf,
+                            vrf_statics,
+                            *nh,
+                            depth - 1,
+                            visited,
+                        ) {
+                            resolved = Some(res);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    visited.remove(&target_ip);
+    resolved
+}
+
+fn resolve_static_route_v6_with_table(
+    dev: &Device,
+    vrf: Option<&str>,
+    vrf_statics: &[StaticRouteV6],
+    sr: &StaticRouteV6,
+) -> Option<(Ipv6Addr, String)> {
+    match &sr.next_hop {
+        RouteNextHopV6::Ip(nh) => {
+            if let Some(ifn) = resolve_direct_v6(dev, vrf, *nh) {
+                return Some((*nh, ifn));
+            }
+            if !sr.resolve {
+                return None;
+            }
+            let mut visited = BTreeSet::new();
+            resolve_ip_recursive_v6(dev, vrf, vrf_statics, *nh, 8, &mut visited)
+        }
+        RouteNextHopV6::Discard => Some((Ipv6Addr::UNSPECIFIED, "Discard".to_string())),
+        RouteNextHopV6::Reject => Some((Ipv6Addr::UNSPECIFIED, "Reject".to_string())),
+        RouteNextHopV6::NextTable(_) => None,
+    }
+}
+
+/// Resolves an IPv6 static route's forwarding `(next_hop_ip, egress_if)` within `vrf`, supporting
+/// `resolve` with depth-8 multi-hop recursion across direct, static(`resolve`), and dynamic routes.
+pub fn resolve_static_route_v6(
     dev: &Device,
     vrf: Option<&str>,
     sr: &StaticRouteV6,
@@ -183,28 +403,16 @@ fn resolve_static_route_v6(
             if !sr.resolve {
                 return None;
             }
-            dev.dynamic_routes_v6
-                .iter()
-                .filter(|dr| {
-                    dr.vrf.as_deref() == vrf
-                        && !matches!(
-                            dr.protocol,
-                            RoutingProtocol::Ldp
-                                | RoutingProtocol::Aggregate
-                                | RoutingProtocol::Generate
-                        )
-                        && !matches!(dr.egress_if.as_str(), "Discard" | "Reject" | "")
-                        && dr.prefix.contains(*nh)
-                })
-                .min_by_key(|dr| (std::cmp::Reverse(dr.prefix.prefix_len), dr.preference, dr.metric))
-                .map(|dr| {
-                    let eff_nh = if dr.next_hop_ip.is_unspecified() {
-                        *nh
-                    } else {
-                        dr.next_hop_ip
-                    };
-                    (eff_nh, dr.egress_if.clone())
-                })
+            let owned_vrf_statics = vrf
+                .map(|v| crate::protocols::ospf::static_routes_v6_in_vrf(dev, Some(v)))
+                .unwrap_or_default();
+            let table: &[StaticRouteV6] = if vrf.is_some() {
+                &owned_vrf_statics
+            } else {
+                &dev.static_routes_v6
+            };
+            let mut visited = BTreeSet::new();
+            resolve_ip_recursive_v6(dev, vrf, table, *nh, 8, &mut visited)
         }
         RouteNextHopV6::Discard => Some((Ipv6Addr::UNSPECIFIED, "Discard".to_string())),
         RouteNextHopV6::Reject => Some((Ipv6Addr::UNSPECIFIED, "Reject".to_string())),
@@ -212,82 +420,14 @@ fn resolve_static_route_v6(
     }
 }
 
+/// Returns true iff an IPv6 static route is active (directly connected, Discard/Reject,
+/// or recursively resolvable via `resolve` within 8 hops).
+pub fn is_static_route_active_v6(dev: &Device, vrf: Option<&str>, sr: &StaticRouteV6) -> bool {
+    resolve_static_route_v6(dev, vrf, sr).is_some()
+}
+
 fn parse_vrf_static_routes_v6(active: &ConfigNode, vrf: &str) -> Vec<StaticRouteV6> {
-    let mut out = Vec::new();
-    let rib_name = format!("{vrf}.inet6.0");
-    let paths: [Vec<String>; 2] = [
-        vec![
-            "routing-instances".into(),
-            vrf.into(),
-            "routing-options".into(),
-            "rib".into(),
-            rib_name,
-            "static".into(),
-            "route".into(),
-        ],
-        vec![
-            "routing-instances".into(),
-            vrf.into(),
-            "routing-options".into(),
-            "static".into(),
-            "route".into(),
-        ],
-    ];
-    for p in &paths {
-        let Some(snode) = active.get_path(p).filter(|n| n.active) else {
-            continue;
-        };
-        for (pfx_str, rnode) in snode.ordered_children() {
-            if !rnode.active {
-                continue;
-            }
-            let Ok(prefix) = pfx_str.parse::<Ipv6Cidr>() else {
-                continue;
-            };
-            let pref = rnode
-                .children
-                .get("preference")
-                .filter(|n| n.active)
-                .and_then(first_active_key)
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(5);
-            let route_resolve = rnode.children.get("resolve").is_some_and(|n| n.active);
-            if rnode.children.get("discard").is_some_and(|n| n.active) {
-                out.push(StaticRouteV6 {
-                    prefix,
-                    next_hop: RouteNextHopV6::Discard,
-                    preference: pref,
-                    resolve: false,
-                });
-            }
-            if rnode.children.get("reject").is_some_and(|n| n.active) {
-                out.push(StaticRouteV6 {
-                    prefix,
-                    next_hop: RouteNextHopV6::Reject,
-                    preference: pref,
-                    resolve: false,
-                });
-            }
-            if let Some(nh_node) = rnode.children.get("next-hop").filter(|n| n.active) {
-                for (nh_str, c) in nh_node.ordered_children() {
-                    if !c.active {
-                        continue;
-                    }
-                    if let Ok(ip) = nh_str.parse::<Ipv6Addr>() {
-                        let nh_resolve =
-                            route_resolve || c.children.get("resolve").is_some_and(|n| n.active);
-                        out.push(StaticRouteV6 {
-                            prefix,
-                            next_hop: RouteNextHopV6::Ip(ip),
-                            preference: pref,
-                            resolve: nh_resolve,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    out
+    parse_vrf_static_routes_v6_from_node(active, vrf)
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +457,7 @@ struct RouteSnapshotV6 {
     as_path: Vec<u32>,
     local_pref: u32,
     med: u32,
+    communities: Vec<String>,
     ecmp_next_hops: Vec<(Ipv6Addr, String)>,
     origin_vrf: Option<Option<String>>,
 }
@@ -490,6 +631,7 @@ fn collect_active_routes_v6(
                 as_path: Vec::new(),
                 local_pref: 100,
                 med: 0,
+                communities: Vec::new(),
                 ecmp_next_hops: Vec::new(),
                 origin_vrf: None,
             });
@@ -505,7 +647,7 @@ fn collect_active_routes_v6(
         &dev.static_routes_v6
     };
     for sr in static_slice {
-        if let Some((nh_ip, eif)) = resolve_static_route_v6(dev, vrf, sr) {
+        if let Some((nh_ip, eif)) = resolve_static_route_v6_with_table(dev, vrf, static_slice, sr) {
             consider(RouteSnapshotV6 {
                 prefix: sr.prefix,
                 protocol: RoutingProtocol::Static,
@@ -516,6 +658,7 @@ fn collect_active_routes_v6(
                 as_path: Vec::new(),
                 local_pref: 100,
                 med: 0,
+                communities: Vec::new(),
                 ecmp_next_hops: Vec::new(),
                 origin_vrf: None,
             });
@@ -543,6 +686,17 @@ fn collect_active_routes_v6(
         if !include_leaked && leaked_origin.is_some() {
             continue;
         }
+        let comms = if matches!(
+            dr.protocol,
+            RoutingProtocol::Aggregate | RoutingProtocol::Generate
+        ) {
+            dev.aggregate_communities
+                .get(&(dr.vrf.clone(), dr.prefix.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         consider(RouteSnapshotV6 {
             prefix: dr.prefix,
             protocol: dr.protocol,
@@ -553,6 +707,7 @@ fn collect_active_routes_v6(
             as_path: dr.as_path.clone(),
             local_pref: dr.local_pref,
             med: dr.med,
+            communities: comms,
             ecmp_next_hops: dr.ecmp_next_hops.clone(),
             origin_vrf: leaked_origin.cloned(),
         });
@@ -578,6 +733,21 @@ enum RibGroupBindingKind {
     StaticV4,
     StaticV6,
     Protocol(RoutingProtocol),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RibGroupFamily {
+    Inet,
+    Inet6,
+    Any,
+}
+
+#[derive(Debug, Clone)]
+struct RibGroupBinding {
+    kind: RibGroupBindingKind,
+    binding_vrf: Option<String>,
+    binding_family: RibGroupFamily,
+    rg_name: String,
 }
 
 fn parse_rib_groups(active: &ConfigNode) -> BTreeMap<String, RibGroupDef> {
@@ -627,9 +797,10 @@ fn parse_rib_groups(active: &ConfigNode) -> BTreeMap<String, RibGroupDef> {
 }
 
 fn collect_rib_group_bindings_from_scope(
+    scope_vrf: Option<String>,
     ro: Option<&ConfigNode>,
     protos: Option<&ConfigNode>,
-    out: &mut Vec<(RibGroupBindingKind, String)>,
+    out: &mut Vec<RibGroupBinding>,
 ) {
     if let Some(ro_node) = ro.filter(|n| n.active) {
         if let Some(ir) = ro_node
@@ -645,7 +816,12 @@ fn collect_rib_group_bindings_from_scope(
                 .filter(|n| n.active)
                 .and_then(first_active_key)
             {
-                out.push((RibGroupBindingKind::DirectV4, rg.clone()));
+                out.push(RibGroupBinding {
+                    kind: RibGroupBindingKind::DirectV4,
+                    binding_vrf: scope_vrf.clone(),
+                    binding_family: RibGroupFamily::Inet,
+                    rg_name: rg.clone(),
+                });
             }
             if let Some(rg) = ir
                 .children
@@ -653,7 +829,12 @@ fn collect_rib_group_bindings_from_scope(
                 .filter(|n| n.active)
                 .and_then(first_active_key)
             {
-                out.push((RibGroupBindingKind::DirectV6, rg.clone()));
+                out.push(RibGroupBinding {
+                    kind: RibGroupBindingKind::DirectV6,
+                    binding_vrf: scope_vrf.clone(),
+                    binding_family: RibGroupFamily::Inet6,
+                    rg_name: rg.clone(),
+                });
             }
         }
         if let Some(rg) = ro_node
@@ -664,7 +845,12 @@ fn collect_rib_group_bindings_from_scope(
             .filter(|n| n.active)
             .and_then(first_active_key)
         {
-            out.push((RibGroupBindingKind::StaticV4, rg.clone()));
+            out.push(RibGroupBinding {
+                kind: RibGroupBindingKind::StaticV4,
+                binding_vrf: scope_vrf.clone(),
+                binding_family: RibGroupFamily::Inet,
+                rg_name: rg.clone(),
+            });
         }
         if let Some(ribs) = ro_node.children.get("rib").filter(|n| n.active) {
             for (rname, rnode) in ribs.ordered_children() {
@@ -679,27 +865,35 @@ fn collect_rib_group_bindings_from_scope(
                     .filter(|n| n.active)
                     .and_then(first_active_key)
                 {
-                    let is_v6 = rname == "inet6.0" || rname.ends_with(".inet6.0");
-                    out.push((
-                        if is_v6 {
-                            RibGroupBindingKind::StaticV6
-                        } else {
-                            RibGroupBindingKind::StaticV4
-                        },
-                        rg.clone(),
-                    ));
+                    if let Some((is_v6, rib_vrf)) = parse_rib_table_name(rname) {
+                        let eff_vrf = rib_vrf.or_else(|| scope_vrf.clone());
+                        out.push(RibGroupBinding {
+                            kind: if is_v6 {
+                                RibGroupBindingKind::StaticV6
+                            } else {
+                                RibGroupBindingKind::StaticV4
+                            },
+                            binding_vrf: eff_vrf,
+                            binding_family: if is_v6 {
+                                RibGroupFamily::Inet6
+                            } else {
+                                RibGroupFamily::Inet
+                            },
+                            rg_name: rg.clone(),
+                        });
+                    }
                 }
             }
         }
     }
 
     if let Some(pnode) = protos.filter(|n| n.active) {
-        for (pname, rproto) in [
-            ("ospf", RoutingProtocol::Ospf),
-            ("ospf3", RoutingProtocol::Ospf),
-            ("isis", RoutingProtocol::Isis),
-            ("rip", RoutingProtocol::Rip),
-            ("bgp", RoutingProtocol::Bgp),
+        for (pname, rproto, pfamily) in [
+            ("ospf", RoutingProtocol::Ospf, RibGroupFamily::Inet),
+            ("ospf3", RoutingProtocol::Ospf, RibGroupFamily::Inet6),
+            ("isis", RoutingProtocol::Isis, RibGroupFamily::Any),
+            ("rip", RoutingProtocol::Rip, RibGroupFamily::Inet),
+            ("bgp", RoutingProtocol::Bgp, RibGroupFamily::Any),
         ] {
             let Some(pn) = pnode.children.get(pname).filter(|n| n.active) else {
                 continue;
@@ -713,25 +907,49 @@ fn collect_rib_group_bindings_from_scope(
                 .filter(|n| n.active)
                 .and_then(first_active_key)
             {
-                out.push((RibGroupBindingKind::Protocol(rproto), rg.clone()));
+                out.push(RibGroupBinding {
+                    kind: RibGroupBindingKind::Protocol(rproto),
+                    binding_vrf: scope_vrf.clone(),
+                    binding_family: pfamily,
+                    rg_name: rg.clone(),
+                });
             }
             if pname == "bgp" {
+                let collect_bgp_family_rgs =
+                    |fam: &ConfigNode, bindings: &mut Vec<RibGroupBinding>| {
+                        for (fname, fnode) in fam.ordered_children() {
+                            if !fnode.active {
+                                continue;
+                            }
+                            let fam_kind = match fname.as_str() {
+                                "inet" | "inet-vpn" => Some(RibGroupFamily::Inet),
+                                "inet6" | "inet6-vpn" => Some(RibGroupFamily::Inet6),
+                                _ => None,
+                            };
+                            let Some(bfam) = fam_kind else {
+                                continue;
+                            };
+                            for sub in ["unicast", "labeled-unicast"] {
+                                if let Some(rg) = fnode
+                                    .children
+                                    .get(sub)
+                                    .filter(|n| n.active)
+                                    .and_then(|u| u.children.get("rib-group"))
+                                    .filter(|n| n.active)
+                                    .and_then(first_active_key)
+                                {
+                                    bindings.push(RibGroupBinding {
+                                        kind: RibGroupBindingKind::Protocol(RoutingProtocol::Bgp),
+                                        binding_vrf: scope_vrf.clone(),
+                                        binding_family: bfam,
+                                        rg_name: rg.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    };
                 if let Some(fam) = pn.children.get("family").filter(|n| n.active) {
-                    for (_, fnode) in fam.ordered_children() {
-                        if !fnode.active {
-                            continue;
-                        }
-                        if let Some(rg) = fnode
-                            .children
-                            .get("unicast")
-                            .filter(|n| n.active)
-                            .and_then(|u| u.children.get("rib-group"))
-                            .filter(|n| n.active)
-                            .and_then(first_active_key)
-                        {
-                            out.push((RibGroupBindingKind::Protocol(RoutingProtocol::Bgp), rg.clone()));
-                        }
-                    }
+                    collect_bgp_family_rgs(fam, out);
                 }
                 if let Some(groups) = pn.children.get("group").filter(|n| n.active) {
                     for (_, gnode) in groups.ordered_children() {
@@ -744,27 +962,15 @@ fn collect_rib_group_bindings_from_scope(
                             .filter(|n| n.active)
                             .and_then(first_active_key)
                         {
-                            out.push((RibGroupBindingKind::Protocol(RoutingProtocol::Bgp), rg.clone()));
+                            out.push(RibGroupBinding {
+                                kind: RibGroupBindingKind::Protocol(RoutingProtocol::Bgp),
+                                binding_vrf: scope_vrf.clone(),
+                                binding_family: RibGroupFamily::Any,
+                                rg_name: rg.clone(),
+                            });
                         }
                         if let Some(fam) = gnode.children.get("family").filter(|n| n.active) {
-                            for (_, fnode) in fam.ordered_children() {
-                                if !fnode.active {
-                                    continue;
-                                }
-                                if let Some(rg) = fnode
-                                    .children
-                                    .get("unicast")
-                                    .filter(|n| n.active)
-                                    .and_then(|u| u.children.get("rib-group"))
-                                    .filter(|n| n.active)
-                                    .and_then(first_active_key)
-                                {
-                                    out.push((
-                                        RibGroupBindingKind::Protocol(RoutingProtocol::Bgp),
-                                        rg.clone(),
-                                    ));
-                                }
-                            }
+                            collect_bgp_family_rgs(fam, out);
                         }
                     }
                 }
@@ -816,16 +1022,18 @@ pub fn recompute_rib_groups_and_instance_leaking(topo: &mut Topology) {
         let rib_groups = parse_rib_groups(&active);
         let mut bindings = Vec::new();
         collect_rib_group_bindings_from_scope(
+            None,
             active.children.get("routing-options"),
             active.children.get("protocols"),
             &mut bindings,
         );
         if let Some(ris) = active.children.get("routing-instances").filter(|n| n.active) {
-            for (_, rnode) in ris.ordered_children() {
+            for (rname, rnode) in ris.ordered_children() {
                 if !rnode.active {
                     continue;
                 }
                 collect_rib_group_bindings_from_scope(
+                    Some(rname.clone()),
                     rnode.children.get("routing-options"),
                     rnode.children.get("protocols"),
                     &mut bindings,
@@ -884,9 +1092,9 @@ pub fn recompute_rib_groups_and_instance_leaking(topo: &mut Topology) {
         let mut new_v4: Vec<(DynamicRoute, Option<String>)> = Vec::new();
         let mut new_v6: Vec<(DynamicRouteV6, Option<String>)> = Vec::new();
 
-        // A. Process rib-groups
-        for (kind, rg_name) in bindings {
-            let Some(rg) = rib_groups.get(&rg_name) else {
+        // A. Process rib-groups (strictly require import-rib[0] to match BOTH binding instance & family)
+        for binding in bindings {
+            let Some(rg) = rib_groups.get(&binding.rg_name) else {
                 continue;
             };
             if rg.import_ribs.len() < 2 {
@@ -895,17 +1103,18 @@ pub fn recompute_rib_groups_and_instance_leaking(topo: &mut Topology) {
             let Some((src_is_v6, src_vrf)) = parse_rib_table_name(&rg.import_ribs[0]) else {
                 continue;
             };
-            if !vrf_exists(dev, src_vrf.as_deref()) {
+            if src_vrf != binding.binding_vrf || !vrf_exists(dev, src_vrf.as_deref()) {
                 continue;
             }
-            let family_matches = match kind {
-                RibGroupBindingKind::DirectV4 | RibGroupBindingKind::StaticV4 => !src_is_v6,
-                RibGroupBindingKind::DirectV6 | RibGroupBindingKind::StaticV6 => src_is_v6,
-                RibGroupBindingKind::Protocol(_) => true,
+            let family_matches = match binding.binding_family {
+                RibGroupFamily::Inet => !src_is_v6,
+                RibGroupFamily::Inet6 => src_is_v6,
+                RibGroupFamily::Any => true,
             };
             if !family_matches {
                 continue;
             }
+            let kind = binding.kind;
             let proto_matches = |p: RoutingProtocol| -> bool {
                 match kind {
                     RibGroupBindingKind::DirectV4 | RibGroupBindingKind::DirectV6 => {
@@ -1015,7 +1224,7 @@ pub fn recompute_rib_groups_and_instance_leaking(topo: &mut Topology) {
                                 },
                                 source_instance: Some(src_inst_label),
                                 as_path: &c.as_path,
-                                communities: &[],
+                                communities: &c.communities,
                             };
                             if !eval_policy_chain_v6(&pol_opts, &rg.import_policies, c.prefix, &ctx) {
                                 continue;
@@ -1184,7 +1393,7 @@ pub fn recompute_rib_groups_and_instance_leaking(topo: &mut Topology) {
                             },
                             source_instance: Some(src_inst_label),
                             as_path: &c.as_path,
-                            communities: &[],
+                            communities: &c.communities,
                         };
                         if !src_exp.is_empty()
                             && !eval_policy_chain_v6(&pol_opts, src_exp, c.prefix, &ctx)
@@ -1266,6 +1475,105 @@ pub fn recompute_rib_groups_and_instance_leaking(topo: &mut Topology) {
 // 2. AGGREGATE & GENERATE ROUTES
 // ============================================================================
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AggregateRouteMeta {
+    pub origin: Option<String>,
+    pub atomic_aggregate: bool,
+    pub tag: Option<u32>,
+}
+
+/// Looks up configured `as-path origin`, `as-path atomic-aggregate`, and `tag` attributes
+/// for an `aggregate` or `generate` route on `dev` in `(vrf, is_v6)` matching `prefix_str`.
+pub fn lookup_aggregate_meta(
+    dev: &Device,
+    vrf: Option<&str>,
+    prefix_str: &str,
+    is_v6: bool,
+) -> AggregateRouteMeta {
+    let Some(active_cow) = expanded_active(dev) else {
+        return AggregateRouteMeta::default();
+    };
+    let active = active_cow.as_ref();
+    let mut scopes: Vec<(bool, &ConfigNode)> = Vec::new();
+    let ro_opt = match vrf {
+        None => active.children.get("routing-options").filter(|n| n.active),
+        Some(ri) => active
+            .get_path(&[
+                "routing-instances".into(),
+                ri.to_string(),
+                "routing-options".into(),
+            ])
+            .filter(|n| n.active),
+    };
+    if let Some(ro) = ro_opt {
+        if !is_v6 {
+            for (kw, is_gen) in [("aggregate", false), ("generate", true)] {
+                if let Some(n) = ro.children.get(kw).filter(|n| n.active) {
+                    scopes.push((is_gen, n));
+                }
+            }
+        }
+        if let Some(ribs) = ro.children.get("rib").filter(|n| n.active) {
+            for (rname, rnode) in ribs.ordered_children() {
+                if !rnode.active {
+                    continue;
+                }
+                let Some((rib_v6, rib_vrf)) = parse_rib_table_name(rname) else {
+                    continue;
+                };
+                if rib_v6 == is_v6 && rib_vrf.as_deref().or(vrf) == vrf {
+                    for (kw, is_gen) in [("aggregate", false), ("generate", true)] {
+                        if let Some(n) = rnode.children.get(kw).filter(|n| n.active) {
+                            scopes.push((is_gen, n));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (is_gen, node) in scopes {
+        let base_defaults = AggGenAttrs::default_for(is_gen);
+        let defaults = node
+            .children
+            .get("defaults")
+            .filter(|n| n.active)
+            .map(|d| parse_agg_gen_attrs(d, &base_defaults))
+            .unwrap_or(base_defaults);
+        let Some(routes_node) = node.children.get("route").filter(|n| n.active) else {
+            continue;
+        };
+        for (pfx_s, rnode) in routes_node.ordered_children() {
+            if !rnode.active {
+                continue;
+            }
+            let normalized = if !is_v6 {
+                pfx_s
+                    .parse::<Ipv4Cidr>()
+                    .ok()
+                    .map(|c| c.network_cidr().to_string())
+            } else {
+                pfx_s.parse::<Ipv6Cidr>().ok().map(|c| {
+                    let net = Ipv6Addr::from(u128::from(c.addr) & c.mask_u128());
+                    Ipv6Cidr {
+                        addr: net,
+                        prefix_len: c.prefix_len,
+                    }
+                    .to_string()
+                })
+            };
+            if normalized.as_deref() == Some(prefix_str) {
+                let attrs = parse_agg_gen_attrs(rnode, &defaults);
+                return AggregateRouteMeta {
+                    origin: attrs.origin,
+                    atomic_aggregate: attrs.atomic_aggregate,
+                    tag: attrs.tag,
+                };
+            }
+        }
+    }
+    AggregateRouteMeta::default()
+}
+
 #[derive(Debug, Clone)]
 struct AggGenAttrs {
     preference: u32,
@@ -1276,19 +1584,27 @@ struct AggGenAttrs {
     policies: Vec<String>,
     communities: Vec<String>,
     as_path: Vec<u32>,
+    origin: Option<String>,
+    atomic_aggregate: bool,
+    tag: Option<u32>,
 }
 
-impl Default for AggGenAttrs {
-    fn default() -> Self {
+impl AggGenAttrs {
+    fn default_for(is_gen: bool) -> Self {
         Self {
             preference: 130,
             metric: 0,
             discard: false,
-            reject: false,
+            // Authentic Junos OS: bare `aggregate` defaults to `Reject` (only explicit `discard`
+            // switches to `Discard`); bare `generate` forwards via primary contributor next-hop.
+            reject: !is_gen,
             passive: false,
             policies: Vec::new(),
             communities: Vec::new(),
             as_path: Vec::new(),
+            origin: None,
+            atomic_aggregate: false,
+            tag: None,
         }
     }
 }
@@ -1313,12 +1629,21 @@ fn parse_agg_gen_attrs(node: &ConfigNode, base: &AggGenAttrs) -> AggGenAttrs {
     {
         out.metric = m;
     }
-    if node.children.get("reject").is_some_and(|n| n.active) {
-        out.reject = true;
-        out.discard = false;
-    } else if node.children.get("discard").is_some_and(|n| n.active) {
+    if let Some(t) = node
+        .children
+        .get("tag")
+        .filter(|n| n.active)
+        .and_then(first_active_key)
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        out.tag = Some(t);
+    }
+    if node.children.get("discard").is_some_and(|n| n.active) {
         out.discard = true;
         out.reject = false;
+    } else if node.children.get("reject").is_some_and(|n| n.active) {
+        out.reject = true;
+        out.discard = false;
     }
     if node.children.get("passive").is_some_and(|n| n.active) {
         out.passive = true;
@@ -1339,6 +1664,23 @@ fn parse_agg_gen_attrs(node: &ConfigNode, base: &AggGenAttrs) -> AggGenAttrs {
         }
     }
     if let Some(ap_node) = node.children.get("as-path").filter(|n| n.active) {
+        if ap_node
+            .children
+            .get("atomic-aggregate")
+            .is_some_and(|n| n.active)
+        {
+            out.atomic_aggregate = true;
+        }
+        if let Some(orig) = ap_node
+            .children
+            .get("origin")
+            .filter(|n| n.active)
+            .and_then(first_active_key)
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "igp" | "egp" | "incomplete"))
+        {
+            out.origin = Some(orig);
+        }
         if let Some(path_node) = ap_node.children.get("path").filter(|n| n.active) {
             out.as_path.clear();
             for k in active_keys_ordered(path_node) {
@@ -1479,12 +1821,13 @@ pub fn recompute_aggregate_and_generate(topo: &mut Topology) {
             if !vrf_exists(dev, vrf.as_deref()) {
                 continue;
             }
+            let base_defaults = AggGenAttrs::default_for(is_gen);
             let defaults = node
                 .children
                 .get("defaults")
                 .filter(|n| n.active)
-                .map(|d| parse_agg_gen_attrs(d, &AggGenAttrs::default()))
-                .unwrap_or_default();
+                .map(|d| parse_agg_gen_attrs(d, &base_defaults))
+                .unwrap_or(base_defaults);
             let Some(routes_node) = node.children.get("route").filter(|n| n.active) else {
                 continue;
             };
@@ -1518,11 +1861,12 @@ pub fn recompute_aggregate_and_generate(topo: &mut Topology) {
                             {
                                 return false;
                             }
-                            // For generate routes (unless explicit discard/reject), contributing routes must have a real forwarding next-hop
+                            // For generate routes (unless explicit discard/reject), contributing routes must have a real forwarding next-hop (not Direct/Discard/Reject)
                             if is_gen
                                 && !attrs.discard
                                 && !attrs.reject
-                                && matches!(c.egress_if.as_str(), "Discard" | "Reject" | "")
+                                && (c.protocol == RoutingProtocol::Direct
+                                    || matches!(c.egress_if.as_str(), "Discard" | "Reject" | ""))
                             {
                                 return false;
                             }
@@ -1554,9 +1898,9 @@ pub fn recompute_aggregate_and_generate(topo: &mut Topology) {
                     contribs.sort_by_key(|c| {
                         (
                             c.preference,
-                            c.metric,
                             u32::from(c.prefix.addr),
                             c.prefix.prefix_len,
+                            c.metric,
                         )
                     });
 
@@ -1567,10 +1911,10 @@ pub fn recompute_aggregate_and_generate(topo: &mut Topology) {
                     let (nh_ip, egress_if, gen_origin) = if !is_gen {
                         (
                             Ipv4Addr::UNSPECIFIED,
-                            if attrs.reject {
-                                "Reject".to_string()
-                            } else {
+                            if attrs.discard {
                                 "Discard".to_string()
+                            } else {
+                                "Reject".to_string()
                             },
                             None,
                         )
@@ -1656,7 +2000,8 @@ pub fn recompute_aggregate_and_generate(topo: &mut Topology) {
                             if is_gen
                                 && !attrs.discard
                                 && !attrs.reject
-                                && matches!(c.egress_if.as_str(), "Discard" | "Reject" | "")
+                                && (c.protocol == RoutingProtocol::Direct
+                                    || matches!(c.egress_if.as_str(), "Discard" | "Reject" | ""))
                             {
                                 return false;
                             }
@@ -1674,7 +2019,7 @@ pub fn recompute_aggregate_and_generate(topo: &mut Topology) {
                                     },
                                     source_instance: Some(inst_label),
                                     as_path: &c.as_path,
-                                    communities: &[],
+                                    communities: &c.communities,
                                 };
                                 if !eval_policy_chain_v6(&pol_opts, &attrs.policies, c.prefix, &ctx)
                                 {
@@ -1688,9 +2033,9 @@ pub fn recompute_aggregate_and_generate(topo: &mut Topology) {
                     contribs.sort_by_key(|c| {
                         (
                             c.preference,
-                            c.metric,
                             u128::from(c.prefix.addr),
                             c.prefix.prefix_len,
+                            c.metric,
                         )
                     });
 
@@ -1701,10 +2046,10 @@ pub fn recompute_aggregate_and_generate(topo: &mut Topology) {
                     let (nh_ip, egress_if, gen_origin) = if !is_gen {
                         (
                             Ipv6Addr::UNSPECIFIED,
-                            if attrs.reject {
-                                "Reject".to_string()
-                            } else {
+                            if attrs.discard {
                                 "Discard".to_string()
+                            } else {
+                                "Reject".to_string()
                             },
                             None,
                         )
@@ -1736,7 +2081,13 @@ pub fn recompute_aggregate_and_generate(topo: &mut Topology) {
 
                     if let Some(orig) = gen_origin {
                         dev.generate_route_origins
-                            .insert((vrf.clone(), agg_pfx_str, egress_if.clone()), orig);
+                            .insert((vrf.clone(), agg_pfx_str.clone(), egress_if.clone()), orig);
+                    }
+
+                    let resolved_comms = resolve_community_tokens(&pol_opts, &attrs.communities);
+                    if !resolved_comms.is_empty() {
+                        dev.aggregate_communities
+                            .insert((vrf.clone(), agg_pfx_str), resolved_comms);
                     }
 
                     dev.dynamic_routes_v6.push(DynamicRouteV6 {

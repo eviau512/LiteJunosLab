@@ -370,6 +370,7 @@ pub fn operational_candidates(
                     opt("dhcp", "Clear DHCP information"),
                     opt("firewall", "Clear firewall counters"),
                     opt("ospf", "Clear Open Shortest Path First information"),
+                    opt("ospf3", "Clear Open Shortest Path First version 3 (IPv6) information"),
                 ]);
             }
             if dev.kind == DeviceKind::Srx {
@@ -551,6 +552,65 @@ pub fn operational_candidates(
                                     .map(|ri| opt(ri, "OSPF routing instance"))
                                     .collect();
                                 v.push(opt("<instance-name>", "OSPF instance name"));
+                                v
+                            }
+                            SubMatch::Exact("interface") | SubMatch::Unique("interface") => {
+                                all_logical_and_phys_ifs(dev)
+                            }
+                            SubMatch::Ambiguous(m) => m,
+                            _ => vec![opt("[Enter]", "Execute this command")],
+                        };
+                    }
+                }
+                "ospf3" if dev.kind.is_l3_capable() => {
+                    let ospf3_opts = vec![
+                        opt("database", "Clear OSPFv3 database entries"),
+                        opt("io-statistics", "Clear OSPFv3 I/O statistics"),
+                        opt("neighbor", "Clear OSPFv3 neighbor session"),
+                        opt("overload", "Clear overload bit and rebuild LSAs"),
+                        opt("statistics", "Clear OSPFv3 statistics"),
+                    ];
+                    if depth == 2 {
+                        return ospf3_opts;
+                    }
+                    let s2 = tokens.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                    let r2 = match match_subcommand(&s2, &ospf3_opts) {
+                        SubMatch::Exact(r) | SubMatch::Unique(r) => r,
+                        SubMatch::Ambiguous(m) => return if depth == 3 { m } else { Vec::new() },
+                        SubMatch::None => return Vec::new(),
+                    };
+                    if depth == 3 && r2 == "neighbor" {
+                        return vec![
+                            opt("[Enter]", "Execute this command"),
+                            opt("<neighbor>", "Router ID or interface of OSPFv3 neighbor"),
+                            opt("all", "Clear all OSPFv3 neighbors"),
+                            opt("area", "OSPFv3 area ID"),
+                            opt("instance", "Name of OSPFv3 instance"),
+                            opt("interface", "Name of logical interface"),
+                        ];
+                    }
+                    if depth == 3 {
+                        return vec![opt("[Enter]", "Execute this command")];
+                    }
+                    if depth == 4 && r2 == "neighbor" {
+                        let s3 = tokens.get(3).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                        let nbr_opts = vec![
+                            opt("all", "Clear all OSPFv3 neighbors"),
+                            opt("area", "OSPFv3 area ID"),
+                            opt("instance", "Name of OSPFv3 instance"),
+                            opt("interface", "Name of logical interface"),
+                        ];
+                        return match match_subcommand(&s3, &nbr_opts) {
+                            SubMatch::Exact("area") | SubMatch::Unique("area") => {
+                                vec![opt("<area-id>", "OSPFv3 area ID (e.g. 0.0.0.0)")]
+                            }
+                            SubMatch::Exact("instance") | SubMatch::Unique("instance") => {
+                                let mut v: Vec<_> = dev
+                                    .routing_instances
+                                    .keys()
+                                    .map(|ri| opt(ri, "OSPFv3 routing instance"))
+                                    .collect();
+                                v.push(opt("<instance-name>", "OSPFv3 instance name"));
                                 v
                             }
                             SubMatch::Exact("interface") | SubMatch::Unique("interface") => {
@@ -3460,7 +3520,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             {
                 return match low.as_str() {
                     "discard" | "reject" | "resolve" | "no-readvertise" | "active" | "passive"
-                    | "brief" => StmtKind::FlagLeaf,
+                    | "brief" | "full" => StmtKind::FlagLeaf,
                     "next-hop" | "preference" | "qualified-next-hop" | "metric" | "tag"
                     | "next-table" | "policy" | "community" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
@@ -3679,13 +3739,10 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             }
             if p_last == "isis" {
                 return match low.as_str() {
-                    "overload" => StmtKind::FlagLeaf,
+                    "no-ipv6-unicast" | "overload" => StmtKind::FlagLeaf,
                     "export" | "rib-group" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
-            }
-            if p_last == "topologies" && parent.iter().any(|s| s == "isis") {
-                return StmtKind::FlagLeaf;
             }
             if parent.len() == 4
                 && parent[1].eq_ignore_ascii_case("isis")
@@ -6114,6 +6171,7 @@ fn protocols_candidates(
                     opt("export", "Export policy name"),
                     opt("interface", "IS-IS enabled interface"),
                     opt("level", "Configure IS-IS level options"),
+                    opt("no-ipv6-unicast", "Disable IPv6 unicast routing in IS-IS"),
                     opt("overload", "Set overload bit"),
                     opt("rib-group", "Routing table group for importing IS-IS routes"),
                     opt("topologies", "Configure IS-IS multi-topology routing"),
@@ -6134,7 +6192,17 @@ fn protocols_candidates(
                 };
             }
             if rel.len() == 4 && rel[2] == "topologies" && rel[3] == "ipv6-unicast" {
-                return vec![opt("[Enter]", "Enable IPv6 unicast topology")];
+                return vec![
+                    opt("[Enter]", "Enable IPv6 unicast topology"),
+                    opt("disable", "Disable IPv6 unicast topology"),
+                ];
+            }
+            if rel.len() == 5
+                && rel[2] == "topologies"
+                && rel[3] == "ipv6-unicast"
+                && rel[4] == "disable"
+            {
+                return vec![opt("[Enter]", "Disable IPv6 unicast topology")];
             }
             if rel.len() == 4 && rel[2] == "level" {
                 return vec![
@@ -6690,11 +6758,11 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
                         opt("exact", "Match exact prefix"),
                         opt("longer", "Match longer prefixes"),
                         opt("orlonger", "Match prefix or longer"),
+                        opt("prefix-length-range", "Match prefix length range (/lo-/hi)"),
+                        opt("upto", "Match up to maximum prefix length (/len)"),
                     ];
                     if key == "route-filter" {
-                        v.push(opt("prefix-length-range", "Match prefix length range (/lo-/hi)"));
                         v.push(opt("through", "Match through destination prefix"));
-                        v.push(opt("upto", "Match up to maximum prefix length (/len)"));
                     }
                     return v;
                 }
@@ -6720,10 +6788,10 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
                 && (rel[ci + 1] == "route-filter" || rel[ci + 1] == "prefix-list-filter")
             {
                 return match rel[ci + 3].as_str() {
-                    "upto" if rel[ci + 1] == "route-filter" => {
+                    "upto" => {
                         vec![opt("</len>", "Maximum prefix length, e.g. /24")]
                     }
-                    "prefix-length-range" if rel[ci + 1] == "route-filter" => {
+                    "prefix-length-range" => {
                         vec![opt("</lo-/hi>", "Prefix length range, e.g. /22-/24")]
                     }
                     "through" if rel[ci + 1] == "route-filter" => {
@@ -6739,8 +6807,13 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
             }
             if rel.len() == ci + 5
                 && clause == "from"
-                && rel[ci + 1] == "route-filter"
-                && matches!(rel[ci + 3].as_str(), "upto" | "prefix-length-range" | "through")
+                && ((rel[ci + 1] == "route-filter"
+                    && matches!(
+                        rel[ci + 3].as_str(),
+                        "upto" | "prefix-length-range" | "through"
+                    ))
+                    || (rel[ci + 1] == "prefix-list-filter"
+                        && matches!(rel[ci + 3].as_str(), "upto" | "prefix-length-range")))
             {
                 return vec![
                     opt("[Enter]", "Match prefix without inline action"),
@@ -9072,6 +9145,7 @@ fn agg_gen_attr_options() -> Vec<(String, String)> {
         opt("brief", "Do not include full AS path"),
         opt("community", "BGP community value or name"),
         opt("discard", "Drop packets silently"),
+        opt("full", "Include full AS path (AS_SET)"),
         opt("metric", "Route metric"),
         opt("passive", "Keep route installed even without contributing routes"),
         opt("policy", "Contributing route selection policy"),

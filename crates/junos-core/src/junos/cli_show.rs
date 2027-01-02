@@ -2880,17 +2880,21 @@ fn format_route_summary_from_table(
     let mut active = 0usize;
     let mut by_proto: std::collections::BTreeMap<String, (usize, usize)> =
         std::collections::BTreeMap::new();
+    let is_v6_table = table == "inet6.0" || table.ends_with(".inet6.0");
     let mut in_route_block = false;
+    let mut pending_standalone_dest = false;
     for line in text.lines() {
         if line.contains('[') && line.contains('/') && line.contains(']') {
             if let Some(bpos) = line.find('[') {
                 let before = line[..bpos].trim_end();
                 let is_active = before.ends_with('*');
                 let pfx_part = before.trim_end_matches('*').trim();
-                let is_new_dest = !pfx_part.is_empty() && pfx_part != line.trim();
+                let is_new_dest = pending_standalone_dest
+                    || (!pfx_part.is_empty() && pfx_part != line.trim());
                 if is_new_dest || !in_route_block {
                     destinations += 1;
                 }
+                pending_standalone_dest = false;
                 in_route_block = true;
                 let proto = line[bpos + 1..]
                     .split('/')
@@ -2906,7 +2910,13 @@ fn format_route_summary_from_table(
                 }
             }
         } else if line.trim().is_empty() {
-            in_route_block = false;
+            if !is_v6_table {
+                in_route_block = false;
+            }
+            pending_standalone_dest = false;
+        } else if !line.starts_with(' ') && !line.contains(": ") && line.contains('/') {
+            // Standalone IPv6 prefix header line (e.g. `2001:db8:10::/48`) preceding `[Proto/Pref]`
+            pending_standalone_dest = true;
         }
     }
     let rid = dev
@@ -2918,7 +2928,8 @@ fn format_route_summary_from_table(
         "Router ID: {rid}\n\n{table}: {destinations} destinations, {routes} routes ({active} active, 0 holddown, 0 hidden)\n"
     );
     for proto_order in [
-        "Direct", "Local", "Static", "OSPF", "IS-IS", "RIP", "BGP", "LDP", "MPLS",
+        "Direct", "Local", "Static", "Aggregate", "Generate", "OSPF", "OSPF3", "IS-IS", "RIP",
+        "BGP", "LDP", "MPLS",
     ] {
         if let Some((tot, act)) = by_proto.remove(proto_order) {
             out.push_str(&format!("{proto_order:>20}: {tot:>6} routes, {act:>6} active\n"));
@@ -2937,6 +2948,7 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     }
 
     let mut table: Option<String> = None;
+    let mut instance_name: Option<String> = None;
     let mut proto_filter: Option<String> = None;
     let mut prefix_filter: Option<String> = None;
     let mut summary = false;
@@ -2996,7 +3008,7 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                         "error: 'show route table' is not supported on this device platform",
                     );
                 }
-                if table.is_some() {
+                if table.is_some() || instance_name.is_some() {
                     return CliOutput::err(syntax_caret(
                         tokens,
                         arg_start + i,
@@ -3086,7 +3098,7 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                         "error: 'show route instance' is not supported on this device platform",
                     );
                 }
-                if table.is_some() {
+                if table.is_some() || instance_name.is_some() {
                     return CliOutput::err(syntax_caret(
                         tokens,
                         arg_start + i,
@@ -3108,7 +3120,7 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                         "unknown routing instance",
                     ));
                 }
-                table = Some(format!("{inst}.inet.0"));
+                instance_name = Some(inst.clone());
                 i += 2;
             }
             Ok("forwarding-table") => {
@@ -3117,7 +3129,7 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
             }
             Ok(_) => unreachable!(),
             Err(e) if e.contains("ambiguous") => return CliOutput::err(e),
-            Err(_) if table.is_none() && is_known_routing_table(dev, &args[i]) => {
+            Err(_) if table.is_none() && instance_name.is_none() && is_known_routing_table(dev, &args[i]) => {
                 table = Some(args[i].clone());
                 i += 1;
             }
@@ -3132,6 +3144,7 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     }
 
     let is_v6_prefix = prefix_filter.as_deref().is_some_and(|p| p.contains(':'));
+    let is_v4_prefix = prefix_filter.is_some() && !is_v6_prefix;
     let is_ospf3_filter = proto_filter
         .as_deref()
         .is_some_and(|p| p.eq_ignore_ascii_case("ospf3"));
@@ -3141,10 +3154,42 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         "inet.0"
     };
 
+    let instance_tables: Option<Vec<String>> = instance_name.as_ref().map(|ri| {
+        let t4 = format!("{ri}.inet.0");
+        let t6 = format!("{ri}.inet6.0");
+        if is_v6_prefix || is_ospf3_filter {
+            vec![t6]
+        } else if is_v4_prefix {
+            vec![t4]
+        } else {
+            let v4_text = format_routing_table_with_options(
+                dev,
+                Some(&t4),
+                prefix_filter.as_deref(),
+                proto_filter.as_deref(),
+            );
+            let v6_text = format_routing_table_with_options(
+                dev,
+                Some(&t6),
+                prefix_filter.as_deref(),
+                proto_filter.as_deref(),
+            );
+            let has_v4 = !v4_text.ends_with("0 destinations, 0 routes");
+            let has_v6 = !v6_text.ends_with("0 destinations, 0 routes");
+            match (has_v4, has_v6) {
+                (true, true) => vec![t4, t6],
+                (false, true) => vec![t6],
+                _ => vec![t4],
+            }
+        }
+    });
+
     if forwarding_table {
         let mut tables: Vec<String> = Vec::new();
         if let Some(ref t) = table {
             tables.push(t.clone());
+        } else if let Some(ref inst_tbls) = instance_tables {
+            tables.extend(inst_tbls.iter().cloned());
         } else if is_v6_prefix || is_ospf3_filter {
             tables.push("inet6.0".to_string());
         } else {
@@ -3188,6 +3233,20 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     }
 
     if summary {
+        if let Some(ref inst_tbls) = instance_tables {
+            let parts: Vec<String> = inst_tbls
+                .iter()
+                .map(|t| {
+                    format_route_summary_from_table(
+                        dev,
+                        t,
+                        prefix_filter.as_deref(),
+                        proto_filter.as_deref(),
+                    )
+                })
+                .collect();
+            return CliOutput::ok(parts.join("\n"));
+        }
         let target_table = table.as_deref().unwrap_or(default_table);
         return CliOutput::ok(format_route_summary_from_table(
             dev,
@@ -3197,14 +3256,39 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         ));
     }
 
-    let filtered = format_routing_table_with_options(
-        dev,
-        table.as_deref(),
-        prefix_filter.as_deref(),
-        proto_filter.as_deref(),
-    );
+    let table_outputs: Vec<(String, String)> = if let Some(ref inst_tbls) = instance_tables {
+        inst_tbls
+            .iter()
+            .map(|t| {
+                (
+                    t.clone(),
+                    format_routing_table_with_options(
+                        dev,
+                        Some(t),
+                        prefix_filter.as_deref(),
+                        proto_filter.as_deref(),
+                    ),
+                )
+            })
+            .collect()
+    } else {
+        vec![(
+            table.as_deref().unwrap_or(default_table).to_string(),
+            format_routing_table_with_options(
+                dev,
+                table.as_deref(),
+                prefix_filter.as_deref(),
+                proto_filter.as_deref(),
+            ),
+        )]
+    };
 
     if terse {
+        let filtered = table_outputs
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let mut out = String::from("A V Destination        P Prf   Metric 1   Metric 2  Next hop        AS path\n");
         let lines: Vec<&str> = filtered.lines().collect();
         let mut idx = 0usize;
@@ -3272,66 +3356,75 @@ fn show_route(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
     }
 
     if detail {
-        let target_table = table.as_deref().unwrap_or(default_table);
-        let mut out = String::new();
-        let lines: Vec<&str> = filtered.lines().collect();
-        let mut cur_prefix = String::new();
-        let mut cur_proto = String::new();
-        for (idx, line) in lines.iter().enumerate() {
-            if let Some(bpos) = line.find('[') {
-                if line[bpos..].contains('/') && line[bpos..].contains(']') {
-                    let pfx_part = line[..bpos].trim_end_matches('*').trim();
-                    if !pfx_part.is_empty() {
-                        cur_prefix = pfx_part.to_string();
-                    }
-                    if let Some(slash) = line[bpos + 1..].find('/') {
-                        cur_proto = line[bpos + 1..bpos + 1 + slash].to_string();
-                    }
-                }
-            } else if idx + 1 < lines.len()
-                && lines[idx + 1].contains('[')
-                && lines[idx + 1].contains('/')
-                && lines[idx + 1].contains(']')
-            {
-                let pfx_part = line.trim();
-                if !pfx_part.is_empty() && !pfx_part.contains(' ') {
-                    cur_prefix = pfx_part.to_string();
-                }
-            }
-
-            out.push_str(line);
-            out.push('\n');
-            let is_hop = line.trim().starts_with('>')
-                || line.trim().starts_with("Local via ")
-                || line.trim().starts_with("to ");
-            let next_is_hop = lines.get(idx + 1).is_some_and(|n| {
-                let nt = n.trim();
-                nt.starts_with('>') || nt.starts_with("to ") || nt.starts_with("Local via ")
-            });
-            if is_hop && !next_is_hop {
-                if cur_proto.eq_ignore_ascii_case("Aggregate") {
-                    out.push_str("                State: <Active Int Ext>\n                Task: Aggregate\n");
-                    if let Some(contribs) = dev
-                        .aggregate_contributors
-                        .get(&(target_table.to_string(), cur_prefix.clone()))
-                    {
-                        out.push_str(&format!(
-                            "                Contributing Routes: ({})\n",
-                            contribs.len()
-                        ));
-                        for c in contribs {
-                            out.push_str(&format!("                    {c}\n"));
+        let mut sections = Vec::new();
+        for (target_table, filtered) in &table_outputs {
+            let mut out = String::new();
+            let lines: Vec<&str> = filtered.lines().collect();
+            let mut cur_prefix = String::new();
+            let mut cur_proto = String::new();
+            for (idx, line) in lines.iter().enumerate() {
+                if let Some(bpos) = line.find('[') {
+                    if line[bpos..].contains('/') && line[bpos..].contains(']') {
+                        let pfx_part = line[..bpos].trim_end_matches('*').trim();
+                        if !pfx_part.is_empty() {
+                            cur_prefix = pfx_part.to_string();
+                        }
+                        if let Some(slash) = line[bpos + 1..].find('/') {
+                            cur_proto = line[bpos + 1..bpos + 1 + slash].to_string();
                         }
                     }
-                } else {
-                    out.push_str("                State: <Active Int Ext>\n                Task: RT\n");
+                } else if idx + 1 < lines.len()
+                    && lines[idx + 1].contains('[')
+                    && lines[idx + 1].contains('/')
+                    && lines[idx + 1].contains(']')
+                {
+                    let pfx_part = line.trim();
+                    if !pfx_part.is_empty() && !pfx_part.contains(' ') {
+                        cur_prefix = pfx_part.to_string();
+                    }
+                }
+
+                out.push_str(line);
+                out.push('\n');
+                let is_hop = line.trim().starts_with('>')
+                    || line.trim().starts_with("Local via ")
+                    || line.trim().starts_with("to ");
+                let next_is_hop = lines.get(idx + 1).is_some_and(|n| {
+                    let nt = n.trim();
+                    nt.starts_with('>') || nt.starts_with("to ") || nt.starts_with("Local via ")
+                });
+                if is_hop && !next_is_hop {
+                    if cur_proto.eq_ignore_ascii_case("Aggregate") {
+                        out.push_str("                State: <Active Int Ext>\n                Task: Aggregate\n");
+                        if let Some(contribs) = dev
+                            .aggregate_contributors
+                            .get(&(target_table.clone(), cur_prefix.clone()))
+                        {
+                            out.push_str(&format!(
+                                "                Contributing Routes: ({})\n",
+                                contribs.len()
+                            ));
+                            for c in contribs {
+                                out.push_str(&format!("                    {c}\n"));
+                            }
+                        }
+                    } else {
+                        out.push_str("                State: <Active Int Ext>\n                Task: RT\n");
+                    }
                 }
             }
+            sections.push(out);
         }
-        return CliOutput::ok(out);
+        return CliOutput::ok(sections.join("\n"));
     }
 
-    CliOutput::ok(filtered)
+    CliOutput::ok(
+        table_outputs
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    )
 }
 
 fn ospf_device_router_id_for(dev: &Device, vrf: Option<&str>) -> Ipv4Addr {
@@ -3689,37 +3782,49 @@ fn show_ospf(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
                 String,
                 std::collections::BTreeMap<crate::model::Ipv4Cidr, crate::protocols::types::OspfRouteType>,
             > = std::collections::BTreeMap::new();
-            let mut out = format!(
-                "Topology {tbl_label} Route Table:\nPrefix              Path  Metric  Next-hop        Via\n"
-            );
+            let mut by_inst: std::collections::BTreeMap<
+                Option<&str>,
+                Vec<&crate::protocols::types::DynamicRoute>,
+            > = std::collections::BTreeMap::new();
             for r in ospf_routes {
-                let rtype = if let Some(vrf_name) = r.vrf.as_deref() {
-                    let map = vrf_types_cache.entry(vrf_name.to_string()).or_insert_with(|| {
-                        crate::protocols::ospf::compute_ospf_route_types(
-                            topo,
-                            dev.id,
-                            Some(vrf_name),
-                        )
-                    });
-                    map.get(&r.prefix).copied()
-                } else {
-                    default_types.get(&r.prefix).copied()
-                }
-                .unwrap_or(if r.preference >= 150 {
-                    crate::protocols::types::OspfRouteType::Ext2
-                } else {
-                    crate::protocols::types::OspfRouteType::Intra
-                });
-                out.push_str(&format!(
-                    "{:<19} {:<5} {:<7} {:<15} {}\n",
-                    r.prefix.to_string(),
-                    rtype.junos_label(),
-                    r.metric,
-                    r.next_hop_ip,
-                    r.egress_if
-                ));
+                by_inst.entry(r.vrf.as_deref()).or_default().push(r);
             }
-            CliOutput::ok(out)
+            let mut sections = Vec::new();
+            for (vrf_opt, routes) in by_inst {
+                let label = vrf_opt.unwrap_or("default");
+                let mut block = format!(
+                    "Topology {label} Route Table:\nPrefix              Path  Metric  Next-hop        Via\n"
+                );
+                for r in routes {
+                    let rtype = if let Some(vrf_name) = r.vrf.as_deref() {
+                        let map = vrf_types_cache.entry(vrf_name.to_string()).or_insert_with(|| {
+                            crate::protocols::ospf::compute_ospf_route_types(
+                                topo,
+                                dev.id,
+                                Some(vrf_name),
+                            )
+                        });
+                        map.get(&r.prefix).copied()
+                    } else {
+                        default_types.get(&r.prefix).copied()
+                    }
+                    .unwrap_or(if r.preference >= 150 {
+                        crate::protocols::types::OspfRouteType::Ext2
+                    } else {
+                        crate::protocols::types::OspfRouteType::Intra
+                    });
+                    block.push_str(&format!(
+                        "{:<19} {:<5} {:<7} {:<15} {}\n",
+                        r.prefix.to_string(),
+                        rtype.junos_label(),
+                        r.metric,
+                        r.next_hop_ip,
+                        r.egress_if
+                    ));
+                }
+                sections.push(block);
+            }
+            CliOutput::ok(sections.join("\n"))
         }
         "database" => {
             if let Some(target_vrf) = &instance_filter {
@@ -3825,29 +3930,92 @@ fn show_ospf(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
             CliOutput::ok(out)
         }
         "overview" => {
-            let inst_label = selected_vrf.unwrap_or("master");
-            let nbr_count = dev
+            if let Some(target) = &instance_filter {
+                let inst_label = target.as_deref().unwrap_or("master");
+                let nbr_count = dev
+                    .ospf_neighbors
+                    .iter()
+                    .filter(|n| ospf_iface_vrf(dev, &n.interface) == target.as_deref())
+                    .count();
+                let rt_count = dev
+                    .dynamic_routes
+                    .iter()
+                    .filter(|r| {
+                        r.protocol == RoutingProtocol::Ospf && r.vrf.as_deref() == target.as_deref()
+                    })
+                    .count();
+                return CliOutput::ok(format!(
+                    "Instance: {inst_label}\n  Router ID: {local_rid}\n  Neighbors: {nbr_count}\n  OSPF routes: {rt_count}"
+                ));
+            }
+            let mut instances: Vec<Option<String>> = Vec::new();
+            let master_has_cfg = active
+                .get_path(&["protocols".into(), "ospf".into()])
+                .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active));
+            let master_has_rt = dev
                 .ospf_neighbors
                 .iter()
-                .filter(|n| match &instance_filter {
-                    None => true,
-                    Some(target) => ospf_iface_vrf(dev, &n.interface) == target.as_deref(),
-                })
-                .count();
-            let rt_count = dev
-                .dynamic_routes
+                .any(|n| ospf_iface_vrf(dev, &n.interface).is_none())
+                || dev
+                    .dynamic_routes
+                    .iter()
+                    .any(|r| r.protocol == RoutingProtocol::Ospf && r.vrf.is_none());
+            if master_has_cfg || master_has_rt {
+                instances.push(None);
+            }
+            let mut vrf_names: BTreeSet<String> = BTreeSet::new();
+            for ri in dev.routing_instances.keys() {
+                let ri_cfg = active
+                    .get_path(&[
+                        "routing-instances".into(),
+                        ri.clone(),
+                        "protocols".into(),
+                        "ospf".into(),
+                    ])
+                    .is_some_and(|n| {
+                        n.active && !n.children.get("disable").is_some_and(|d| d.active)
+                    });
+                let ri_rt = dev
+                    .ospf_neighbors
+                    .iter()
+                    .any(|n| ospf_iface_vrf(dev, &n.interface) == Some(ri.as_str()))
+                    || dev.dynamic_routes.iter().any(|r| {
+                        r.protocol == RoutingProtocol::Ospf && r.vrf.as_deref() == Some(ri.as_str())
+                    });
+                if ri_cfg || ri_rt {
+                    vrf_names.insert(ri.clone());
+                }
+            }
+            for ri in vrf_names {
+                instances.push(Some(ri));
+            }
+            if instances.is_empty() {
+                instances.push(None);
+            }
+            let blocks: Vec<String> = instances
                 .iter()
-                .filter(|r| {
-                    r.protocol == RoutingProtocol::Ospf
-                        && match &instance_filter {
-                            None => true,
-                            Some(target) => r.vrf.as_deref() == target.as_deref(),
-                        }
+                .map(|inst| {
+                    let vrf_ref = inst.as_deref();
+                    let label = vrf_ref.unwrap_or("master");
+                    let rid = ospf_device_router_id_for(dev, vrf_ref);
+                    let nbr_count = dev
+                        .ospf_neighbors
+                        .iter()
+                        .filter(|n| ospf_iface_vrf(dev, &n.interface) == vrf_ref)
+                        .count();
+                    let rt_count = dev
+                        .dynamic_routes
+                        .iter()
+                        .filter(|r| {
+                            r.protocol == RoutingProtocol::Ospf && r.vrf.as_deref() == vrf_ref
+                        })
+                        .count();
+                    format!(
+                        "Instance: {label}\n  Router ID: {rid}\n  Neighbors: {nbr_count}\n  OSPF routes: {rt_count}"
+                    )
                 })
-                .count();
-            CliOutput::ok(format!(
-                "Instance: {inst_label}\n  Router ID: {local_rid}\n  Neighbors: {nbr_count}\n  OSPF routes: {rt_count}"
-            ))
+                .collect();
+            CliOutput::ok(blocks.join("\n"))
         }
         "statistics" | "io-statistics" => {
             let nbr_count = dev
@@ -4104,37 +4272,49 @@ fn show_ospf3(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize
                     crate::protocols::types::OspfRouteType,
                 >,
             > = std::collections::BTreeMap::new();
-            let mut out = format!(
-                "Topology {tbl_label} Route Table:\nPrefix                                  Path  Metric  Next-hop                                Via\n"
-            );
+            let mut by_inst: std::collections::BTreeMap<
+                Option<&str>,
+                Vec<&crate::protocols::types::DynamicRouteV6>,
+            > = std::collections::BTreeMap::new();
             for r in ospf3_routes {
-                let rtype = if let Some(vrf_name) = r.vrf.as_deref() {
-                    let map = vrf_types_cache.entry(vrf_name.to_string()).or_insert_with(|| {
-                        crate::protocols::ospf::compute_ospf3_route_types(
-                            topo,
-                            dev.id,
-                            Some(vrf_name),
-                        )
-                    });
-                    map.get(&r.prefix).copied()
-                } else {
-                    default_types.get(&r.prefix).copied()
-                }
-                .unwrap_or(if r.preference >= 150 {
-                    crate::protocols::types::OspfRouteType::Ext2
-                } else {
-                    crate::protocols::types::OspfRouteType::Intra
-                });
-                out.push_str(&format!(
-                    "{:<39} {:<5} {:<7} {:<39} {}\n",
-                    r.prefix.to_string(),
-                    rtype.junos_label(),
-                    r.metric,
-                    r.next_hop_ip,
-                    r.egress_if
-                ));
+                by_inst.entry(r.vrf.as_deref()).or_default().push(r);
             }
-            CliOutput::ok(out)
+            let mut sections = Vec::new();
+            for (vrf_opt, routes) in by_inst {
+                let label = vrf_opt.unwrap_or("default");
+                let mut block = format!(
+                    "Topology {label} Route Table:\nPrefix                                  Path  Metric  Next-hop                                Via\n"
+                );
+                for r in routes {
+                    let rtype = if let Some(vrf_name) = r.vrf.as_deref() {
+                        let map = vrf_types_cache.entry(vrf_name.to_string()).or_insert_with(|| {
+                            crate::protocols::ospf::compute_ospf3_route_types(
+                                topo,
+                                dev.id,
+                                Some(vrf_name),
+                            )
+                        });
+                        map.get(&r.prefix).copied()
+                    } else {
+                        default_types.get(&r.prefix).copied()
+                    }
+                    .unwrap_or(if r.preference >= 150 {
+                        crate::protocols::types::OspfRouteType::Ext2
+                    } else {
+                        crate::protocols::types::OspfRouteType::Intra
+                    });
+                    block.push_str(&format!(
+                        "{:<39} {:<5} {:<7} {:<39} {}\n",
+                        r.prefix.to_string(),
+                        rtype.junos_label(),
+                        r.metric,
+                        r.next_hop_ip,
+                        r.egress_if
+                    ));
+                }
+                sections.push(block);
+            }
+            CliOutput::ok(sections.join("\n"))
         }
         "database" => {
             if let Some(target_vrf) = &instance_filter {
@@ -4247,29 +4427,89 @@ fn show_ospf3(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize
             CliOutput::ok(out)
         }
         "overview" => {
-            let inst_label = selected_vrf.unwrap_or("master");
-            let nbr_count = dev
-                .ospf3_neighbors
+            if let Some(target) = &instance_filter {
+                let inst_label = target.as_deref().unwrap_or("master");
+                let nbr_count = dev
+                    .ospf3_neighbors
+                    .iter()
+                    .filter(|n| n.vrf.as_deref() == target.as_deref())
+                    .count();
+                let rt_count = dev
+                    .dynamic_routes_v6
+                    .iter()
+                    .filter(|r| {
+                        r.protocol == RoutingProtocol::Ospf && r.vrf.as_deref() == target.as_deref()
+                    })
+                    .count();
+                return CliOutput::ok(format!(
+                    "Instance: {inst_label}\n  Router ID: {local_rid}\n  Neighbors: {nbr_count}\n  OSPF3 routes: {rt_count}"
+                ));
+            }
+            let mut instances: Vec<Option<String>> = Vec::new();
+            let master_has_cfg = active
+                .get_path(&["protocols".into(), "ospf3".into()])
+                .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active));
+            let master_has_rt = dev.ospf3_neighbors.iter().any(|n| n.vrf.is_none())
+                || dev
+                    .dynamic_routes_v6
+                    .iter()
+                    .any(|r| r.protocol == RoutingProtocol::Ospf && r.vrf.is_none());
+            if master_has_cfg || master_has_rt {
+                instances.push(None);
+            }
+            let mut vrf_names: BTreeSet<String> = BTreeSet::new();
+            for ri in dev.routing_instances.keys() {
+                let ri_cfg = active
+                    .get_path(&[
+                        "routing-instances".into(),
+                        ri.clone(),
+                        "protocols".into(),
+                        "ospf3".into(),
+                    ])
+                    .is_some_and(|n| {
+                        n.active && !n.children.get("disable").is_some_and(|d| d.active)
+                    });
+                let ri_rt = dev
+                    .ospf3_neighbors
+                    .iter()
+                    .any(|n| n.vrf.as_deref() == Some(ri.as_str()))
+                    || dev.dynamic_routes_v6.iter().any(|r| {
+                        r.protocol == RoutingProtocol::Ospf && r.vrf.as_deref() == Some(ri.as_str())
+                    });
+                if ri_cfg || ri_rt {
+                    vrf_names.insert(ri.clone());
+                }
+            }
+            for ri in vrf_names {
+                instances.push(Some(ri));
+            }
+            if instances.is_empty() {
+                instances.push(None);
+            }
+            let blocks: Vec<String> = instances
                 .iter()
-                .filter(|n| match &instance_filter {
-                    None => true,
-                    Some(target) => n.vrf.as_deref() == target.as_deref(),
+                .map(|inst| {
+                    let vrf_ref = inst.as_deref();
+                    let label = vrf_ref.unwrap_or("master");
+                    let rid = ospf_device_router_id_for(dev, vrf_ref);
+                    let nbr_count = dev
+                        .ospf3_neighbors
+                        .iter()
+                        .filter(|n| n.vrf.as_deref() == vrf_ref)
+                        .count();
+                    let rt_count = dev
+                        .dynamic_routes_v6
+                        .iter()
+                        .filter(|r| {
+                            r.protocol == RoutingProtocol::Ospf && r.vrf.as_deref() == vrf_ref
+                        })
+                        .count();
+                    format!(
+                        "Instance: {label}\n  Router ID: {rid}\n  Neighbors: {nbr_count}\n  OSPF3 routes: {rt_count}"
+                    )
                 })
-                .count();
-            let rt_count = dev
-                .dynamic_routes_v6
-                .iter()
-                .filter(|r| {
-                    r.protocol == RoutingProtocol::Ospf
-                        && match &instance_filter {
-                            None => true,
-                            Some(target) => r.vrf.as_deref() == target.as_deref(),
-                        }
-                })
-                .count();
-            CliOutput::ok(format!(
-                "Instance: {inst_label}\n  Router ID: {local_rid}\n  Neighbors: {nbr_count}\n  OSPF3 routes: {rt_count}"
-            ))
+                .collect();
+            CliOutput::ok(blocks.join("\n"))
         }
         "neighbor" => {
             let nbrs: Vec<_> = dev
@@ -4477,25 +4717,61 @@ fn show_bgp(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
         };
         let peer_addr = bgp_peer_display_addr(p);
         let (v6_act, v6_rcv) = bgp_peer_v6_prefix_counts(p);
-        let has_v6_info =
-            v6_rcv > 0 || v6_act > 0 || p.families.iter().any(|f| f.contains("inet6"));
+        let has_v4_family = p.families.is_empty()
+            || p.families
+                .iter()
+                .any(|f| f == "inet-unicast" || f == "inet-vpn-unicast");
+        let has_v6_unicast = p
+            .families
+            .iter()
+            .any(|f| f == "inet6-unicast" || f == "inet6-labeled-unicast");
+        let has_v6_vpn = p.families.iter().any(|f| f == "inet6-vpn-unicast");
+        let mut v6_vpn_by_vrf: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        if p.established && has_v6_vpn {
+            for r in &dev.dynamic_routes_v6 {
+                if r.protocol == RoutingProtocol::L3Vpn {
+                    if let Some(vrf_name) = r.vrf.as_deref() {
+                        *v6_vpn_by_vrf.entry(vrf_name).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let v6_vpn_total: usize = v6_vpn_by_vrf.values().sum();
+        let show_v4_counts =
+            has_v4_family || p.received_prefixes > 0 || active_pfx > 0 || (!has_v6_unicast && !has_v6_vpn && v6_rcv == 0 && v6_act == 0);
         let (in_pkt, out_pkt, up_str, st) = if p.established {
-            let rx_updates = 1 + p.received_prefixes + v6_rcv;
+            let total_pfx = p.received_prefixes + v6_rcv + v6_vpn_total;
+            let rx_updates = 1 + total_pfx;
             let tx_updates = 1 + usize::from(p.export_policy.is_some());
-            let v6_suffix = if has_v6_info {
-                format!(" inet6.0:{v6_act}/{v6_rcv}")
-            } else {
+            let mut tbl_parts: Vec<String> = Vec::new();
+            if show_v4_counts {
+                tbl_parts.push(format!("(act:{active_pfx}/rcv:{})", p.received_prefixes));
+            }
+            if v6_rcv > 0 || v6_act > 0 || has_v6_unicast {
+                tbl_parts.push(format!("inet6.0:{v6_act}/{v6_rcv}"));
+            }
+            if has_v6_vpn {
+                if v6_vpn_by_vrf.is_empty() {
+                    if !has_v6_unicast && v6_rcv == 0 && v6_act == 0 {
+                        tbl_parts.push("bgp.l3vpn-inet6.0:0/0".to_string());
+                    }
+                } else {
+                    for (vrf_name, cnt) in &v6_vpn_by_vrf {
+                        tbl_parts.push(format!("{vrf_name}.inet6.0:{cnt}/{cnt}"));
+                    }
+                }
+            }
+            let detail_str = if tbl_parts.is_empty() {
                 String::new()
+            } else {
+                format!(" {}", tbl_parts.join(" "))
             };
             (
                 rx_updates,
                 tx_updates,
                 "Up",
-                format!(
-                    "Establ ({} pfx) (act:{active_pfx}/rcv:{}){v6_suffix}{fam_note}",
-                    p.received_prefixes + v6_rcv,
-                    p.received_prefixes
-                ),
+                format!("Establ ({total_pfx} pfx){detail_str}{fam_note}"),
             )
         } else {
             (0, 0, "Never", format!("Active{fam_note}"))
@@ -4679,7 +4955,10 @@ fn collect_isis_show_config(dev: &Device) -> IsisShowConfig {
     if let Some(all_c) = all_node {
         let mut seen: BTreeSet<String> = explicit_ifs.keys().cloned().collect();
         for (ifn, iface) in &dev.interfaces {
-            if iface.routing_instance.is_some() || iface.ipv4.is_empty() {
+            let has_ip = !iface.ipv4.is_empty()
+                || !iface.ipv6.is_empty()
+                || crate::protocols::ospf::interface_has_ipv6_active(dev, ifn);
+            if iface.routing_instance.is_some() || !has_ip {
                 continue;
             }
             let phys = crate::protocols::security::normalize_protocol_if_name(ifn);
@@ -4934,33 +5213,61 @@ fn show_isis(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
             CliOutput::ok(out)
         }
         "route" => {
-            let isis_routes: Vec<_> = dev
+            let isis_routes_v4: Vec<_> = dev
                 .dynamic_routes
                 .iter()
                 .filter(|r| r.protocol == RoutingProtocol::Isis)
                 .collect();
-            if isis_routes.is_empty() {
+            let isis_routes_v6: Vec<_> = dev
+                .dynamic_routes_v6
+                .iter()
+                .filter(|r| r.protocol == RoutingProtocol::Isis)
+                .collect();
+            if isis_routes_v4.is_empty() && isis_routes_v6.is_empty() {
                 return CliOutput::ok("IS-IS routing table:\n(no IS-IS routes)");
             }
-            let mut out = String::from(
-                "IS-IS routing table:\nPrefix              Level   Metric  Next-hop        Via\n",
-            );
-            for r in isis_routes {
-                let lvl = match r.preference {
+            let level_label = |pref: u32| -> &'static str {
+                match pref {
                     15 => "L1",
                     18 => "L2",
                     160 => "L1-ext",
                     165 => "L2-ext",
                     _ => "L1/L2",
-                };
-                out.push_str(&format!(
-                    "{:<19} {:<7} {:<7} {:<15} {}\n",
-                    r.prefix.to_string(),
-                    lvl,
-                    r.metric,
-                    r.next_hop_ip,
-                    r.egress_if
-                ));
+                }
+            };
+            let mut out = String::new();
+            if !isis_routes_v4.is_empty() {
+                out.push_str(
+                    "IS-IS routing table:\nPrefix              Level   Metric  Next-hop        Via\n",
+                );
+                for r in isis_routes_v4 {
+                    out.push_str(&format!(
+                        "{:<19} {:<7} {:<7} {:<15} {}\n",
+                        r.prefix.to_string(),
+                        level_label(r.preference),
+                        r.metric,
+                        r.next_hop_ip,
+                        r.egress_if
+                    ));
+                }
+            }
+            if !isis_routes_v6.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(
+                    "IS-IS IPv6 routing table:\nPrefix                                  Level   Metric  Next-hop                                Via\n",
+                );
+                for r in isis_routes_v6 {
+                    out.push_str(&format!(
+                        "{:<39} {:<7} {:<7} {:<39} {}\n",
+                        r.prefix.to_string(),
+                        level_label(r.preference),
+                        r.metric,
+                        r.next_hop_ip,
+                        r.egress_if
+                    ));
+                }
             }
             CliOutput::ok(out)
         }
@@ -4977,13 +5284,24 @@ fn show_isis(topo: &Topology, dev: &Device, tokens: &[String], arg_start: usize)
                 .as_ref()
                 .map(|(raw, _, _)| raw.as_str())
                 .unwrap_or("<none>");
+            let v4_cnt = dev
+                .dynamic_routes
+                .iter()
+                .filter(|r| r.protocol == RoutingProtocol::Isis)
+                .count();
+            let v6_cnt = dev
+                .dynamic_routes_v6
+                .iter()
+                .filter(|r| r.protocol == RoutingProtocol::Isis)
+                .count();
+            let routes_str = if v6_cnt > 0 {
+                format!("{} (IPv4: {v4_cnt}, IPv6: {v6_cnt})", v4_cnt + v6_cnt)
+            } else {
+                v4_cnt.to_string()
+            };
             CliOutput::ok(format!(
-                "Instance: master\n  ISO NET: {iso_str}\n  Enabled levels: {levels_str}\n  Adjacencies: {} (L1: {l1_cnt}, L2: {l2_cnt})\n  IS-IS routes: {}",
+                "Instance: master\n  ISO NET: {iso_str}\n  Enabled levels: {levels_str}\n  Adjacencies: {} (L1: {l1_cnt}, L2: {l2_cnt})\n  IS-IS routes: {routes_str}",
                 dev.isis_adjacencies.len(),
-                dev.dynamic_routes
-                    .iter()
-                    .filter(|r| r.protocol == RoutingProtocol::Isis)
-                    .count()
             ))
         }
         "statistics" => CliOutput::ok(format!(
@@ -5942,12 +6260,23 @@ fn show_mpls(dev: &Device, tokens: &[String], arg_start: usize) -> CliOutput {
                     MplsAction::PopVrf {
                         vrf_name,
                         dst_prefix,
-                    } => format!("Pop -> VRF {vrf_name} ({dst_prefix})"),
+                        v6_prefix,
+                    } => match v6_prefix {
+                        Some(v6) => format!("Pop -> VRF {vrf_name} ({v6})"),
+                        None => format!("Pop -> VRF {vrf_name} ({dst_prefix})"),
+                    },
+                };
+                let pfx_str = match &entry.action {
+                    MplsAction::PopVrf {
+                        v6_prefix: Some(v6),
+                        ..
+                    } => v6.to_string(),
+                    _ => entry.prefix.to_string(),
                 };
                 out.push_str(&format!(
                     "{:<8} {:<19} {}\n",
                     entry.in_label,
-                    entry.prefix.to_string(),
+                    pfx_str,
                     act
                 ));
             }

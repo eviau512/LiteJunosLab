@@ -5603,6 +5603,7 @@ fn s41a_ipv6_over_mpls_6pe_and_6vpe_push_swap_php_popvrf_ecmp_and_link_local() {
                 action: MplsAction::PopVrf {
                     vrf_name: "CUST-V6".into(),
                     dst_prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                    v6_prefix: Some("2001:db8:a2::/64".parse::<Ipv6Cidr>().unwrap()),
                 },
             },
         );
@@ -5653,6 +5654,7 @@ fn s41a_ipv6_over_mpls_6pe_and_6vpe_push_swap_php_popvrf_ecmp_and_link_local() {
                 action: MplsAction::PopVrf {
                     vrf_name: "CUST-V6".into(),
                     dst_prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                    v6_prefix: Some("2001:db8:a1::/64".parse::<Ipv6Cidr>().unwrap()),
                 },
             },
         );
@@ -5939,4 +5941,470 @@ fn s41a_ipv6_over_mpls_6pe_and_6vpe_push_swap_php_popvrf_ecmp_and_link_local() {
             "ECMP across tied DynamicRouteV6 entries must load-balance across both R2 ({hit_r2}) and R3 ({hit_r3})"
         );
     }
+}
+
+#[test]
+fn s41c_h03_leaked_static_discard_reject_and_bare_show_route_v6_real_cli() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+
+    let host = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+    topo.connect(host, "ge-0/0/0", r1, "ge-0/0/0").unwrap();
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        host,
+        &[
+            "set system host-name HOST",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.2/30",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:10::2/64",
+            "set routing-options static route 0.0.0.0/0 next-hop 10.10.0.1",
+            "set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:10::1",
+        ],
+    );
+
+    // On R1:
+    // - VR-SRC defines Static Discard and Static Reject routes (IPv4 & IPv6)
+    // - VR-DST imports them via real CLI `instance-import` policy!
+    // - Master also has an IPv6 route so we verify bare `show route` includes `inet6.0`.
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set system host-name R1",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.10.0.1/30",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:10::1/64",
+            "set interfaces lo0 unit 0 family inet address 1.1.1.1/32",
+            "set interfaces lo0 unit 0 family inet6 address 2001:db8:1::1/128",
+            "set policy-options policy-statement IMP-SRC term t1 from instance VR-SRC",
+            "set policy-options policy-statement IMP-SRC term t1 from protocol static",
+            "set policy-options policy-statement IMP-SRC term t1 then accept",
+            "set policy-options policy-statement IMP-SRC term t2 then reject",
+            "set routing-instances VR-SRC instance-type virtual-router",
+            "set routing-instances VR-SRC routing-options static route 198.51.100.0/24 discard",
+            "set routing-instances VR-SRC routing-options static route 203.0.113.0/24 reject",
+            "set routing-instances VR-SRC routing-options rib VR-SRC.inet6.0 static route 2001:db8:dead::/48 discard",
+            "set routing-instances VR-SRC routing-options rib VR-SRC.inet6.0 static route 2001:db8:beef::/48 reject",
+            "set routing-instances VR-DST instance-type virtual-router",
+            "set routing-instances VR-DST interface ge-0/0/0.0",
+            "set routing-instances VR-DST routing-options instance-import [ IMP-SRC ]",
+        ],
+    );
+
+    // 1. RIB verification: leaked Static Discard & Reject routes MUST be active (`*[Static/5]`)
+    let vrdst_v4 = op(&mut topo, &mut engine, r1, "show route table VR-DST.inet.0");
+    assert!(
+        vrdst_v4.contains("198.51.100.0/24")
+            && vrdst_v4.contains("*[Static/5]")
+            && vrdst_v4.contains("> Discard"),
+        "VR-DST.inet.0 must show leaked Static Discard route as active:\n{vrdst_v4}"
+    );
+    assert!(
+        vrdst_v4.contains("203.0.113.0/24") && vrdst_v4.contains("> Reject"),
+        "VR-DST.inet.0 must show leaked Static Reject route as active:\n{vrdst_v4}"
+    );
+
+    let vrdst_v6 = op(&mut topo, &mut engine, r1, "show route table VR-DST.inet6.0");
+    assert!(
+        vrdst_v6.contains("2001:db8:dead::/48")
+            && vrdst_v6.contains("*[Static/5]")
+            && vrdst_v6.contains("> Discard"),
+        "VR-DST.inet6.0 must show leaked IPv6 Static Discard route as active:\n{vrdst_v6}"
+    );
+    assert!(
+        vrdst_v6.contains("2001:db8:beef::/48") && vrdst_v6.contains("> Reject"),
+        "VR-DST.inet6.0 must show leaked IPv6 Static Reject route as active:\n{vrdst_v6}"
+    );
+
+    // 2. Data-plane IPv4: Discard drops silently, Reject returns real ICMP Destination Unreachable!
+    let v4_disc = engine.run_ping(&mut topo, host, Ipv4Addr::new(198, 51, 100, 5), 1);
+    assert_eq!(v4_disc.received, 0);
+    assert!(
+        !v4_disc
+            .lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("unreachable")),
+        "Leaked Static Discard v4 must drop silently without Unreachable: {:?}",
+        v4_disc.lines
+    );
+
+    let v4_rej = engine.run_ping(&mut topo, host, Ipv4Addr::new(203, 0, 113, 5), 1);
+    assert_eq!(v4_rej.received, 0);
+    assert!(
+        v4_rej
+            .lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("unreachable")),
+        "Leaked Static Reject v4 must return real ICMP Destination Unreachable: {:?}",
+        v4_rej.lines
+    );
+
+    // 3. Data-plane IPv6: Discard drops silently, Reject returns real ICMPv6 Destination Unreachable!
+    let v6_disc = engine.run_ping_v6(&mut topo, host, "2001:db8:dead::5".parse().unwrap(), 1);
+    assert_eq!(v6_disc.received, 0);
+    assert!(
+        !v6_disc
+            .lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("unreachable")),
+        "Leaked Static Discard v6 must drop silently without Unreachable: {:?}",
+        v6_disc.lines
+    );
+
+    let v6_rej = engine.run_ping_v6(&mut topo, host, "2001:db8:beef::5".parse().unwrap(), 1);
+    assert_eq!(v6_rej.received, 0);
+    assert!(
+        v6_rej
+            .lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("unreachable")),
+        "Leaked Static Reject v6 must return real ICMPv6 Destination Unreachable: {:?}",
+        v6_rej.lines
+    );
+
+    // 4. Bare `show route` on dual-stack R1 MUST include BOTH `inet.0` and `inet6.0`!
+    let bare_rt = op(&mut topo, &mut engine, r1, "show route");
+    assert!(
+        bare_rt.contains("inet.0:")
+            && bare_rt.contains("1.1.1.1/32")
+            && bare_rt.contains("inet6.0:")
+            && bare_rt.contains("2001:db8:1::1/128"),
+        "Bare `show route` on dual-stack router must show both inet.0 and inet6.0:\n{bare_rt}"
+    );
+}
+
+#[test]
+fn s41c_h09_next_table_miss_no_source_fallback_and_vrf_v6_qnh_failover() {
+    // Part A: `next-table` miss MUST return unreachable instead of falling back to a shorter
+    // source-table default route (both IPv4 and IPv6)!
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+
+        let src = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let hub = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+        let r_target = topo.add_device(DeviceKind::Router, [300.0, -80.0]);
+        let r_fallback = topo.add_device(DeviceKind::Router, [300.0, 80.0]);
+
+        topo.connect(src, "ge-0/0/0", hub, "ge-0/0/0").unwrap();
+        topo.connect(hub, "ge-0/0/1", r_target, "ge-0/0/0").unwrap();
+        topo.connect(hub, "ge-0/0/2", r_fallback, "ge-0/0/0").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            src,
+            &[
+                "set system host-name SRC",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.2/30",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::2/64",
+                "set routing-options static route 0.0.0.0/0 next-hop 10.1.0.1",
+                "set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:1::1",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_target,
+            &[
+                "set system host-name TARGET",
+                "set interfaces ge-0/0/0 unit 0 family inet address 192.168.1.2/24",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:bb:1::2/64",
+                "set routing-options static route 0.0.0.0/0 next-hop 192.168.1.1",
+                "set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:bb:1::1",
+            ],
+        );
+        // R_FALLBACK owns the missing destination IPs (192.168.99.1 and 2001:db8:bb:99::1) on lo0
+        // so if `next-table` wrongly fell back to VR-A's default route, pings WOULD wrongly succeed!
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r_fallback,
+            &[
+                "set system host-name FALLBACK",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.0.2/30",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:2::2/64",
+                "set interfaces lo0 unit 0 family inet address 192.168.99.1/32",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:bb:99::1/128",
+                "set routing-options static route 0.0.0.0/0 next-hop 10.2.0.1",
+                "set routing-options rib inet6.0 static route ::/0 next-hop 2001:db8:2::1",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            hub,
+            &[
+                "set system host-name HUB",
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/30",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet address 192.168.1.1/24",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:bb:1::1/64",
+                "set interfaces ge-0/0/2 unit 0 family inet address 10.2.0.1/30",
+                "set interfaces ge-0/0/2 unit 0 family inet6 address 2001:db8:2::1/64",
+                "set routing-instances VR-A instance-type virtual-router",
+                "set routing-instances VR-A interface ge-0/0/0.0",
+                "set routing-instances VR-A interface ge-0/0/2.0",
+                "set routing-instances VR-A routing-options static route 0.0.0.0/0 next-hop 10.2.0.2",
+                "set routing-instances VR-A routing-options static route 192.168.0.0/16 next-table VR-B.inet.0",
+                "set routing-instances VR-A routing-options rib VR-A.inet6.0 static route ::/0 next-hop 2001:db8:2::2",
+                "set routing-instances VR-A routing-options rib VR-A.inet6.0 static route 2001:db8:bb::/48 next-table VR-B.inet6.0",
+                "set routing-instances VR-B instance-type virtual-router",
+                "set routing-instances VR-B interface ge-0/0/1.0",
+                "set routing-instances VR-B routing-options static route 10.1.0.0/30 next-table VR-A.inet.0",
+                "set routing-instances VR-B routing-options rib VR-B.inet6.0 static route 2001:db8:1::/64 next-table VR-A.inet6.0",
+            ],
+        );
+
+        // Positive: prefixes present in VR-B succeed via next-table
+        assert_eq!(
+            engine.run_ping(&mut topo, src, Ipv4Addr::new(192, 168, 1, 2), 1).received,
+            1
+        );
+        assert_eq!(
+            engine
+                .run_ping_v6(&mut topo, src, "2001:db8:bb:1::2".parse().unwrap(), 1)
+                .received,
+            1
+        );
+
+        // Negative (H-09): prefix matched by `next-table` in VR-A, MISSING in VR-B, MUST return
+        // unreachable and MUST NOT fall back to VR-A's shorter `0.0.0.0/0` / `::/0` to R_FALLBACK!
+        let miss_v4 = engine.run_ping(&mut topo, src, Ipv4Addr::new(192, 168, 99, 1), 1);
+        assert_eq!(
+            miss_v4.received, 0,
+            "IPv4 next-table miss MUST NOT fall back to source table default route: {:?}",
+            miss_v4.lines
+        );
+        assert!(
+            miss_v4
+                .lines
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("unreachable")),
+            "IPv4 next-table miss should report unreachable: {:?}",
+            miss_v4.lines
+        );
+
+        let miss_v6 = engine.run_ping_v6(&mut topo, src, "2001:db8:bb:99::1".parse().unwrap(), 1);
+        assert_eq!(
+            miss_v6.received, 0,
+            "IPv6 next-table miss MUST NOT fall back to source table default route: {:?}",
+            miss_v6.lines
+        );
+        assert!(
+            miss_v6
+                .lines
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("unreachable")),
+            "IPv6 next-table miss should report unreachable: {:?}",
+            miss_v6.lines
+        );
+    }
+
+    // Part B: VRF IPv6 `qualified-next-hop` primary -> backup failover
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [150.0, -80.0]);
+        let r3 = topo.add_device(DeviceKind::Router, [150.0, 80.0]);
+        let dst = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+
+        let link_primary = topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+        topo.connect(r1, "ge-0/0/1", r3, "ge-0/0/0").unwrap();
+        topo.connect(r2, "ge-0/0/1", dst, "ge-0/0/0").unwrap();
+        topo.connect(r3, "ge-0/0/1", dst, "ge-0/0/1").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set system host-name R1",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:13::1/64",
+                "set routing-instances VR-QNH instance-type virtual-router",
+                "set routing-instances VR-QNH interface ge-0/0/0.0",
+                "set routing-instances VR-QNH interface ge-0/0/1.0",
+                "set routing-instances VR-QNH routing-options rib VR-QNH.inet6.0 static route 2001:db8:99::1/128 next-hop 2001:db8:12::2",
+                "set routing-instances VR-QNH routing-options rib VR-QNH.inet6.0 static route 2001:db8:99::1/128 qualified-next-hop 2001:db8:13::2 preference 20",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set system host-name R2",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::2/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:24::1/64",
+                "set routing-options rib inet6.0 static route 2001:db8:99::1/128 next-hop 2001:db8:24::2",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r3,
+            &[
+                "set system host-name R3",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:13::2/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:34::1/64",
+                "set routing-options rib inet6.0 static route 2001:db8:99::1/128 next-hop 2001:db8:34::2",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            dst,
+            &[
+                "set system host-name DST",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:24::2/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:34::2/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:99::1/128",
+                "set routing-options rib inet6.0 static route 2001:db8:12::/64 next-hop 2001:db8:24::1",
+                "set routing-options rib inet6.0 static route 2001:db8:13::/64 next-hop 2001:db8:34::1",
+            ],
+        );
+
+        let rt_before = op(&mut topo, &mut engine, r1, "show route table VR-QNH.inet6.0");
+        assert!(
+            rt_before.contains("2001:db8:12::2") && rt_before.contains("2001:db8:13::2"),
+            "VR-QNH.inet6.0 must show both primary next-hop and qualified-next-hop:\n{rt_before}"
+        );
+
+        // Primary path via R2 works
+        engine.trace_log.clear();
+        let p_pri = op(
+            &mut topo,
+            &mut engine,
+            r1,
+            "ping 2001:db8:99::1 routing-instance VR-QNH count 1",
+        );
+        assert!(p_pri.contains("Received = 1"), "Primary ping failed:\n{p_pri}");
+        assert!(
+            engine.trace_log.iter().any(|r| r.device_id == r2),
+            "Primary VRF IPv6 traffic must traverse R2"
+        );
+
+        // Cut primary link R1--R2 via real Junos CLI `set interfaces ge-0/0/0 disable` -> must fail over to qualified-next-hop via R3!
+        let _ = link_primary;
+        cfg_commit(&mut topo, &mut engine, r1, &["set interfaces ge-0/0/0 disable"]);
+
+        engine.trace_log.clear();
+        let p_bak = op(
+            &mut topo,
+            &mut engine,
+            r1,
+            "ping 2001:db8:99::1 routing-instance VR-QNH count 1",
+        );
+        assert!(
+            p_bak.contains("Received = 1"),
+            "VRF IPv6 qualified-next-hop failover ping via R3 failed:\n{p_bak}"
+        );
+        assert!(
+            engine.trace_log.iter().any(|r| r.device_id == r3),
+            "Failover VRF IPv6 traffic must traverse R3 via qualified-next-hop"
+        );
+    }
+}
+
+#[test]
+fn s41c_p2_protocol_label_decrypted_st0_shows_inner_protocol() {
+    use junos_core::packet::{EspHeader, EthernetFrame, Ipv4Packet, Ipv6Packet, ETHERTYPE_IPV4, ETHERTYPE_IPV6};
+
+    let esp_meta = EspHeader {
+        spi: 0x1234_5678,
+        seq: 1,
+        outer_src: Some(Ipv4Addr::new(203, 0, 113, 1)),
+        outer_dst: Some(Ipv4Addr::new(198, 51, 100, 1)),
+        encryption: "aes-256-cbc".into(),
+        authentication: "hmac-sha-256-128".into(),
+    };
+
+    // 1. Outer ESP frame (`ip.protocol == 50`) MUST return "ESP"
+    let mut outer_v4 = EthernetFrame::new(
+        1,
+        MacAddr::ZERO,
+        MacAddr::ZERO,
+        None,
+        ETHERTYPE_IPV4,
+        L2Payload::Ipv4(Ipv4Packet::new(
+            Ipv4Addr::new(203, 0, 113, 1),
+            Ipv4Addr::new(198, 51, 100, 1),
+            64,
+            50,
+            L3Payload::Icmp(IcmpPacket::EchoRequest { id: 1, seq: 1 }),
+        )),
+    );
+    outer_v4.esp = Some(esp_meta.clone());
+    assert_eq!(outer_v4.protocol_label(), "ESP");
+
+    // 2. Decrypted `st0.0` ICMPv4 frame (`ip.protocol == 1`, residual `esp: Some(...)`) MUST return "ICMP"
+    let mut dec_icmp = EthernetFrame::new(
+        2,
+        MacAddr::ZERO,
+        MacAddr::ZERO,
+        None,
+        ETHERTYPE_IPV4,
+        L2Payload::Ipv4(Ipv4Packet::new(
+            Ipv4Addr::new(10, 10, 0, 10),
+            Ipv4Addr::new(10, 20, 0, 10),
+            63,
+            1,
+            L3Payload::Icmp(IcmpPacket::EchoRequest { id: 1, seq: 1 }),
+        )),
+    );
+    dec_icmp.esp = Some(esp_meta.clone());
+    assert_eq!(dec_icmp.protocol_label(), "ICMP");
+
+    // 3. Decrypted `st0.0` HTTP/TCP frame MUST return "HTTP" (not "ESP")
+    let mut dec_http = EthernetFrame::new(
+        3,
+        MacAddr::ZERO,
+        MacAddr::ZERO,
+        None,
+        ETHERTYPE_IPV4,
+        L2Payload::Ipv4(Ipv4Packet::new(
+            Ipv4Addr::new(10, 10, 0, 10),
+            Ipv4Addr::new(10, 20, 0, 10),
+            63,
+            6,
+            L3Payload::HttpProbe {
+                src_port: 50000,
+                dst_port: 80,
+                path: "/".into(),
+                is_reply: false,
+                status_code: 0,
+            },
+        )),
+    );
+    dec_http.esp = Some(esp_meta.clone());
+    assert_eq!(dec_http.protocol_label(), "HTTP");
+
+    // 4. Decrypted `st0.0` IPv6 ICMPv6 frame (`next_header == 58`) MUST return "ICMPv6",
+    //    while outer IPv6 ESP (`next_header == 50`) returns "ESP"
+    let mut dec_v6 = EthernetFrame::new(
+        4,
+        MacAddr::ZERO,
+        MacAddr::ZERO,
+        None,
+        ETHERTYPE_IPV6,
+        L2Payload::Ipv6(Ipv6Packet::new(
+            "2001:db8:1::10".parse().unwrap(),
+            "2001:db8:2::10".parse().unwrap(),
+            63,
+            58,
+            L3Payload::Icmp(IcmpPacket::EchoRequest { id: 1, seq: 1 }),
+        )),
+    );
+    dec_v6.esp = Some(esp_meta);
+    assert_eq!(dec_v6.protocol_label(), "ICMPv6");
+    if let L2Payload::Ipv6(ref mut ip6) = dec_v6.payload {
+        ip6.next_header = 50;
+    }
+    assert_eq!(dec_v6.protocol_label(), "ESP");
 }

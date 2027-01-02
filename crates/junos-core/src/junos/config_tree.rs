@@ -192,10 +192,16 @@ impl ConfigNode {
             "router" => grandparent == Some("dhcp-attributes"),
             "next-hop" => grandparent == Some("then"),
             "gateway" => path_to_parent.iter().any(|s| s == "vpn"),
+            "rib-group" => grandparent != Some("interface-routes"),
+            "inet" | "inet6" => {
+                grandparent == Some("rib-group")
+                    && path_to_parent.iter().any(|s| s == "interface-routes")
+            }
             "type" | "port" | "mode" => {
                 !matches!(grandparent, Some("from") | Some("match"))
             }
             "host-name"
+            | "next-table"
             | "description"
             | "vlan-id"
             | "l3-interface"
@@ -297,9 +303,15 @@ impl ConfigNode {
             let start = idx;
             idx += 1;
             let mut vals_needed = arity;
-            // Special-case multi-token forms: `next term <name>` / `next policy`
+            // Special-case multi-token forms: `next term <name>` / `next policy` / `as-path (origin|path) <v>`
             if tok == "next" && idx < tail.len() {
                 vals_needed = if tail[idx] == "term" { 2 } else { 1 };
+            } else if tok == "as-path" && idx < tail.len() {
+                vals_needed = if matches!(tail[idx].as_str(), "origin" | "path") {
+                    2
+                } else {
+                    1
+                };
             }
             for _ in 0..vals_needed {
                 if idx >= tail.len() {
@@ -477,25 +489,25 @@ impl ConfigNode {
                         return Some(parts);
                     }
                 }
-            } else if !tail.iter().any(|t| t == "as-path") {
-                if let Some(parts) = Self::split_attr_tail(
-                    &tokens[..prefix_end],
-                    tail,
-                    &[
-                        ("policy", 1),
-                        ("preference", 1),
-                        ("metric", 1),
-                        ("tag", 1),
-                        ("community", 1),
-                        ("discard", 0),
-                        ("reject", 0),
-                        ("passive", 0),
-                        ("active", 0),
-                        ("brief", 0),
-                    ],
-                ) {
-                    return Some(parts);
-                }
+            } else if let Some(parts) = Self::split_attr_tail(
+                &tokens[..prefix_end],
+                tail,
+                &[
+                    ("policy", 1),
+                    ("preference", 1),
+                    ("metric", 1),
+                    ("tag", 1),
+                    ("community", 1),
+                    ("as-path", 1),
+                    ("discard", 0),
+                    ("reject", 0),
+                    ("passive", 0),
+                    ("active", 0),
+                    ("brief", 0),
+                    ("full", 0),
+                ],
+            ) {
+                return Some(parts);
             }
         }
         // Also split compound attributes under `(aggregate|generate) defaults`:
@@ -527,25 +539,25 @@ impl ConfigNode {
         };
         if let Some(def_end) = agg_gen_defaults_end {
             let tail = &tokens[def_end..];
-            if !tail.iter().any(|t| t == "as-path") {
-                if let Some(parts) = Self::split_attr_tail(
-                    &tokens[..def_end],
-                    tail,
-                    &[
-                        ("policy", 1),
-                        ("preference", 1),
-                        ("metric", 1),
-                        ("tag", 1),
-                        ("community", 1),
-                        ("discard", 0),
-                        ("reject", 0),
-                        ("passive", 0),
-                        ("active", 0),
-                        ("brief", 0),
-                    ],
-                ) {
-                    return Some(parts);
-                }
+            if let Some(parts) = Self::split_attr_tail(
+                &tokens[..def_end],
+                tail,
+                &[
+                    ("policy", 1),
+                    ("preference", 1),
+                    ("metric", 1),
+                    ("tag", 1),
+                    ("community", 1),
+                    ("as-path", 1),
+                    ("discard", 0),
+                    ("reject", 0),
+                    ("passive", 0),
+                    ("active", 0),
+                    ("brief", 0),
+                    ("full", 0),
+                ],
+            ) {
+                return Some(parts);
             }
         }
         // Multi-family compound under `interfaces <if> unit <u> family <f1> ... family <f2> ...`
@@ -2891,15 +2903,202 @@ fn policy_term_matches_route(
         {
             return false;
         }
-    } else if !term.from_route_filters.is_empty()
-        && !term
+    } else if !term.from_route_filters.is_empty() {
+        if !term
             .from_route_filters
             .iter()
             .any(|(fc, mode)| route_filter_matches_cidr(prefix, *fc, *mode))
-    {
+        {
+            return false;
+        }
+    } else if !term.from_route_filters_v6.is_empty() {
+        // Term specifies only IPv6 route-filters; does not match IPv4 routes.
         return false;
     }
     true
+}
+
+fn route_filter_matches_ext_v6(
+    route: Ipv6Cidr,
+    filter_cidr: Ipv6Cidr,
+    mode: RouteFilterMatchExt,
+) -> bool {
+    let f_net = u128::from(filter_cidr.addr) & filter_cidr.mask_u128();
+    let r_net = u128::from(route.addr) & route.mask_u128();
+    let within = route.prefix_len >= filter_cidr.prefix_len
+        && (r_net & filter_cidr.mask_u128()) == f_net;
+    match mode {
+        RouteFilterMatchExt::Exact => route.prefix_len == filter_cidr.prefix_len && r_net == f_net,
+        RouteFilterMatchExt::OrLonger => within,
+        RouteFilterMatchExt::Longer => within && route.prefix_len > filter_cidr.prefix_len,
+        RouteFilterMatchExt::Upto(max_len) => within && route.prefix_len <= max_len,
+        RouteFilterMatchExt::PrefixLengthRange(lo, hi) => {
+            within && route.prefix_len >= lo && route.prefix_len <= hi
+        }
+        RouteFilterMatchExt::Through(_) => within,
+    }
+}
+
+fn policy_term_matches_route_v6(
+    dev: &Device,
+    term: &PolicyTerm,
+    prefix: Ipv6Cidr,
+    proto: Option<RoutingProtocol>,
+    iface: Option<&str>,
+) -> bool {
+    if term.has_unrecognized_match {
+        return false;
+    }
+    if !term.from_protocol_names.is_empty() {
+        let pname = proto.map(|p| match p {
+            RoutingProtocol::Direct => "direct",
+            RoutingProtocol::Static => "static",
+            RoutingProtocol::Ospf => "ospf3",
+            RoutingProtocol::Isis => "isis",
+            RoutingProtocol::Rip => "rip",
+            RoutingProtocol::Bgp | RoutingProtocol::L3Vpn => "bgp",
+            RoutingProtocol::Ldp => "ldp",
+            RoutingProtocol::Aggregate => "aggregate",
+            RoutingProtocol::Generate => "generate",
+        });
+        let matched = pname.is_some_and(|pn| {
+            term.from_protocol_names.iter().any(|r| {
+                r == pn
+                    || (r == "aggregate" && pn == "generate")
+                    || ((r == "ospf3" || r == "ospf") && pn == "ospf3")
+            })
+        });
+        if !matched {
+            return false;
+        }
+    } else if !term.from_protocols.is_empty() {
+        if !proto.is_some_and(|p| term.from_protocols.contains(&p)) {
+            return false;
+        }
+    } else if let Some(req_proto) = term.from_protocol {
+        if proto != Some(req_proto) {
+            return false;
+        }
+    }
+    if !term.from_interfaces.is_empty() {
+        let ok = iface.is_some_and(|i| {
+            let norm_i = crate::protocols::security::normalize_protocol_if_name(i);
+            term.from_interfaces.iter().any(|req_if| {
+                i == req_if
+                    || norm_i == crate::protocols::security::normalize_protocol_if_name(req_if)
+            })
+        });
+        if !ok {
+            return false;
+        }
+    } else if let Some(req_if) = &term.from_interface {
+        let norm_req = crate::protocols::security::normalize_protocol_if_name(req_if);
+        let ok = iface.is_some_and(|i| {
+            i == req_if || crate::protocols::security::normalize_protocol_if_name(i) == norm_req
+        });
+        if !ok {
+            return false;
+        }
+    }
+    let p_net = u128::from(prefix.addr) & prefix.mask_u128();
+    if !term.from_prefix_lists.is_empty() {
+        let matched = term.from_prefix_lists.iter().any(|pl_name| {
+            dev.policy_options
+                .prefix_lists_v6
+                .get(pl_name)
+                .is_some_and(|entries| {
+                    entries.iter().any(|e| {
+                        e.prefix_len == prefix.prefix_len
+                            && (u128::from(e.addr) & e.mask_u128()) == p_net
+                    })
+                })
+        });
+        if !matched {
+            return false;
+        }
+    } else if let Some(pl_name) = &term.from_prefix_list {
+        let Some(entries) = dev.policy_options.prefix_lists_v6.get(pl_name) else {
+            return false;
+        };
+        if !entries.iter().any(|e| {
+            e.prefix_len == prefix.prefix_len && (u128::from(e.addr) & e.mask_u128()) == p_net
+        }) {
+            return false;
+        }
+    }
+    if !term.from_prefix_list_filters.is_empty() {
+        let matched = term.from_prefix_list_filters.iter().any(|(pl_name, mode)| {
+            dev.policy_options
+                .prefix_lists_v6
+                .get(pl_name)
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|e| route_filter_matches_ext_v6(prefix, *e, *mode))
+                })
+        });
+        if !matched {
+            return false;
+        }
+    }
+    if !term.from_route_filters_v6.is_empty() {
+        if !term
+            .from_route_filters_v6
+            .iter()
+            .any(|(fc, mode)| route_filter_matches_ext_v6(prefix, *fc, *mode))
+        {
+            return false;
+        }
+    } else if !term.from_route_filters_ext.is_empty() || !term.from_route_filters.is_empty() {
+        // Term specifies only IPv4 route-filters; does not match IPv6 routes.
+        return false;
+    }
+    true
+}
+
+/// Evaluates `[edit routing-options forwarding-table export]` policies for a specific IPv6 route,
+/// honoring `from` match conditions (`protocol`, `interface`, `prefix-list`, `route-filter`)
+/// and term ordering (`reject` vs `load-balance per-packet`).
+pub fn forwarding_table_allows_ecmp_for_route_v6(
+    dev: &Device,
+    prefix: Ipv6Cidr,
+    protocol: Option<RoutingProtocol>,
+    egress_if: Option<&str>,
+) -> bool {
+    let active = effective_active_config(dev);
+    let Some(exp) = active
+        .get_path(&[
+            "routing-options".into(),
+            "forwarding-table".into(),
+            "export".into(),
+        ])
+        .filter(|n| n.active)
+    else {
+        return false;
+    };
+    for (pname, pnode) in exp.ordered_children() {
+        if !pnode.active {
+            continue;
+        }
+        let Some(stmt) = dev.policy_options.statements.get(pname) else {
+            continue;
+        };
+        for term in &stmt.terms {
+            if !policy_term_matches_route_v6(dev, term, prefix, protocol, egress_if) {
+                continue;
+            }
+            if term.accept == Some(false) {
+                return false;
+            }
+            if term.load_balance_per_packet {
+                return true;
+            }
+            if term.accept == Some(true) {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// Evaluates `[edit routing-options forwarding-table export]` policies for a specific route,
@@ -3083,17 +3282,27 @@ fn compute_forwarding_table_ecmp(dev: &Device, active: &ConfigNode) -> bool {
                         .prefix_lists
                         .get(pl_name)
                         .is_some_and(|v| !v.is_empty())
+                        || dev
+                            .policy_options
+                            .prefix_lists_v6
+                            .get(pl_name)
+                            .is_some_and(|v| !v.is_empty())
                 });
                 if !any_pl {
                     continue;
                 }
             } else if let Some(pl_name) = &term.from_prefix_list {
-                if dev
+                let has_v4 = dev
                     .policy_options
                     .prefix_lists
                     .get(pl_name)
-                    .is_none_or(Vec::is_empty)
-                {
+                    .is_some_and(|v| !v.is_empty());
+                let has_v6 = dev
+                    .policy_options
+                    .prefix_lists_v6
+                    .get(pl_name)
+                    .is_some_and(|v| !v.is_empty());
+                if !has_v4 && !has_v6 {
                     continue;
                 }
             }
@@ -3945,18 +4154,18 @@ fn parse_static_routes_from_node(st: &ConfigNode) -> Vec<StaticRoute> {
             .get("qualified-next-hop")
             .filter(|n| n.active)
         {
-            for (ip_str, qnode) in &qnh_node.children {
+            for (nh_str, qnode) in qnh_node.ordered_children() {
                 if !qnode.active {
                     continue;
                 }
-                if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                    let qpref = qnode
-                        .children
-                        .get("preference")
-                        .filter(|n| n.active)
-                        .and_then(first_active_key)
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(5);
+                let qpref = qnode
+                    .children
+                    .get("preference")
+                    .filter(|n| n.active)
+                    .and_then(first_active_key)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(pref);
+                if let Ok(ip) = nh_str.parse::<Ipv4Addr>() {
                     let qresolve =
                         route_resolve || qnode.children.get("resolve").is_some_and(|n| n.active);
                     routes.push(StaticRoute {
@@ -3964,6 +4173,13 @@ fn parse_static_routes_from_node(st: &ConfigNode) -> Vec<StaticRoute> {
                         next_hop: RouteNextHop::Ip(ip),
                         preference: qpref,
                         resolve: qresolve,
+                    });
+                } else if !nh_str.is_empty() {
+                    routes.push(StaticRoute {
+                        prefix,
+                        next_hop: RouteNextHop::Interface(nh_str.clone()),
+                        preference: qpref,
+                        resolve: false,
                     });
                 }
             }
@@ -4052,7 +4268,7 @@ fn parse_static_routes_v6_from_node(st: &ConfigNode) -> Vec<StaticRouteV6> {
                         .filter(|n| n.active)
                         .and_then(first_active_key)
                         .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(5);
+                        .unwrap_or(pref);
                     let qresolve =
                         route_resolve || qnode.children.get("resolve").is_some_and(|n| n.active);
                     routes.push(StaticRouteV6 {
@@ -5012,9 +5228,14 @@ fn is_valid_interface_name_for_kind(
     false
 }
 
-fn is_valid_if_next_hop(root: &ConfigNode, nh_s: &str) -> bool {
-    nh_s.starts_with("st0.")
-        || nh_s.starts_with("ge-")
+fn is_valid_if_next_hop(root: &ConfigNode, nh_s: &str, kind: Option<DeviceKind>) -> bool {
+    if nh_s == "st0" || nh_s.starts_with("st0.") {
+        return match kind {
+            Some(k) => k == DeviceKind::Srx,
+            None => true,
+        };
+    }
+    nh_s.starts_with("ge-")
         || nh_s.starts_with("xe-")
         || nh_s.starts_with("et-")
         || nh_s.starts_with("irb.")
@@ -5051,7 +5272,83 @@ fn is_group_meta_key(key: &str) -> bool {
     matches!(key, "apply-groups" | "apply-groups-except")
 }
 
-fn validate_static_routes_v4(st: &ConfigNode, root: &ConfigNode, ctx: &str) -> Result<(), String> {
+fn validate_next_table_name(
+    tname: &str,
+    want_v6: bool,
+    defined_ris: &BTreeSet<String>,
+    current_table: &str,
+    pfx: &str,
+    ctx: &str,
+) -> Result<(), String> {
+    let af_label = if want_v6 { "IPv6" } else { "IPv4" };
+    let expected = if want_v6 {
+        "'inet6.0' or '<instance>.inet6.0'"
+    } else {
+        "'inet.0' or '<instance>.inet.0'"
+    };
+    let is_v4_syntax = tname == "inet.0"
+        || tname
+            .strip_suffix(".inet.0")
+            .is_some_and(|ri| !ri.is_empty());
+    let is_v6_syntax = tname == "inet6.0"
+        || tname
+            .strip_suffix(".inet6.0")
+            .is_some_and(|ri| !ri.is_empty());
+
+    if want_v6 {
+        if is_v4_syntax {
+            return Err(format!(
+                "error: next-table '{tname}' address-family mismatch for {af_label} static route {pfx}{ctx} (expected {expected})"
+            ));
+        }
+        if !is_v6_syntax {
+            return Err(format!(
+                "error: invalid next-table '{tname}' for {af_label} static route {pfx}{ctx} (expected {expected})"
+            ));
+        }
+        if let Some(ri) = tname.strip_suffix(".inet6.0") {
+            if !defined_ris.contains(ri) {
+                return Err(format!(
+                    "error: next-table '{tname}' references unknown routing-instance '{ri}' for {af_label} static route {pfx}{ctx}"
+                ));
+            }
+        }
+    } else {
+        if is_v6_syntax {
+            return Err(format!(
+                "error: next-table '{tname}' address-family mismatch for {af_label} static route {pfx}{ctx} (expected {expected})"
+            ));
+        }
+        if !is_v4_syntax {
+            return Err(format!(
+                "error: invalid next-table '{tname}' for {af_label} static route {pfx}{ctx} (expected {expected})"
+            ));
+        }
+        if let Some(ri) = tname.strip_suffix(".inet.0") {
+            if !defined_ris.contains(ri) {
+                return Err(format!(
+                    "error: next-table '{tname}' references unknown routing-instance '{ri}' for {af_label} static route {pfx}{ctx}"
+                ));
+            }
+        }
+    }
+    if tname == current_table {
+        return Err(format!(
+            "error: Next-table may loop: '{current_table}' -> '{tname}' for {af_label} static route {pfx}{ctx}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_static_routes_v4(
+    st: &ConfigNode,
+    root: &ConfigNode,
+    kind: Option<DeviceKind>,
+    defined_ris: &BTreeSet<String>,
+    current_table: &str,
+    ctx: &str,
+    nt_edges: &mut Vec<(String, Ipv4Cidr, String)>,
+) -> Result<(), String> {
     let Some(routes) = st.children.get("route").filter(|n| n.active) else {
         return Ok(());
     };
@@ -5059,20 +5356,29 @@ fn validate_static_routes_v4(st: &ConfigNode, root: &ConfigNode, ctx: &str) -> R
         if !rnode.active || is_group_meta_key(pfx) {
             continue;
         }
-        if pfx.parse::<Ipv4Cidr>().is_err() {
+        let Ok(cidr) = pfx.parse::<Ipv4Cidr>() else {
             return Err(format!("error: invalid IPv4 static route prefix '{pfx}'{ctx}"));
-        }
+        };
         validate_static_pref(rnode, &format!("for static route {pfx}{ctx}"))?;
         if let Some(nh) = rnode.children.get("next-hop").filter(|n| n.active) {
             for (nh_s, nhc) in nh.ordered_children() {
                 if !nhc.active || is_group_meta_key(nh_s) {
                     continue;
                 }
-                if nh_s.parse::<Ipv4Addr>().is_err() && !is_valid_if_next_hop(root, nh_s) {
+                if nh_s.parse::<Ipv4Addr>().is_err() && !is_valid_if_next_hop(root, nh_s, kind) {
                     return Err(format!(
                         "error: invalid IPv4 next-hop '{nh_s}' for static route {pfx}{ctx}"
                     ));
                 }
+            }
+        }
+        if let Some(nt) = rnode.children.get("next-table").filter(|n| n.active) {
+            for (tname, tnode) in nt.ordered_children() {
+                if !tnode.active || is_group_meta_key(tname) {
+                    continue;
+                }
+                validate_next_table_name(tname, false, defined_ris, current_table, pfx, ctx)?;
+                nt_edges.push((current_table.to_string(), cidr, tname.clone()));
             }
         }
         if let Some(qnh) = rnode
@@ -5084,7 +5390,7 @@ fn validate_static_routes_v4(st: &ConfigNode, root: &ConfigNode, ctx: &str) -> R
                 if !qnode.active || is_group_meta_key(nh_s) {
                     continue;
                 }
-                if nh_s.parse::<Ipv4Addr>().is_err() && !is_valid_if_next_hop(root, nh_s) {
+                if nh_s.parse::<Ipv4Addr>().is_err() && !is_valid_if_next_hop(root, nh_s, kind) {
                     return Err(format!(
                         "error: invalid IPv4 qualified-next-hop '{nh_s}' for static route {pfx}{ctx}"
                     ));
@@ -5099,7 +5405,15 @@ fn validate_static_routes_v4(st: &ConfigNode, root: &ConfigNode, ctx: &str) -> R
     Ok(())
 }
 
-fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> Result<(), String> {
+fn validate_static_routes_v6(
+    st6: &ConfigNode,
+    root: &ConfigNode,
+    kind: Option<DeviceKind>,
+    defined_ris: &BTreeSet<String>,
+    current_table: &str,
+    ctx: &str,
+    nt_edges: &mut Vec<(String, Ipv6Cidr, String)>,
+) -> Result<(), String> {
     let Some(routes6) = st6.children.get("route").filter(|n| n.active) else {
         return Ok(());
     };
@@ -5107,9 +5421,9 @@ fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> 
         if !rnode.active || is_group_meta_key(pfx) {
             continue;
         }
-        if pfx.parse::<Ipv6Cidr>().is_err() {
+        let Ok(cidr) = pfx.parse::<Ipv6Cidr>() else {
             return Err(format!("error: invalid IPv6 static route prefix '{pfx}'{ctx}"));
-        }
+        };
         validate_static_pref(rnode, &format!("for IPv6 static route {pfx}{ctx}"))?;
         if let Some(nh) = rnode.children.get("next-hop").filter(|n| n.active) {
             for (nh_s, nhc) in nh.ordered_children() {
@@ -5118,6 +5432,15 @@ fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> 
                         "error: invalid IPv6 next-hop '{nh_s}' for static route {pfx}{ctx}"
                     ));
                 }
+            }
+        }
+        if let Some(nt) = rnode.children.get("next-table").filter(|n| n.active) {
+            for (tname, tnode) in nt.ordered_children() {
+                if !tnode.active || is_group_meta_key(tname) {
+                    continue;
+                }
+                validate_next_table_name(tname, true, defined_ris, current_table, pfx, ctx)?;
+                nt_edges.push((current_table.to_string(), cidr, tname.clone()));
             }
         }
         if let Some(qnh) = rnode
@@ -5129,7 +5452,7 @@ fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> 
                 if !qnode.active || is_group_meta_key(nh_s) {
                     continue;
                 }
-                if nh_s.parse::<Ipv6Addr>().is_err() && !is_valid_if_next_hop(root, nh_s) {
+                if nh_s.parse::<Ipv6Addr>().is_err() && !is_valid_if_next_hop(root, nh_s, kind) {
                     return Err(format!(
                         "error: invalid IPv6 qualified-next-hop '{nh_s}' for static route {pfx}{ctx}"
                     ));
@@ -5138,6 +5461,188 @@ fn validate_static_routes_v6(st6: &ConfigNode, root: &ConfigNode, ctx: &str) -> 
                     qnode,
                     &format!("for IPv6 qualified-next-hop '{nh_s}' on static route {pfx}{ctx}"),
                 )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cidr_v4_overlap(a: Ipv4Cidr, b: Ipv4Cidr) -> Option<Ipv4Cidr> {
+    if a.contains(b.network()) {
+        Some(b)
+    } else if b.contains(a.network()) {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+fn cidr_v6_overlap(a: Ipv6Cidr, b: Ipv6Cidr) -> Option<Ipv6Cidr> {
+    let a_net = Ipv6Addr::from(u128::from(a.addr) & a.mask_u128());
+    let b_net = Ipv6Addr::from(u128::from(b.addr) & b.mask_u128());
+    if a.contains(b_net) {
+        Some(b)
+    } else if b.contains(a_net) {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+fn detect_next_table_loops_v4(edges: &[(String, Ipv4Cidr, String)]) -> Result<(), String> {
+    fn dfs(
+        cur_tbl: &str,
+        cur_pfx: Ipv4Cidr,
+        path: &mut Vec<String>,
+        edges: &[(String, Ipv4Cidr, String)],
+    ) -> Result<(), String> {
+        for (src, epfx, dst) in edges {
+            if src != cur_tbl {
+                continue;
+            }
+            let Some(inter) = cidr_v4_overlap(cur_pfx, *epfx) else {
+                continue;
+            };
+            if path.iter().any(|t| t == dst) {
+                return Err(format!(
+                    "error: Next-table may loop ({} -> {dst} for {inter})",
+                    path.join(" -> ")
+                ));
+            }
+            if path.len() < 16 {
+                path.push(dst.clone());
+                dfs(dst, inter, path, edges)?;
+                path.pop();
+            }
+        }
+        Ok(())
+    }
+    for (src, pfx, dst) in edges {
+        let mut path = vec![src.clone(), dst.clone()];
+        dfs(dst, *pfx, &mut path, edges)?;
+    }
+    Ok(())
+}
+
+fn detect_next_table_loops_v6(edges: &[(String, Ipv6Cidr, String)]) -> Result<(), String> {
+    fn dfs(
+        cur_tbl: &str,
+        cur_pfx: Ipv6Cidr,
+        path: &mut Vec<String>,
+        edges: &[(String, Ipv6Cidr, String)],
+    ) -> Result<(), String> {
+        for (src, epfx, dst) in edges {
+            if src != cur_tbl {
+                continue;
+            }
+            let Some(inter) = cidr_v6_overlap(cur_pfx, *epfx) else {
+                continue;
+            };
+            if path.iter().any(|t| t == dst) {
+                return Err(format!(
+                    "error: Next-table may loop ({} -> {dst} for {inter})",
+                    path.join(" -> ")
+                ));
+            }
+            if path.len() < 16 {
+                path.push(dst.clone());
+                dfs(dst, inter, path, edges)?;
+                path.pop();
+            }
+        }
+        Ok(())
+    }
+    for (src, pfx, dst) in edges {
+        let mut path = vec![src.clone(), dst.clone()];
+        dfs(dst, *pfx, &mut path, edges)?;
+    }
+    Ok(())
+}
+
+fn validate_rib_group_refs_in_scope(
+    scope: &ConfigNode,
+    defined_rib_groups: &BTreeSet<String>,
+    scope_ctx: &str,
+) -> Result<(), String> {
+    let check_rg = |rg_node: &ConfigNode, where_s: &str| -> Result<(), String> {
+        for (rg_name, c) in rg_node.ordered_children() {
+            if !c.active || is_group_meta_key(rg_name) {
+                continue;
+            }
+            if !defined_rib_groups.contains(rg_name) {
+                return Err(format!(
+                    "error: rib-group '{rg_name}' referenced under {where_s}{scope_ctx} is not defined under 'routing-options rib-groups'"
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    if let Some(if_rg) = scope
+        .get_path(&[
+            "routing-options".into(),
+            "interface-routes".into(),
+            "rib-group".into(),
+        ])
+        .filter(|n| n.active)
+    {
+        for fam in ["inet", "inet6"] {
+            if let Some(fnode) = if_rg.children.get(fam).filter(|n| n.active) {
+                check_rg(fnode, &format!("interface-routes rib-group {fam}"))?;
+            }
+        }
+    }
+
+    if let Some(protos) = scope.children.get("protocols").filter(|n| n.active) {
+        for pname in ["ospf", "ospf3", "isis", "rip"] {
+            if let Some(pnode) = protos.children.get(pname).filter(|n| n.active) {
+                if let Some(rg_n) = pnode.children.get("rib-group").filter(|n| n.active) {
+                    check_rg(rg_n, &format!("protocols {pname}"))?;
+                }
+            }
+        }
+        if let Some(bgp) = protos.children.get("bgp").filter(|n| n.active) {
+            let check_bgp_level = |node: &ConfigNode, lbl: &str| -> Result<(), String> {
+                if let Some(rg_n) = node.children.get("rib-group").filter(|n| n.active) {
+                    check_rg(rg_n, lbl)?;
+                }
+                if let Some(fam) = node.children.get("family").filter(|n| n.active) {
+                    for (fname, fnode) in fam.ordered_children() {
+                        if !fnode.active || is_group_meta_key(fname) {
+                            continue;
+                        }
+                        for (subk, subn) in fnode.ordered_children() {
+                            if !subn.active || is_group_meta_key(subk) {
+                                continue;
+                            }
+                            if let Some(rg_n) = subn.children.get("rib-group").filter(|n| n.active)
+                            {
+                                check_rg(rg_n, &format!("{lbl} family {fname} {subk}"))?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+            check_bgp_level(bgp, "protocols bgp")?;
+            if let Some(groups) = bgp.children.get("group").filter(|n| n.active) {
+                for (gname, gnode) in groups.ordered_children() {
+                    if !gnode.active || is_group_meta_key(gname) {
+                        continue;
+                    }
+                    check_bgp_level(gnode, &format!("protocols bgp group '{gname}'"))?;
+                    if let Some(nbrs) = gnode.children.get("neighbor").filter(|n| n.active) {
+                        for (nip, nnode) in nbrs.ordered_children() {
+                            if !nnode.active || is_group_meta_key(nip) {
+                                continue;
+                            }
+                            check_bgp_level(
+                                nnode,
+                                &format!("protocols bgp group '{gname}' neighbor {nip}"),
+                            )?;
+                        }
+                    }
+                }
             }
         }
     }
@@ -5635,16 +6140,70 @@ fn validate_active_semantics(
         }
     }
 
-    // 3. Validate routing-options static routes (IPv4 & IPv6)
+    // Collect defined routing-instances & rib-groups for PIR commit checks
+    let mut defined_ris = BTreeSet::new();
+    if let Some(ris) = root.children.get("routing-instances").filter(|n| n.active) {
+        for (rname, rnode) in ris.ordered_children() {
+            if rnode.active && !is_group_meta_key(rname) {
+                defined_ris.insert(rname.clone());
+            }
+        }
+    }
+    let mut defined_rib_groups = BTreeSet::new();
+    if let Some(rgs) = root
+        .get_path(&["routing-options".into(), "rib-groups".into()])
+        .filter(|n| n.active)
+    {
+        for (rgname, rgnode) in rgs.ordered_children() {
+            if rgnode.active && !is_group_meta_key(rgname) {
+                defined_rib_groups.insert(rgname.clone());
+            }
+        }
+    }
+    validate_rib_group_refs_in_scope(root, &defined_rib_groups, "")?;
+
+    // 3. Validate routing-options static routes (IPv4 & IPv6) + collect next-table graph
+    let mut nt_edges_v4: Vec<(String, Ipv4Cidr, String)> = Vec::new();
+    let mut nt_edges_v6: Vec<(String, Ipv6Cidr, String)> = Vec::new();
     if let Some(ro) = root.children.get("routing-options").filter(|n| n.active) {
         if let Some(st) = ro.children.get("static").filter(|n| n.active) {
-            validate_static_routes_v4(st, root, "")?;
+            validate_static_routes_v4(
+                st,
+                root,
+                kind,
+                &defined_ris,
+                "inet.0",
+                "",
+                &mut nt_edges_v4,
+            )?;
+        }
+        if let Some(st4) = ro
+            .get_path(&["rib".into(), "inet.0".into(), "static".into()])
+            .filter(|n| n.active)
+        {
+            validate_static_routes_v4(
+                st4,
+                root,
+                kind,
+                &defined_ris,
+                "inet.0",
+                "",
+                &mut nt_edges_v4,
+            )?;
         }
         if let Some(st6) = ro
             .get_path(&["rib".into(), "inet6.0".into(), "static".into()])
             .filter(|n| n.active)
         {
-            validate_static_routes_v6(st6, root, "")?;
+            validate_static_routes_v6(
+                st6,
+                root,
+                kind,
+                &defined_ris,
+                "inet6.0",
+                "",
+                &mut nt_edges_v6,
+            )?;
         }
     }
 
@@ -5694,25 +6253,66 @@ fn validate_active_semantics(
                     }
                 }
             }
+            let ri_ctx = format!(" in routing-instance '{rname}'");
+            validate_rib_group_refs_in_scope(rnode, &defined_rib_groups, &ri_ctx)?;
+            let ri_t4 = format!("{rname}.inet.0");
+            let ri_t6 = format!("{rname}.inet6.0");
             if let Some(st) = rnode
                 .get_path(&["routing-options".into(), "static".into()])
                 .filter(|n| n.active)
             {
-                validate_static_routes_v4(st, root, &format!(" in routing-instance '{rname}'"))?;
+                validate_static_routes_v4(
+                    st,
+                    root,
+                    kind,
+                    &defined_ris,
+                    &ri_t4,
+                    &ri_ctx,
+                    &mut nt_edges_v4,
+                )?;
+            }
+            if let Some(st4) = rnode
+                .get_path(&[
+                    "routing-options".into(),
+                    "rib".into(),
+                    ri_t4.clone(),
+                    "static".into(),
+                ])
+                .filter(|n| n.active)
+            {
+                validate_static_routes_v4(
+                    st4,
+                    root,
+                    kind,
+                    &defined_ris,
+                    &ri_t4,
+                    &ri_ctx,
+                    &mut nt_edges_v4,
+                )?;
             }
             if let Some(st6) = rnode
                 .get_path(&[
                     "routing-options".into(),
                     "rib".into(),
-                    format!("{rname}.inet6.0"),
+                    ri_t6.clone(),
                     "static".into(),
                 ])
                 .filter(|n| n.active)
             {
-                validate_static_routes_v6(st6, root, &format!(" in routing-instance '{rname}'"))?;
+                validate_static_routes_v6(
+                    st6,
+                    root,
+                    kind,
+                    &defined_ris,
+                    &ri_t6,
+                    &ri_ctx,
+                    &mut nt_edges_v6,
+                )?;
             }
         }
     }
+    detect_next_table_loops_v4(&nt_edges_v4)?;
+    detect_next_table_loops_v6(&nt_edges_v6)?;
 
     // 3c. Validate security zones interface references
     if let Some(zones) = root
