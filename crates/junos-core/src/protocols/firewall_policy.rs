@@ -1451,9 +1451,11 @@ pub fn evaluate_export_policy_v6_with_context(
         }
         if !term.from_protocol_names.is_empty() {
             let matched = effective_proto_name.as_deref().is_some_and(|pn| {
-                term.from_protocol_names
-                    .iter()
-                    .any(|r| r == pn || (r == "aggregate" && pn == "generate"))
+                term.from_protocol_names.iter().any(|r| {
+                    r == pn
+                        || (r == "aggregate" && pn == "generate")
+                        || ((r == "ospf3" || r == "ospf") && (pn == "ospf" || pn == "ospf3"))
+                })
             });
             if !matched {
                 continue;

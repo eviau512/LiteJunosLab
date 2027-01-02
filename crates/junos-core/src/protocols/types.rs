@@ -801,6 +801,24 @@ pub struct OspfInterfaceState {
     pub neighbor_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ospf3Neighbor {
+    pub interface: String,
+    pub neighbor_id: Ipv4Addr,
+    pub neighbor_link_local: Ipv6Addr,
+    pub area: String,
+    pub state: String,
+    pub priority: u8,
+    #[serde(default)]
+    pub dr_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub bdr_ip: Option<Ipv4Addr>,
+    pub role: String,
+    pub local_role: String,
+    #[serde(default)]
+    pub vrf: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BgpPeerState {
     pub group: String,
@@ -816,6 +834,14 @@ pub struct BgpPeerState {
     pub families: Vec<String>,
     #[serde(default)]
     pub multihop_ttl: Option<u8>,
+    #[serde(default)]
+    pub peer_ip_v6: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub local_ip_v6: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub active_prefixes_v6: usize,
+    #[serde(default)]
+    pub received_prefixes_v6: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

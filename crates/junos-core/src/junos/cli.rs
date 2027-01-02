@@ -2333,7 +2333,9 @@ fn resolve_if_source_ip(dev: &Device, if_spec: &str, want_v6: bool) -> Result<st
     if want_v6 {
         iface
             .ipv6
-            .first()
+            .iter()
+            .find(|c| !c.addr.is_unicast_link_local())
+            .or_else(|| iface.ipv6.first())
             .map(|c| std::net::IpAddr::V6(c.addr))
             .ok_or_else(|| format!("error: interface '{if_spec}' has no IPv6 address"))
     } else {
@@ -2428,12 +2430,16 @@ fn execute_ping(
                     return CliOutput::err(syntax_caret(tokens, i, "missing numeric size"));
                 };
                 match val_s.parse::<u16>() {
-                    Ok(n) => {
+                    Ok(n) if n <= 65468 => {
                         size = n;
                         i += 1;
                     }
-                    Err(_) => {
-                        return CliOutput::err(syntax_caret(tokens, i + 1, "invalid numeric size"));
+                    _ => {
+                        return CliOutput::err(syntax_caret(
+                            tokens,
+                            i + 1,
+                            "invalid size (expected 0..65468)",
+                        ));
                     }
                 }
             }
@@ -2523,10 +2529,18 @@ fn execute_ping(
     let wire_bytes = size as usize + 8;
     match dst_ip {
         std::net::IpAddr::V6(v6) => {
-            if vrf.is_some() {
-                return CliOutput::err(
-                    "error: routing-instance is not supported for IPv6 ping",
-                );
+            let norm_vrf = match vrf.as_deref() {
+                Some("master" | "default" | "inet6.0") => None,
+                other => other,
+            };
+            if let Some(ri) = norm_vrf {
+                let exists = topo
+                    .devices
+                    .get(&dev_id)
+                    .is_some_and(|d| d.routing_instances.contains_key(ri));
+                if !exists {
+                    return CliOutput::err(format!("ping6: routing-instance '{ri}' not found"));
+                }
             }
             let v6_src = match source_ip {
                 Some(std::net::IpAddr::V6(s)) => Some(s),
@@ -2537,22 +2551,43 @@ fn execute_ping(
                 }
                 None => None,
             };
-            let res = engine.run_ping_v6_with_all_options(
-                topo,
-                dev_id,
-                v6,
-                final_count,
-                ttl,
-                v6_src,
-                Some(size),
-            );
+            let opts_v6 = crate::engine::PingOptionsV6 {
+                count: final_count as u32,
+                ttl: Some(ttl),
+                source_ip: v6_src,
+                routing_instance: norm_vrf.map(str::to_string),
+                payload_size: Some(size),
+                do_not_fragment,
+                egress_interface: explicit_if,
+                tos,
+                bypass_routing,
+            };
+            let res = engine.run_ping_v6_with_options(topo, dev_id, v6, &opts_v6);
             if rapid {
+                if res.sent == 0
+                    || res.lines.first().is_some_and(|l| {
+                        l.starts_with("PING: bind:")
+                            || l.starts_with("PING: routing-instance")
+                            || l.starts_with("ping6:")
+                            || l.starts_with("ping:")
+                    })
+                {
+                    return CliOutput::ok(res.lines.join("\n"));
+                }
                 let mut out = vec![format!("PING6 {v6} ({v6}): {size} data bytes")];
                 let mut dots = String::new();
                 for l in &res.lines {
                     if l.contains("bytes from") {
                         dots.push('!');
-                    } else if l.contains("timeout") || l.contains("Unreachable") || l.contains("exceeded") {
+                    } else if l.contains("timeout")
+                        || l.contains("timed out")
+                        || l.contains("Unreachable")
+                        || l.contains("exceeded")
+                        || l.contains("Packet too big")
+                        || l.contains("Message too long")
+                        || l.starts_with("ping6: sendto:")
+                        || l.starts_with("PING: transmit failed:")
+                    {
                         dots.push('.');
                     }
                 }
@@ -2828,13 +2863,31 @@ fn execute_traceroute(
 
     match dst_ip {
         std::net::IpAddr::V6(v6) => {
-            if vrf.is_some() {
-                return CliOutput::err(
-                    "error: routing-instance is not supported for IPv6 traceroute",
-                );
+            let norm_vrf = match vrf.as_deref() {
+                Some("master" | "default" | "inet6.0") => None,
+                other => other,
+            };
+            if let Some(ri) = norm_vrf {
+                let exists = topo
+                    .devices
+                    .get(&dev_id)
+                    .is_some_and(|d| d.routing_instances.contains_key(ri));
+                if !exists {
+                    return CliOutput::err(format!("traceroute6: routing-instance '{ri}' not found"));
+                }
             }
             let v6_src = match source_ip {
-                Some(std::net::IpAddr::V6(s)) => Some(s),
+                Some(std::net::IpAddr::V6(s)) => {
+                    let owns = topo.devices.get(&dev_id).is_some_and(|d| {
+                        d.l3_ipv6s_in_vrf(norm_vrf).iter().any(|(_, c)| c.addr == s)
+                    });
+                    if !owns {
+                        return CliOutput::err(format!(
+                            "traceroute6: bind: Can't assign requested address ({s})"
+                        ));
+                    }
+                    Some(s)
+                }
                 Some(std::net::IpAddr::V4(_)) => {
                     return CliOutput::err(
                         "error: IPv4 source address cannot be used with IPv6 destination",
@@ -2842,7 +2895,17 @@ fn execute_traceroute(
                 }
                 None => None,
             };
-            let res = engine.run_traceroute_v6_with_source(topo, dev_id, v6, max_ttl, v6_src);
+            let res = engine.run_traceroute_v6_with_options(
+                topo,
+                dev_id,
+                v6,
+                max_ttl,
+                v6_src,
+                norm_vrf,
+                tos,
+                explicit_if.as_deref(),
+                bypass_routing,
+            );
             let mut out = format!("traceroute6 to {v6}, {max_ttl} hops max\n");
             if res.hops.is_empty() && engine.has_pending_events() {
                 out.push_str("  [Simulation Mode] Traceroute queued — use Step / Auto-Play in Packet Inspector.\n");
@@ -2919,14 +2982,14 @@ fn validate_service_probe_options(
     topo: &Topology,
     dev_id: DeviceId,
     cmd_name: &str,
-    source_ip: Option<std::net::Ipv4Addr>,
+    source_ip: Option<std::net::IpAddr>,
     routing_instance: Option<&str>,
 ) -> Result<(), String> {
     let Some(dev) = topo.devices.get(&dev_id) else {
         return Err("error: device not found".to_string());
     };
     let vrf = match routing_instance {
-        Some("master" | "default" | "inet.0") => None,
+        Some("master" | "default" | "inet.0" | "inet6.0") => None,
         other => other,
     };
     if let Some(ri) = vrf {
@@ -2934,24 +2997,37 @@ fn validate_service_probe_options(
             return Err(format!("{cmd_name}: routing-instance '{ri}' not found"));
         }
     }
-    if let Some(sip) = source_ip {
-        let owns = dev
-            .l3_ips_in_vrf(vrf)
-            .iter()
-            .any(|(_, c)| c.addr == sip)
-            || dev.vrrp_groups.iter().any(|v| {
-                v.is_master
-                    && v.virtual_ip == sip
-                    && dev
-                        .interfaces
-                        .get(&v.interface)
-                        .is_some_and(|i| i.routing_instance.as_deref() == vrf)
-            });
-        if !owns {
-            return Err(format!(
-                "{cmd_name}: bind: Can't assign requested address ({sip})"
-            ));
+    match source_ip {
+        Some(std::net::IpAddr::V4(sip)) => {
+            let owns = dev
+                .l3_ips_in_vrf(vrf)
+                .iter()
+                .any(|(_, c)| c.addr == sip)
+                || dev.vrrp_groups.iter().any(|v| {
+                    v.is_master
+                        && v.virtual_ip == sip
+                        && dev
+                            .interfaces
+                            .get(&v.interface)
+                            .is_some_and(|i| i.routing_instance.as_deref() == vrf)
+                });
+            if !owns {
+                return Err(format!(
+                    "{cmd_name}: bind: Can't assign requested address ({sip})"
+                ));
+            }
         }
+        Some(std::net::IpAddr::V6(sip)) => {
+            let owns = dev.interfaces.values().any(|i| {
+                i.routing_instance.as_deref() == vrf && i.ipv6.iter().any(|c| c.addr == sip)
+            });
+            if !owns {
+                return Err(format!(
+                    "{cmd_name}: bind: Can't assign requested address ({sip})"
+                ));
+            }
+        }
+        None => {}
     }
     Ok(())
 }
@@ -2961,14 +3037,63 @@ fn probe_service_for_cli(
     topo: &mut Topology,
     engine: &mut SimEngine,
     dev_id: DeviceId,
-    dst_ip: std::net::Ipv4Addr,
+    dst_ip: std::net::IpAddr,
     proto: ServiceProto,
     dst_port: u16,
     detail: &str,
-    source_ip: Option<std::net::Ipv4Addr>,
+    source_ip: Option<std::net::IpAddr>,
     routing_instance: Option<&str>,
 ) -> Result<(DeviceId, String), String> {
-    engine.probe_service_with_options(
+    match dst_ip {
+        std::net::IpAddr::V4(v4) => {
+            let v4_src = match source_ip {
+                Some(std::net::IpAddr::V4(s)) => Some(s),
+                _ => None,
+            };
+            engine.probe_service_with_options(
+                topo,
+                dev_id,
+                v4,
+                proto,
+                dst_port,
+                detail,
+                v4_src,
+                routing_instance,
+            )
+        }
+        std::net::IpAddr::V6(v6) => {
+            let v6_src = match source_ip {
+                Some(std::net::IpAddr::V6(s)) => Some(s),
+                _ => None,
+            };
+            probe_service_v6_for_cli(
+                topo,
+                engine,
+                dev_id,
+                v6,
+                proto,
+                dst_port,
+                detail,
+                v6_src,
+                routing_instance,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_service_v6_for_cli(
+    topo: &mut Topology,
+    engine: &mut SimEngine,
+    dev_id: DeviceId,
+    dst_ip: std::net::Ipv6Addr,
+    proto: ServiceProto,
+    dst_port: u16,
+    detail: &str,
+    source_ip: Option<std::net::Ipv6Addr>,
+    routing_instance: Option<&str>,
+) -> Result<(DeviceId, String), String> {
+    engine.probe_service_v6_with_options(
         topo,
         dev_id,
         dst_ip,
@@ -3000,12 +3125,13 @@ fn execute_ssh(
     } else {
         (session.user.clone(), target_raw.as_str())
     };
-    let Ok(dst_ip) = host_s.parse::<std::net::Ipv4Addr>() else {
-        return CliOutput::err(syntax_caret(tokens, 1, "invalid IPv4 host address"));
+    let Ok(dst_ip) = host_s.parse::<std::net::IpAddr>() else {
+        return CliOutput::err(syntax_caret(tokens, 1, "invalid IPv4/IPv6 host address"));
     };
 
     let mut i = 2usize;
-    let mut source_ip: Option<std::net::Ipv4Addr> = None;
+    let mut source_ip: Option<std::net::IpAddr> = None;
+    let mut source_tok_idx: Option<usize> = None;
     let mut routing_instance: Option<String> = None;
     let mut remote_cmd_parts: Vec<String> = Vec::new();
     while i < tokens.len() {
@@ -3020,10 +3146,11 @@ fn execute_ssh(
             let Some(s) = tokens.get(i + 1) else {
                 return CliOutput::err(syntax_caret(tokens, i, "missing source IP address"));
             };
-            let Ok(ip) = s.parse::<std::net::Ipv4Addr>() else {
-                return CliOutput::err(syntax_caret(tokens, i + 1, "invalid source IPv4 address"));
+            let Ok(ip) = s.parse::<std::net::IpAddr>() else {
+                return CliOutput::err(syntax_caret(tokens, i + 1, "invalid source IP address"));
             };
             source_ip = Some(ip);
+            source_tok_idx = Some(i + 1);
             i += 2;
         } else if low.len() >= 2 && matches_prefix(&low, "routing-instance") {
             let Some(inst) = tokens.get(i + 1) else {
@@ -3034,6 +3161,16 @@ fn execute_ssh(
         } else {
             remote_cmd_parts.extend(tokens[i..].iter().cloned());
             break;
+        }
+    }
+
+    if let (Some(src), Some(idx)) = (source_ip, source_tok_idx) {
+        if src.is_ipv4() != dst_ip.is_ipv4() {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                idx,
+                "source IP address family does not match destination address family",
+            ));
         }
     }
 
@@ -3112,12 +3249,13 @@ fn execute_telnet(
             "error: missing destination host\nUsage: telnet <host> [port <n> | <n>] [source <ip>] [routing-instance <name>]",
         );
     };
-    let Ok(dst_ip) = host_s.parse::<std::net::Ipv4Addr>() else {
-        return CliOutput::err(syntax_caret(tokens, 1, "invalid IPv4 host address"));
+    let Ok(dst_ip) = host_s.parse::<std::net::IpAddr>() else {
+        return CliOutput::err(syntax_caret(tokens, 1, "invalid IPv4/IPv6 host address"));
     };
 
     let mut port: u16 = 23;
-    let mut source_ip: Option<std::net::Ipv4Addr> = None;
+    let mut source_ip: Option<std::net::IpAddr> = None;
+    let mut source_tok_idx: Option<usize> = None;
     let mut routing_instance: Option<String> = None;
     let mut i = 2usize;
     while i < tokens.len() {
@@ -3143,10 +3281,11 @@ fn execute_telnet(
             let Some(s) = tokens.get(i + 1) else {
                 return CliOutput::err(syntax_caret(tokens, i, "missing source IP address"));
             };
-            let Ok(ip) = s.parse::<std::net::Ipv4Addr>() else {
-                return CliOutput::err(syntax_caret(tokens, i + 1, "invalid source IPv4 address"));
+            let Ok(ip) = s.parse::<std::net::IpAddr>() else {
+                return CliOutput::err(syntax_caret(tokens, i + 1, "invalid source IP address"));
             };
             source_ip = Some(ip);
+            source_tok_idx = Some(i + 1);
             i += 2;
         } else if low.len() >= 2 && matches_prefix(&low, "routing-instance") {
             let Some(inst) = tokens.get(i + 1) else {
@@ -3156,6 +3295,16 @@ fn execute_telnet(
             i += 2;
         } else {
             return CliOutput::err(syntax_caret(tokens, i, "unknown telnet option"));
+        }
+    }
+
+    if let (Some(src), Some(idx)) = (source_ip, source_tok_idx) {
+        if src.is_ipv4() != dst_ip.is_ipv4() {
+            return CliOutput::err(syntax_caret(
+                tokens,
+                idx,
+                "source IP address family does not match destination address family",
+            ));
         }
     }
 
@@ -3381,10 +3530,19 @@ fn execute_clear(topo: &mut Topology, dev_id: DeviceId, tokens: &[String]) -> Cl
                     return CliOutput::err(syntax_caret(tokens, 4, "unexpected argument"));
                 }
                 if target != "all" {
-                    let Ok(ip) = target.parse::<std::net::Ipv4Addr>() else {
+                    let Ok(ip) = target.parse::<std::net::IpAddr>() else {
                         return CliOutput::err(syntax_caret(tokens, 3, "invalid BGP neighbor address"));
                     };
-                    if !dev.bgp_peers.iter().any(|p| p.peer_ip == ip) {
+                    let matched = match ip {
+                        std::net::IpAddr::V4(v4) => dev
+                            .bgp_peers
+                            .iter()
+                            .any(|p| p.peer_ip_v6.is_none() && p.peer_ip == v4),
+                        std::net::IpAddr::V6(v6) => {
+                            dev.bgp_peers.iter().any(|p| p.peer_ip_v6 == Some(v6))
+                        }
+                    };
+                    if !matched {
                         return CliOutput::err("error: BGP peer not found");
                     }
                 }

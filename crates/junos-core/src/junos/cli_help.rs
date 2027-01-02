@@ -483,7 +483,11 @@ pub fn operational_candidates(
                     if depth == 3 && r2 == "neighbor" {
                         let mut v = vec![opt("all", "Clear all BGP neighbors")];
                         for p in &dev.bgp_peers {
-                            v.push(opt(&p.peer_ip.to_string(), "BGP neighbor IP"));
+                            let addr = p
+                                .peer_ip_v6
+                                .map(|ip| ip.to_string())
+                                .unwrap_or_else(|| p.peer_ip.to_string());
+                            v.push(opt(&addr, "BGP neighbor IP"));
                         }
                         return v;
                     }
@@ -1129,7 +1133,7 @@ pub fn operational_candidates(
         }
         "ping" => {
             if depth == 1 {
-                return vec![opt("<host>", "Hostname or IP address of remote host")];
+                return vec![opt("<host>", "Hostname or IPv4/IPv6 address of remote host")];
             }
             let used = &tokens[2..depth.min(tokens.len())];
             let mut val_flags = vec!["count", "interface", "size", "source", "tos", "ttl", "wait"];
@@ -1148,13 +1152,13 @@ pub fn operational_candidates(
                 let mut all_opts = vec![
                     opt("bypass-routing", "Bypass routing table, use specified interface"),
                     opt("count", "Number of ping requests to send (1..20 packets)"),
-                    opt("do-not-fragment", "Don't fragment echo request packets (IPv4)"),
+                    opt("do-not-fragment", "Don't fragment echo request packets"),
                     opt("interface", "Source interface (multicast, all-ones, unnumbered)"),
                     opt("rapid", "Send requests rapidly (default count of 5)"),
                     opt("size", "Size of request packets (0..65468 bytes)"),
-                    opt("source", "Source address of echo request"),
-                    opt("tos", "IP type-of-service value (0..255)"),
-                    opt("ttl", "IP time-to-live value (hops)"),
+                    opt("source", "Source IPv4/IPv6 address of echo request"),
+                    opt("tos", "IP type-of-service / IPv6 traffic-class value (0..255)"),
+                    opt("ttl", "IP time-to-live / hop-limit value (hops)"),
                     opt("wait", "Delay after sending last packet (seconds)"),
                 ];
                 if dev.kind.is_l3_capable() {
@@ -1167,8 +1171,8 @@ pub fn operational_candidates(
                     "count" => vec![opt("<1..20>", "Number of ping requests to send")],
                     "interface" => all_logical_and_phys_ifs(dev),
                     "size" => vec![opt("<0..65468>", "Size of request packet data bytes")],
-                    "tos" => vec![opt("<0..255>", "IP type-of-service value")],
-                    "ttl" => vec![opt("<1..255>", "IP time-to-live value (hops)")],
+                    "tos" => vec![opt("<0..255>", "IP type-of-service / IPv6 traffic-class value")],
+                    "ttl" => vec![opt("<1..255>", "IP time-to-live / hop-limit value (hops)")],
                     "wait" => vec![opt("<1..60>", "Wait time in seconds")],
                     "source" => vec![opt("<ip-address>", "Local source IPv4/IPv6 address")],
                     "routing-instance" => {
@@ -1194,7 +1198,7 @@ pub fn operational_candidates(
                 opts.push(opt("count", "Number of ping requests to send (1..20 packets)"));
             }
             if !has_flag("do-not-fragment") {
-                opts.push(opt("do-not-fragment", "Don't fragment echo request packets (IPv4)"));
+                opts.push(opt("do-not-fragment", "Don't fragment echo request packets"));
             }
             if !has_flag("interface") {
                 opts.push(opt("interface", "Source interface for echo request"));
@@ -1206,13 +1210,13 @@ pub fn operational_candidates(
                 opts.push(opt("size", "Size of request packets (0..65468 bytes)"));
             }
             if !has_flag("source") {
-                opts.push(opt("source", "Source address of echo request"));
+                opts.push(opt("source", "Source IPv4/IPv6 address of echo request"));
             }
             if !has_flag("tos") {
-                opts.push(opt("tos", "IP type-of-service value (0..255)"));
+                opts.push(opt("tos", "IP type-of-service / IPv6 traffic-class value (0..255)"));
             }
             if !has_flag("ttl") {
-                opts.push(opt("ttl", "IP time-to-live value (hops)"));
+                opts.push(opt("ttl", "IP time-to-live / hop-limit value (hops)"));
             }
             if !has_flag("wait") {
                 opts.push(opt("wait", "Delay after sending last packet (seconds)"));
@@ -1224,7 +1228,7 @@ pub fn operational_candidates(
         }
         "traceroute" => {
             if depth == 1 {
-                return vec![opt("<host>", "Hostname or address of remote host")];
+                return vec![opt("<host>", "Hostname or IPv4/IPv6 address of remote host")];
             }
             let used = &tokens[2..depth.min(tokens.len())];
             let mut val_flags = vec!["interface", "source", "tos", "ttl", "wait"];
@@ -1245,9 +1249,9 @@ pub fn operational_candidates(
                     opt("bypass-routing", "Bypass routing table, use specified interface"),
                     opt("interface", "Source interface for outgoing traceroute packets"),
                     opt("no-resolve", "Don't attempt to print addresses symbolically"),
-                    opt("source", "Source address to use in outgoing traceroute packets"),
-                    opt("tos", "IP type-of-service value (0..255)"),
-                    opt("ttl", "IP maximum time-to-live value"),
+                    opt("source", "Source IPv4/IPv6 address to use in outgoing traceroute packets"),
+                    opt("tos", "IP type-of-service / IPv6 traffic-class value (0..255)"),
+                    opt("ttl", "IP maximum time-to-live / hop-limit value"),
                     opt("wait", "Number of seconds to wait for response"),
                 ];
                 if dev.kind.is_l3_capable() {
@@ -1261,10 +1265,10 @@ pub fn operational_candidates(
             if let Some(flag) = scan.expecting_value_for {
                 return match flag {
                     "interface" => all_logical_and_phys_ifs(dev),
-                    "tos" => vec![opt("<0..255>", "IP type-of-service value")],
+                    "tos" => vec![opt("<0..255>", "IP type-of-service / IPv6 traffic-class value")],
                     "ttl" => vec![opt("<1..30>", "Maximum hop count")],
                     "wait" => vec![opt("<1..60>", "Wait time in seconds")],
-                    "source" => vec![opt("<ip-address>", "Source IP address")],
+                    "source" => vec![opt("<ip-address>", "Source IPv4/IPv6 address")],
                     "routing-instance" => {
                         let mut v: Vec<_> = dev
                             .routing_instances
@@ -1294,13 +1298,13 @@ pub fn operational_candidates(
                 opts.push(opt("no-resolve", "Don't attempt to print addresses symbolically"));
             }
             if !has_flag("source") {
-                opts.push(opt("source", "Source address to use in outgoing traceroute packets"));
+                opts.push(opt("source", "Source IPv4/IPv6 address to use in outgoing traceroute packets"));
             }
             if !has_flag("tos") {
-                opts.push(opt("tos", "IP type-of-service value (0..255)"));
+                opts.push(opt("tos", "IP type-of-service / IPv6 traffic-class value (0..255)"));
             }
             if !has_flag("ttl") {
-                opts.push(opt("ttl", "IP maximum time-to-live value"));
+                opts.push(opt("ttl", "IP maximum time-to-live / hop-limit value"));
             }
             if !has_flag("wait") {
                 opts.push(opt("wait", "Number of seconds to wait for response"));
@@ -1312,12 +1316,12 @@ pub fn operational_candidates(
         }
         "ssh" => {
             if depth == 1 {
-                return vec![opt("<host|user@host>", "Remote host IP or user@host")];
+                return vec![opt("<host|user@host>", "Remote host IPv4/IPv6 address or user@host")];
             }
             if let Some(prev) = tokens.get(depth.saturating_sub(1)) {
                 let plow = prev.to_ascii_lowercase();
                 if plow.len() >= 2 && matches_prefix(&plow, "source") {
-                    return vec![opt("<ip-address>", "Source IPv4 address for SSH connection")];
+                    return vec![opt("<ip-address>", "Source IPv4/IPv6 address for SSH connection")];
                 }
                 if plow.len() >= 2 && matches_prefix(&plow, "routing-instance") && dev.kind.is_l3_capable() {
                     let mut v: Vec<_> = dev
@@ -1334,7 +1338,7 @@ pub fn operational_candidates(
             }
             let mut opts = vec![
                 opt("[Enter]", "Connect via SSH"),
-                opt("source", "Source IP address for SSH connection"),
+                opt("source", "Source IPv4/IPv6 address for SSH connection"),
                 opt("\"<command>\"", "Optional remote operational command to execute"),
             ];
             if dev.kind.is_l3_capable() {
@@ -1344,7 +1348,7 @@ pub fn operational_candidates(
         }
         "telnet" => {
             if depth == 1 {
-                return vec![opt("<host>", "Remote host IP address")];
+                return vec![opt("<host>", "Remote host IPv4/IPv6 address")];
             }
             if let Some(prev) = tokens.get(depth.saturating_sub(1)) {
                 let plow = prev.to_ascii_lowercase();
@@ -1352,7 +1356,7 @@ pub fn operational_candidates(
                     return vec![opt("<1..65535>", "TCP port number")];
                 }
                 if plow.len() >= 2 && matches_prefix(&plow, "source") {
-                    return vec![opt("<ip-address>", "Source IPv4 address for Telnet connection")];
+                    return vec![opt("<ip-address>", "Source IPv4/IPv6 address for Telnet connection")];
                 }
                 if plow.len() >= 2 && matches_prefix(&plow, "routing-instance") && dev.kind.is_l3_capable() {
                     let mut v: Vec<_> = dev
@@ -1367,7 +1371,7 @@ pub fn operational_candidates(
             let mut opts = vec![
                 opt("[Enter]", "Connect via Telnet (port 23)"),
                 opt("port", "Remote TCP port number"),
-                opt("source", "Source IP address for Telnet connection"),
+                opt("source", "Source IPv4/IPv6 address for Telnet connection"),
             ];
             if dev.kind.is_l3_capable() {
                 opts.push(opt("routing-instance", "Routing instance for Telnet connection"));
@@ -1458,6 +1462,7 @@ fn show_candidates(
                 opt("log", "Show contents of log file"),
                 opt("mpls", "Show mpls information"),
                 opt("ospf", "Show Open Shortest Path First information"),
+                opt("ospf3", "Show Open Shortest Path First version 3 (IPv6) information"),
                 opt("policy", "Show policy information"),
                 opt("rip", "Show Routing Information Protocol information"),
                 opt("vrrp", "Show Virtual Router Redundancy Protocol information"),
@@ -1631,6 +1636,7 @@ fn show_candidates(
                         opt("ldp", "Label Distribution Protocol"),
                         opt("mpls", "Multiprotocol Label Switching"),
                         opt("ospf", "Open Shortest Path First"),
+                        opt("ospf3", "Open Shortest Path First version 3"),
                         opt("rip", "Routing Information Protocol"),
                     ]);
                     v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1646,6 +1652,7 @@ fn show_candidates(
                 ];
                 for ri in dev.routing_instances.keys() {
                     v.push(opt(&format!("{ri}.inet.0"), "Instance routing table"));
+                    v.push(opt(&format!("{ri}.inet6.0"), "Instance IPv6 routing table"));
                 }
                 return v;
             }
@@ -1721,8 +1728,25 @@ fn show_candidates(
         }
         return opts;
     }
-    if resolved_sub == "ipv6" && depth == 2 {
-        return vec![opt("neighbors", "Show IPv6 neighbor cache information")];
+    if resolved_sub == "ipv6" {
+        if depth == 2 {
+            return vec![opt("neighbors", "Show IPv6 neighbor cache information")];
+        }
+        if depth == 3 && tokens.get(2).is_some_and(|s| matches_prefix(s, "neighbors")) {
+            return vec![
+                opt("[Enter]", "Show IPv6 neighbor cache"),
+                opt("no-resolve", "Do not attempt to print addresses symbolically"),
+            ];
+        }
+        if depth == 4
+            && tokens.get(2).is_some_and(|s| matches_prefix(s, "neighbors"))
+            && tokens
+                .get(3)
+                .is_some_and(|s| matches_prefix(s, "no-resolve"))
+        {
+            return vec![opt("[Enter]", "Execute this command")];
+        }
+        return Vec::new();
     }
     if resolved_sub == "dot1x" && is_switch {
         if depth == 2 {
@@ -1880,6 +1904,53 @@ fn show_candidates(
         }
         return Vec::new();
     }
+    if resolved_sub == "ospf3" && is_l3 {
+        let ospf3_opts = vec![
+            opt("database", "Show OSPFv3 link-state database"),
+            opt("interface", "Show OSPFv3 interface information"),
+            opt("neighbor", "Show OSPFv3 neighbor information"),
+            opt("overview", "Show OSPFv3 overview information"),
+            opt("route", "Show OSPFv3 routing table entries"),
+        ];
+        if depth == 2 {
+            return ospf3_opts;
+        }
+        let s2 = tokens.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        match match_subcommand(&s2, &ospf3_opts) {
+            SubMatch::Exact(_) | SubMatch::Unique(_) => {}
+            SubMatch::Ambiguous(m) => return if depth == 3 { m } else { Vec::new() },
+            SubMatch::None => return Vec::new(),
+        }
+        if depth == 3 {
+            return vec![
+                opt("[Enter]", "Execute this command"),
+                opt(
+                    "instance",
+                    "Show OSPFv3 information for specific routing-instance",
+                ),
+            ];
+        }
+        if tokens
+            .get(3)
+            .is_some_and(|s| matches_prefix(&s.to_ascii_lowercase(), "instance"))
+        {
+            if depth == 4 {
+                let mut v = vec![
+                    opt("all", "Show OSPFv3 information for all routing-instances"),
+                    opt("master", "Show OSPFv3 information for master routing-instance"),
+                ];
+                for ri in dev.routing_instances.keys() {
+                    v.push(opt(ri, "Routing-instance name"));
+                }
+                v.push(opt("<instance-name>", "Routing-instance name"));
+                return v;
+            }
+            if depth == 5 {
+                return vec![opt("[Enter]", "Execute this command")];
+            }
+        }
+        return Vec::new();
+    }
     if resolved_sub == "bgp" && is_l3 {
         let bgp_opts = vec![
             opt("bmp", "Show BGP monitoring protocol information"),
@@ -1901,7 +1972,13 @@ fn show_candidates(
             let mut v: Vec<_> = dev
                 .bgp_peers
                 .iter()
-                .map(|p| opt(&p.peer_ip.to_string(), "Filter by neighbor IP"))
+                .map(|p| {
+                    let addr = p
+                        .peer_ip_v6
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| p.peer_ip.to_string());
+                    opt(&addr, "Filter by neighbor IP")
+                })
                 .collect();
             v.push(opt("[Enter]", "Show all BGP neighbors"));
             return v;
@@ -3500,7 +3577,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                     _ => StmtKind::Container,
                 };
             }
-            if p_last == "ospf" {
+            if p_last == "ospf" || p_last == "ospf3" {
                 return match low.as_str() {
                     "export" | "external-preference" | "import" | "preference"
                     | "reference-bandwidth" | "rib-group" => StmtKind::ValueLeaf,
@@ -3508,7 +3585,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                 };
             }
             if parent.len() == 6
-                && parent[1].eq_ignore_ascii_case("ospf")
+                && matches!(parent[1].to_ascii_lowercase().as_str(), "ospf" | "ospf3")
                 && parent[2].eq_ignore_ascii_case("area")
                 && parent[4].eq_ignore_ascii_case("interface")
             {
@@ -3527,7 +3604,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                 };
             }
             if parent.len() == 6
-                && parent[1].eq_ignore_ascii_case("ospf")
+                && matches!(parent[1].to_ascii_lowercase().as_str(), "ospf" | "ospf3")
                 && parent[2].eq_ignore_ascii_case("area")
                 && parent[4].eq_ignore_ascii_case("area-range")
             {
@@ -3537,7 +3614,7 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                     _ => StmtKind::Container,
                 };
             }
-            if p_last == "interface-type" && parent.iter().any(|s| s == "ospf") {
+            if p_last == "interface-type" && parent.iter().any(|s| s == "ospf" || s == "ospf3") {
                 return StmtKind::FlagLeaf;
             }
             if p_last == "bgp" {
@@ -3577,6 +3654,9 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                     _ => StmtKind::Container,
                 };
             }
+            if p_last == "labeled-unicast" && low == "explicit-null" {
+                return StmtKind::FlagLeaf;
+            }
             if p_last == "multipath"
                 || p_last == "type"
                 || p_last == "evpn"
@@ -3603,6 +3683,9 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
                     "export" | "rib-group" => StmtKind::ValueLeaf,
                     _ => StmtKind::Container,
                 };
+            }
+            if p_last == "topologies" && parent.iter().any(|s| s == "isis") {
+                return StmtKind::FlagLeaf;
             }
             if parent.len() == 4
                 && parent[1].eq_ignore_ascii_case("isis")
@@ -3656,7 +3739,12 @@ fn classify_stmt(parent: &[String], name: &str) -> StmtKind {
             if p_last == "transport-address" {
                 return StmtKind::FlagLeaf;
             }
-            if p_last == "mpls" && (low == "no-propagate-ttl" || low == "icmp-tunneling") {
+            if p_last == "mpls"
+                && matches!(
+                    low.as_str(),
+                    "no-propagate-ttl" | "icmp-tunneling" | "ipv6-tunneling"
+                )
+            {
                 return StmtKind::FlagLeaf;
             }
             if parent.len() == 4
@@ -4927,7 +5015,10 @@ fn interfaces_candidates(
         }
         "inet6" if is_l3 || is_svi || if_name == "lo0" || if_name == "me0" => {
             if rel.len() == 6 {
-                let mut v = vec![opt("address", "Interface IPv6 address/prefix")];
+                let mut v = vec![
+                    opt("[Enter]", "Enable IPv6 family on logical interface"),
+                    opt("address", "Interface IPv6 address/prefix"),
+                ];
                 if is_l3 {
                     v.push(opt("filter", "Stateless IPv6 firewall filters"));
                 }
@@ -4974,7 +5065,10 @@ fn interfaces_candidates(
         }
         "iso" if is_l3 => {
             if rel.len() == 6 {
-                return vec![opt("address", "ISO NET address (e.g. 49.0001.0001.0001.0001.00)")];
+                return vec![
+                    opt("[Enter]", "Enable ISO family on logical interface"),
+                    opt("address", "ISO NET address (e.g. 49.0001.0001.0001.0001.00)"),
+                ];
             }
             if rel.len() == 7 && rel[6] == "address" {
                 return vec![opt(
@@ -5206,6 +5300,7 @@ fn protocols_candidates(
                 opt("ldp", "Label Distribution Protocol"),
                 opt("mpls", "Multiprotocol Label Switching"),
                 opt("ospf", "OSPF configuration"),
+                opt("ospf3", "OSPF version 3 (IPv6) configuration"),
                 opt("rip", "RIP configuration"),
                 opt("router-advertisement", "IPv6 Router Advertisement (NDP RA)"),
             ]);
@@ -5580,6 +5675,139 @@ fn protocols_candidates(
                 return vec![opt("<key>", "MD5 secret key string")];
             }
         }
+        "ospf3" if is_l3 => {
+            if rel.len() == 2 {
+                return vec![
+                    opt("area", "OSPFv3 area ID (e.g. 0.0.0.0)"),
+                    opt("disable", "Disable OSPFv3"),
+                    opt("export", "Export policy name"),
+                    opt("external-preference", "Preference of OSPFv3 external routes"),
+                    opt("import", "Import policy name"),
+                    opt("preference", "Preference of OSPFv3 internal routes"),
+                    opt("reference-bandwidth", "Bandwidth for calculating default interface metric"),
+                    opt("rib-group", "Routing table group for importing OSPFv3 routes"),
+                ];
+            }
+            if rel.len() == 3 {
+                return match rel[2].as_str() {
+                    "area" => vec![opt("<area-id>", "Area ID, e.g. 0.0.0.0")],
+                    "export" | "import" => policy_name_options(dev),
+                    "preference" | "external-preference" => vec![opt("<0..255>", "Route preference")],
+                    "reference-bandwidth" => vec![opt("<bps>", "Reference bandwidth (e.g. 10g)")],
+                    "rib-group" => rib_group_name_options(dev),
+                    _ => Vec::new(),
+                };
+            }
+            if rel.len() == 4 && rel[2] == "area" {
+                return vec![
+                    opt("area-range", "Summarize inter-area IPv6 routes for this area"),
+                    opt("interface", "OSPFv3 interface in this area"),
+                    opt("nssa", "Configure Not-So-Stubby Area (NSSA)"),
+                    opt("stub", "Configure stub area"),
+                ];
+            }
+            if rel.len() == 5 && rel[2] == "area" {
+                return match rel[4].as_str() {
+                    "interface" => {
+                        let mut v = vec![opt("all", "All interfaces")];
+                        v.extend(all_logical_and_phys_ifs(dev));
+                        v
+                    }
+                    "area-range" => vec![opt("<ipv6-prefix/len>", "Summary IPv6 area range prefix/length")],
+                    "stub" => vec![
+                        opt("[Enter]", "Configure stub area"),
+                        opt("default-metric", "Metric for default summary LSA"),
+                        opt("no-summaries", "Do not inject summary LSAs (totally stubby)"),
+                    ],
+                    "nssa" => vec![
+                        opt("[Enter]", "Configure NSSA area"),
+                        opt("default-lsa", "Originate default route into NSSA"),
+                        opt("no-summaries", "Do not inject summary LSAs (totally NSSA)"),
+                    ],
+                    _ => Vec::new(),
+                };
+            }
+            if rel.len() == 6 && rel[2] == "area" && rel[4] == "area-range" {
+                return vec![
+                    opt("[Enter]", "Advertise area summary range"),
+                    opt("override-metric", "Override metric for summary LSA"),
+                    opt("restrict", "Do not advertise summary range"),
+                ];
+            }
+            if rel.len() == 7
+                && rel[2] == "area"
+                && rel[4] == "area-range"
+                && rel[6] == "override-metric"
+            {
+                return vec![opt("<1..16777215>", "Override summary LSA metric")];
+            }
+            if rel.len() == 6 && rel[2] == "area" && rel[4] == "stub" {
+                return match rel[5].as_str() {
+                    "default-metric" => vec![opt("<1..16777215>", "Default summary LSA metric")],
+                    "no-summaries" => vec![
+                        opt("[Enter]", "Configure totally stubby area"),
+                        opt("default-metric", "Metric for default summary LSA"),
+                    ],
+                    _ => Vec::new(),
+                };
+            }
+            if rel.len() == 7 && rel[2] == "area" && rel[4] == "stub" {
+                if rel[5] == "no-summaries" && rel[6] == "default-metric" {
+                    return vec![opt("<1..16777215>", "Default summary LSA metric")];
+                }
+                if rel[5] == "default-metric" {
+                    return vec![
+                        opt("[Enter]", "Configure stub area"),
+                        opt("no-summaries", "Do not inject summary LSAs (totally stubby)"),
+                    ];
+                }
+            }
+            if rel.len() == 8
+                && rel[2] == "area"
+                && rel[4] == "stub"
+                && rel[5] == "no-summaries"
+                && rel[6] == "default-metric"
+            {
+                return vec![opt("[Enter]", "Configure totally stubby area")];
+            }
+            if rel.len() == 6 && rel[2] == "area" && rel[4] == "nssa" && rel[5] == "default-lsa" {
+                return vec![
+                    opt("[Enter]", "Originate default LSA into NSSA"),
+                    opt("default-metric", "Metric for NSSA default LSA"),
+                    opt("type-7", "Originate Type-7 default LSA"),
+                ];
+            }
+            if rel.len() == 7
+                && rel[2] == "area"
+                && rel[4] == "nssa"
+                && rel[5] == "default-lsa"
+                && rel[6] == "default-metric"
+            {
+                return vec![opt("<1..16777215>", "Default NSSA LSA metric")];
+            }
+            if rel.len() == 6 && rel[2] == "area" && rel[4] == "interface" {
+                return vec![
+                    opt("[Enter]", "Enable OSPFv3 on interface"),
+                    opt("dead-interval", "OSPFv3 dead interval in seconds"),
+                    opt("disable", "Disable OSPFv3 on interface"),
+                    opt("hello-interval", "OSPFv3 hello interval in seconds"),
+                    opt("interface-type", "OSPFv3 interface network type (p2p)"),
+                    opt("metric", "OSPFv3 link cost"),
+                    opt("mtu-ignore", "Ignore MTU mismatch on OSPFv3 interface"),
+                    opt("passive", "Suppress OSPFv3 hellos on interface"),
+                    opt("priority", "OSPFv3 DR election priority (0..255)"),
+                ];
+            }
+            if rel.len() == 7 && rel[2] == "area" && rel[4] == "interface" {
+                return match rel[6].as_str() {
+                    "metric" => vec![opt("<1..65535>", "OSPFv3 interface metric")],
+                    "priority" => vec![opt("<0..255>", "OSPFv3 interface priority")],
+                    "hello-interval" | "dead-interval" => vec![opt("<1..65535>", "Interval in seconds")],
+                    "interface-type" => vec![opt("p2p", "Point-to-point interface")],
+                    _ => Vec::new(),
+                };
+            }
+        }
         "bgp" if is_l3 => {
             let bgp_family_top = || {
                 vec![
@@ -5592,7 +5820,11 @@ fn protocols_candidates(
             };
             let bgp_family_sub = |fam: &str| match fam {
                 "evpn" => vec![opt("signaling", "Enable EVPN signaling")],
-                "inet" | "inet-vpn" | "inet6" | "inet6-vpn" => vec![opt("unicast", "Unicast NLRI")],
+                "inet6" => vec![
+                    opt("labeled-unicast", "IPv6 labeled-unicast NLRI (6PE)"),
+                    opt("unicast", "Unicast NLRI"),
+                ],
+                "inet" | "inet-vpn" | "inet6-vpn" => vec![opt("unicast", "Unicast NLRI")],
                 _ => Vec::new(),
             };
             let bgp_local_as_opts = || {
@@ -5611,7 +5843,7 @@ fn protocols_candidates(
                     opt("family", "Protocol family for BGP"),
                     opt("group", "BGP peer group"),
                     opt("import", "Import policy name"),
-                    opt("local-address", "Local BGP session source IP"),
+                    opt("local-address", "Local BGP session source IPv4/IPv6 address"),
                     opt("local-as", "Autonomous system number"),
                     opt("loops", "Allow local AS loops in AS path"),
                     opt("multihop", "Configure eBGP multihop"),
@@ -5625,7 +5857,7 @@ fn protocols_candidates(
                     "cluster" => vec![opt("<ip-address>", "Route reflector cluster ID")],
                     "group" => vec![opt("<group-name>", "BGP peer group name")],
                     "export" | "import" => policy_name_options(dev),
-                    "local-address" => vec![opt("<ip-address>", "Local BGP source IP address")],
+                    "local-address" => vec![opt("<ip-address>", "Local BGP source IPv4 or IPv6 address")],
                     "local-as" => {
                         let mut v = vec![opt("<asn>", "Autonomous system number")];
                         v.extend(bgp_local_as_opts());
@@ -5651,6 +5883,24 @@ fn protocols_candidates(
                     opt("[Enter]", "Enable unicast family"),
                     opt("rib-group", "Routing table group for this BGP family"),
                 ];
+            }
+            if rel.len() == 5
+                && rel[2] == "family"
+                && rel[3] == "inet6"
+                && rel[4] == "labeled-unicast"
+            {
+                return vec![
+                    opt("[Enter]", "Enable IPv6 labeled-unicast NLRI (6PE)"),
+                    opt("explicit-null", "Advertise IPv6 explicit-null label (2)"),
+                ];
+            }
+            if rel.len() == 6
+                && rel[2] == "family"
+                && rel[3] == "inet6"
+                && rel[4] == "labeled-unicast"
+                && rel[5] == "explicit-null"
+            {
+                return vec![opt("[Enter]", "Advertise IPv6 explicit-null label (2)")];
             }
             if rel.len() == 6 && rel[2] == "family" && rel[4] == "unicast" && rel[5] == "rib-group" {
                 return rib_group_name_options(dev);
@@ -5680,12 +5930,12 @@ fn protocols_candidates(
                     opt("export", "Export policy name"),
                     opt("family", "Protocol family for BGP group"),
                     opt("import", "Import policy name"),
-                    opt("local-address", "Local BGP session source IP"),
+                    opt("local-address", "Local BGP session source IPv4/IPv6 address"),
                     opt("local-as", "Local AS override"),
                     opt("loops", "Allow local AS loops in AS path"),
                     opt("multihop", "Configure eBGP multihop"),
                     opt("multipath", "Allow BGP ECMP multipath"),
-                    opt("neighbor", "BGP neighbor IPv4 address"),
+                    opt("neighbor", "BGP neighbor IPv4 or IPv6 address"),
                     opt("peer-as", "Peer autonomous system"),
                     opt("rib-group", "Routing table group for importing BGP group routes"),
                     opt("type", "Peer type (internal | external)"),
@@ -5695,7 +5945,7 @@ fn protocols_candidates(
                 return match rel[4].as_str() {
                     "cluster" => vec![opt("<ip-address>", "Route reflector cluster ID")],
                     "export" | "import" => policy_name_options(dev),
-                    "local-address" => vec![opt("<ip-address>", "Local BGP source IP address")],
+                    "local-address" => vec![opt("<ip-address>", "Local BGP source IPv4 or IPv6 address")],
                     "local-as" => {
                         let mut v = vec![opt("<asn>", "Autonomous system number")];
                         v.extend(bgp_local_as_opts());
@@ -5711,7 +5961,7 @@ fn protocols_candidates(
                     ],
                     "rib-group" => rib_group_name_options(dev),
                     "type" => vec![opt("external", "EBGP group"), opt("internal", "IBGP group")],
-                    "neighbor" => vec![opt("<ip>", "BGP neighbor IPv4 address")],
+                    "neighbor" => vec![opt("<ip-address>", "BGP neighbor IPv4 or IPv6 address")],
                     _ => Vec::new(),
                 };
             }
@@ -5723,6 +5973,26 @@ fn protocols_candidates(
                     opt("[Enter]", "Enable unicast family"),
                     opt("rib-group", "Routing table group for this BGP group family"),
                 ];
+            }
+            if rel.len() == 7
+                && rel[2] == "group"
+                && rel[4] == "family"
+                && rel[5] == "inet6"
+                && rel[6] == "labeled-unicast"
+            {
+                return vec![
+                    opt("[Enter]", "Enable IPv6 labeled-unicast NLRI (6PE)"),
+                    opt("explicit-null", "Advertise IPv6 explicit-null label (2)"),
+                ];
+            }
+            if rel.len() == 8
+                && rel[2] == "group"
+                && rel[4] == "family"
+                && rel[5] == "inet6"
+                && rel[6] == "labeled-unicast"
+                && rel[7] == "explicit-null"
+            {
+                return vec![opt("[Enter]", "Advertise IPv6 explicit-null label (2)")];
             }
             if rel.len() == 8
                 && rel[2] == "group"
@@ -5758,7 +6028,7 @@ fn protocols_candidates(
                     opt("export", "Export policy"),
                     opt("family", "Protocol family for BGP neighbor"),
                     opt("import", "Import policy"),
-                    opt("local-address", "Local source address"),
+                    opt("local-address", "Local source IPv4/IPv6 address"),
                     opt("local-as", "Local AS override"),
                     opt("loops", "Allow local AS loops in AS path"),
                     opt("multihop", "Configure eBGP multihop"),
@@ -5772,7 +6042,7 @@ fn protocols_candidates(
                     "description" => vec![opt("<description>", "Neighbor description")],
                     "export" | "import" => policy_name_options(dev),
                     "family" => bgp_family_top(),
-                    "local-address" => vec![opt("<ip-address>", "Local source IP address")],
+                    "local-address" => vec![opt("<ip-address>", "Local source IPv4 or IPv6 address")],
                     "local-as" => {
                         let mut v = vec![opt("<asn>", "Autonomous system number")];
                         v.extend(bgp_local_as_opts());
@@ -5807,13 +6077,34 @@ fn protocols_candidates(
                     return v;
                 }
             }
-            if rel.len() == 9
+            if rel.len() == 9 && rel[2] == "group" && rel[4] == "neighbor" {
+                if rel[6] == "family" && rel[8] == "unicast" {
+                    return vec![
+                        opt("[Enter]", "Enable unicast family"),
+                        opt("rib-group", "Routing table group for this BGP neighbor family"),
+                    ];
+                }
+                if rel[6] == "family" && rel[7] == "inet6" && rel[8] == "labeled-unicast" {
+                    return vec![
+                        opt("[Enter]", "Enable IPv6 labeled-unicast NLRI (6PE)"),
+                        opt("explicit-null", "Advertise IPv6 explicit-null label (2)"),
+                    ];
+                }
+                if rel[6] == "local-as" && rel[8] == "loops" {
+                    return vec![opt("<1..10>", "Maximum allowed AS loops")];
+                }
+            }
+            if rel.len() == 10
                 && rel[2] == "group"
                 && rel[4] == "neighbor"
-                && rel[6] == "local-as"
-                && rel[8] == "loops"
+                && rel[6] == "family"
             {
-                return vec![opt("<1..10>", "Maximum allowed AS loops")];
+                if rel[8] == "unicast" && rel[9] == "rib-group" {
+                    return rib_group_name_options(dev);
+                }
+                if rel[7] == "inet6" && rel[8] == "labeled-unicast" && rel[9] == "explicit-null" {
+                    return vec![opt("[Enter]", "Advertise IPv6 explicit-null label (2)")];
+                }
             }
         }
         "isis" if is_l3 => {
@@ -5825,6 +6116,7 @@ fn protocols_candidates(
                     opt("level", "Configure IS-IS level options"),
                     opt("overload", "Set overload bit"),
                     opt("rib-group", "Routing table group for importing IS-IS routes"),
+                    opt("topologies", "Configure IS-IS multi-topology routing"),
                 ];
             }
             if rel.len() == 3 {
@@ -5837,8 +6129,12 @@ fn protocols_candidates(
                         v
                     }
                     "rib-group" => rib_group_name_options(dev),
+                    "topologies" => vec![opt("ipv6-unicast", "Enable IPv6 unicast topology (MT-ISIS)")],
                     _ => Vec::new(),
                 };
+            }
+            if rel.len() == 4 && rel[2] == "topologies" && rel[3] == "ipv6-unicast" {
+                return vec![opt("[Enter]", "Enable IPv6 unicast topology")];
             }
             if rel.len() == 4 && rel[2] == "level" {
                 return vec![
@@ -5921,6 +6217,10 @@ fn protocols_candidates(
                 ];
                 if rel[1] == "mpls" {
                     v.push(opt("icmp-tunneling", "Enable MPLS ICMP tunneling"));
+                    v.push(opt(
+                        "ipv6-tunneling",
+                        "Enable IPv6 tunneling over MPLS (6PE/6VPE)",
+                    ));
                     v.push(opt("label-switched-path", "Configure MPLS LSP"));
                     v.push(opt("no-propagate-ttl", "Do not propagate IP TTL into MPLS label"));
                     v.push(opt("path", "Configure MPLS explicit path"));
@@ -6344,6 +6644,7 @@ fn policy_options_candidates(dev: &Device, rel: &[String]) -> Vec<(String, Strin
                             opt("ldp", "Label Distribution Protocol"),
                             opt("local", "Local interface routes"),
                             opt("ospf", "OSPF routes"),
+                            opt("ospf3", "OSPFv3 routes"),
                             opt("rip", "RIP routes"),
                             opt("rsvp", "RSVP routes"),
                             opt("static", "Static routes"),
@@ -9398,11 +9699,11 @@ fn is_compound_restart_ancestor(anc: &[String]) -> bool {
     {
         return true;
     }
-    // `protocols ospf area <id> stub` or `routing-instances <ri> protocols ospf area <id> stub`
+    // `protocols (ospf|ospf3) area <id> stub` or `routing-instances <ri> protocols (ospf|ospf3) area <id> stub`
     if eff.len() >= 5
         && eff[eff.len() - 1] == "stub"
         && eff[eff.len() - 3] == "area"
-        && eff[eff.len() - 4] == "ospf"
+        && matches!(eff[eff.len() - 4].as_str(), "ospf" | "ospf3")
     {
         return true;
     }
@@ -9446,6 +9747,7 @@ fn is_structured_non_name_placeholder(k: &str, desc: &str) -> bool {
             | "<ip/prefix>"
             | "<ipv6-address>"
             | "<ipv6/prefix>"
+            | "<ipv6-prefix/len>"
             | "<target:AS:VAL>"
             | "<type>"
             | "<mac-address>"

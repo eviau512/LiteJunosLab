@@ -12,7 +12,7 @@ pub mod wireless;
 
 pub use engine::{
     format_forwarding_table_with_options, HttpProbeResult, InFlightPacket, PacketTraceRecord,
-    PingResult, PingResultV6, SimEngine, SimMode, TracerouteHop, TracerouteHopV6,
+    PingOptionsV6, PingResult, PingResultV6, SimEngine, SimMode, TracerouteHop, TracerouteHopV6,
     TracerouteResult, TracerouteResultV6,
 };
 pub use host::{
@@ -42,7 +42,8 @@ pub use protocols::{
     CommunityAction, DhcpRelayConfig, Dot1xPortState, DynamicRoute, DynamicRouteV6,
     FirewallActionKind, FirewallFilter, FirewallMatchProto, FirewallPolicer, FirewallTerm,
     InstanceType, IsisAdjacency, JunosDhcpPool, LldpNeighbor, MplsAction, MplsLfibEntry, NatKind,
-    NatMatchScope, NatRule, OspfNeighbor, PolicyOptions, PolicyStatement, PolicyTerm,
+    NatMatchScope, NatRule, Ospf3Neighbor, OspfNeighbor, PolicyOptions, PolicyStatement,
+    PolicyTerm,
     PortSecurityConfig, RipNeighbor, RouteFilterMatchExt, RouteNextHopV6, RoutingInstance,
     RoutingProtocol, RsvpLspState, StaticRouteV6, StpPortState, StpRole, StpState, VrrpGroupState,
 };

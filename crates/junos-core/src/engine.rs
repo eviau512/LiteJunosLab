@@ -123,7 +123,7 @@ struct PendingIpPacket {
     egress_if: String,
     egress_vlan: Option<u16>,
     mpls_labels: Vec<MplsLabel>,
-    ip_packet: Ipv4Packet,
+    payload: L2Payload,
     meta: FrameMetaV4,
 }
 
@@ -156,6 +156,35 @@ impl Default for PingOptions {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PingOptionsV6 {
+    pub count: u32,
+    pub ttl: Option<u8>,
+    pub source_ip: Option<Ipv6Addr>,
+    pub routing_instance: Option<String>,
+    pub payload_size: Option<u16>,
+    pub do_not_fragment: bool,
+    pub egress_interface: Option<String>,
+    pub tos: Option<u8>,
+    pub bypass_routing: bool,
+}
+
+impl Default for PingOptionsV6 {
+    fn default() -> Self {
+        Self {
+            count: 4,
+            ttl: None,
+            source_ip: None,
+            routing_instance: None,
+            payload_size: None,
+            do_not_fragment: false,
+            egress_interface: None,
+            tos: None,
+            bypass_routing: false,
+        }
+    }
+}
+
 /// Deterministic FNV-1a 32-bit ESP SPI delegated to the single source of truth
 /// in `protocols::security::compute_esp_spi`.
 pub fn compute_esp_spi(vpn_name: &str, outbound: bool) -> u32 {
@@ -170,6 +199,7 @@ struct PendingIpv6Packet {
     l3_data_bytes: Option<u16>,
     icmp_embedded: Option<EmbeddedFlowV6>,
     tcp_flags: Option<TcpFlags>,
+    df: bool,
     dscp: u8,
     icmp_code: Option<u8>,
 }
@@ -253,6 +283,7 @@ struct RouteMatchV6 {
     next_hop_ip: Ipv6Addr,
     egress_vlan: Option<u16>,
     src_ip: Ipv6Addr,
+    mpls_push_labels: Vec<u32>,
 }
 
 type CapturedIcmpReply = (DeviceId, u16, u16, Ipv4Addr, u8, IcmpPacket, Option<u8>);
@@ -783,7 +814,11 @@ impl SimEngine {
         dst_ip: Ipv6Addr,
         count: u16,
     ) -> PingResultV6 {
-        self.run_ping_v6_with_options(topo, src_dev, dst_ip, count, 64, None)
+        let opts = PingOptionsV6 {
+            count: u32::from(count),
+            ..PingOptionsV6::default()
+        };
+        self.run_ping_v6_with_options(topo, src_dev, dst_ip, &opts)
     }
 
     pub fn run_ping_v6_with_options(
@@ -791,11 +826,174 @@ impl SimEngine {
         topo: &mut Topology,
         src_dev: DeviceId,
         dst_ip: Ipv6Addr,
-        count: u16,
-        hop_limit: u8,
-        source_ip: Option<Ipv6Addr>,
+        opts: &PingOptionsV6,
     ) -> PingResultV6 {
-        self.run_ping_v6_with_all_options(topo, src_dev, dst_ip, count, hop_limit, source_ip, None)
+        let vrf = match opts.routing_instance.as_deref() {
+            Some("master" | "default" | "inet6.0") => None,
+            other => other,
+        };
+        if let Some(ri) = vrf {
+            let has_vrf = topo.devices.get(&src_dev).is_some_and(|d| {
+                d.routing_instances.contains_key(ri)
+                    || d.interfaces
+                        .values()
+                        .any(|i| i.routing_instance.as_deref() == Some(ri))
+            });
+            if !has_vrf {
+                return PingResultV6 {
+                    target: dst_ip,
+                    sent: 0,
+                    received: 0,
+                    lines: vec![format!("PING: routing-instance '{ri}' not found")],
+                };
+            }
+        }
+        if let Some(sip) = opts.source_ip {
+            let owns = topo
+                .devices
+                .get(&src_dev)
+                .is_some_and(|d| d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip));
+            if !owns {
+                return PingResultV6 {
+                    target: dst_ip,
+                    sent: 0,
+                    received: 0,
+                    lines: vec![format!("PING: bind: Can't assign requested address ({sip})")],
+                };
+            }
+        }
+        let pkt_src = opts.source_ip.unwrap_or(Ipv6Addr::UNSPECIFIED);
+        let payload_size = opts.payload_size.unwrap_or(32);
+        let reply_bytes = opts.payload_size.map(|s| s.saturating_add(8)).unwrap_or(64);
+        let count = opts.count.min(u32::from(u16::MAX)) as u16;
+        let hop_limit = opts.ttl.unwrap_or(64).max(1);
+        let dscp = opts.tos.map(|t| t >> 2).unwrap_or(0);
+
+        if self.mode == SimMode::Simulation {
+            let pkt = Ipv6Packet::new(
+                pkt_src,
+                dst_ip,
+                hop_limit,
+                58,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x1600, seq: 0 }),
+            );
+            let lines = match self.originate_ipv6_packet_with_opts(
+                topo,
+                src_dev,
+                vrf,
+                pkt,
+                opts.payload_size,
+                opts.do_not_fragment,
+                dscp,
+                opts.egress_interface.as_deref(),
+                opts.bypass_routing,
+            ) {
+                Ok(()) => vec![
+                    format!("Pinging {dst_ip} with {payload_size} bytes of data:"),
+                    format!(
+                        "[Simulation Mode] Queued IPv6 Echo Request to {dst_ip} ({} event(s) pending).",
+                        self.queue.len()
+                    ),
+                    "Click 'Step Hop' or 'Play' in Packet Inspector to trace hop-by-hop.".into(),
+                ],
+                Err(err) => vec![format!("PING: transmit failed: {err}")],
+            };
+            return PingResultV6 {
+                target: dst_ip,
+                sent: 1,
+                received: 0,
+                lines,
+            };
+        }
+
+        let mut lines = vec![format!("Pinging {dst_ip} with {payload_size} bytes of data:")];
+        let mut received = 0u16;
+
+        for seq in 0..count {
+            self.captured_icmpv6_replies.clear();
+            let icmp_id = 0x1600;
+            let pkt = Ipv6Packet::new(
+                pkt_src,
+                dst_ip,
+                hop_limit,
+                58,
+                L3Payload::Icmp(IcmpPacket::EchoRequest { id: icmp_id, seq }),
+            );
+            if let Err(err) = self.originate_ipv6_packet_with_opts(
+                topo,
+                src_dev,
+                vrf,
+                pkt,
+                opts.payload_size,
+                opts.do_not_fragment,
+                dscp,
+                opts.egress_interface.as_deref(),
+                opts.bypass_routing,
+            ) {
+                lines.push(format!("PING: transmit failed: {err}"));
+                continue;
+            }
+            self.drain_queue(topo, 256);
+
+            let got_reply = self
+                .captured_icmpv6_replies
+                .iter()
+                .find(|(d, _, _, p)| {
+                    *d == src_dev
+                        && matches!(p, IcmpPacket::EchoReply { id, seq: s } if *id == icmp_id && *s == seq)
+                })
+                .map(|(_, _, hlim, _)| *hlim);
+            if let Some(reply_hlim) = got_reply {
+                received += 1;
+                lines.push(format!(
+                    "{reply_bytes} bytes from {dst_ip}: icmp_seq={seq} hlim={reply_hlim} time=1.2 ms"
+                ));
+            } else if let Some((_, responder, _, err_icmp)) =
+                self.captured_icmpv6_replies.iter().find(|(d, _, _, p)| {
+                    *d == src_dev
+                        && matches!(
+                            p,
+                            IcmpPacket::PacketTooBig { .. }
+                                | IcmpPacket::DestUnreachable
+                                | IcmpPacket::TimeExceeded
+                        )
+                })
+            {
+                match err_icmp {
+                    IcmpPacket::PacketTooBig { mtu } => {
+                        lines.push(format!(
+                            "From {responder}: Packet too big (ICMPv6 type 2, code 0, MTU={mtu})"
+                        ));
+                    }
+                    IcmpPacket::DestUnreachable => {
+                        lines.push(format!("From {responder}: Destination Unreachable"));
+                    }
+                    IcmpPacket::TimeExceeded => {
+                        lines.push(format!("From {responder}: Time exceeded: Hop limit"));
+                    }
+                    _ => lines.push("Request timed out.".into()),
+                }
+            } else {
+                lines.push("Request timed out.".into());
+            }
+        }
+
+        let loss = if count == 0 {
+            0
+        } else {
+            ((count - received) * 100) / count
+        };
+        lines.push(format!("Ping statistics for {dst_ip}:"));
+        lines.push(format!(
+            "    Packets: Sent = {count}, Received = {received}, Lost = {} ({loss}% loss)",
+            count - received
+        ));
+        PingResultV6 {
+            target: dst_ip,
+            sent: count,
+            received,
+            lines,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -826,108 +1024,15 @@ impl SimEngine {
         source_ip: Option<Ipv6Addr>,
         data_bytes: Option<u16>,
     ) -> PingResultV6 {
-        if let Some(sip) = source_ip {
-            let owns = topo
-                .devices
-                .get(&src_dev)
-                .is_some_and(|d| d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip));
-            if !owns {
-                return PingResultV6 {
-                    target: dst_ip,
-                    sent: 0,
-                    received: 0,
-                    lines: vec![format!("PING: bind: Can't assign requested address ({sip})")],
-                };
-            }
-        }
-        let pkt_src = source_ip.unwrap_or(Ipv6Addr::UNSPECIFIED);
-        let payload_size = data_bytes.unwrap_or(32);
-        let reply_bytes = data_bytes.map(|s| s.saturating_add(8)).unwrap_or(64);
-
-        if self.mode == SimMode::Simulation {
-            let pkt = Ipv6Packet::new(
-                pkt_src,
-                dst_ip,
-                hop_limit.max(1),
-                58,
-                L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x1600, seq: 0 }),
-            );
-            let lines = match self.originate_ipv6_packet_in_vrf_with_size(
-                topo, src_dev, vrf, pkt, data_bytes,
-            ) {
-                Ok(()) => vec![
-                    format!("Pinging {dst_ip} with {payload_size} bytes of data:"),
-                    format!(
-                        "[Simulation Mode] Queued IPv6 Echo Request to {dst_ip} ({} event(s) pending).",
-                        self.queue.len()
-                    ),
-                    "Click 'Step Hop' or 'Play' in Packet Inspector to trace hop-by-hop.".into(),
-                ],
-                Err(err) => vec![format!("PING: transmit failed: {err}")],
-            };
-            return PingResultV6 {
-                target: dst_ip,
-                sent: 1,
-                received: 0,
-                lines,
-            };
-        }
-
-        let mut lines = vec![format!("Pinging {dst_ip} with {payload_size} bytes of data:")];
-        let mut received = 0u16;
-
-        for seq in 0..count {
-            self.captured_icmpv6_replies.clear();
-            let icmp_id = 0x1600;
-            let pkt = Ipv6Packet::new(
-                pkt_src,
-                dst_ip,
-                hop_limit.max(1),
-                58,
-                L3Payload::Icmp(IcmpPacket::EchoRequest { id: icmp_id, seq }),
-            );
-            if let Err(err) =
-                self.originate_ipv6_packet_in_vrf_with_size(topo, src_dev, vrf, pkt, data_bytes)
-            {
-                lines.push(format!("PING: transmit failed: {err}"));
-                continue;
-            }
-            self.drain_queue(topo, 256);
-
-            let got_reply = self
-                .captured_icmpv6_replies
-                .iter()
-                .find(|(d, _, _, p)| {
-                    *d == src_dev
-                        && matches!(p, IcmpPacket::EchoReply { id, seq: s } if *id == icmp_id && *s == seq)
-                })
-                .map(|(_, _, hlim, _)| *hlim);
-            if let Some(reply_hlim) = got_reply {
-                received += 1;
-                lines.push(format!(
-                    "{reply_bytes} bytes from {dst_ip}: icmp_seq={seq} hlim={reply_hlim} time=1.2 ms"
-                ));
-            } else {
-                lines.push("Request timed out.".into());
-            }
-        }
-
-        let loss = if count == 0 {
-            0
-        } else {
-            ((count - received) * 100) / count
+        let opts = PingOptionsV6 {
+            count: u32::from(count),
+            ttl: Some(hop_limit),
+            source_ip,
+            routing_instance: vrf.map(str::to_string),
+            payload_size: data_bytes,
+            ..PingOptionsV6::default()
         };
-        lines.push(format!("Ping statistics for {dst_ip}:"));
-        lines.push(format!(
-            "    Packets: Sent = {count}, Received = {received}, Lost = {} ({loss}% loss)",
-            count - received
-        ));
-        PingResultV6 {
-            target: dst_ip,
-            sent: count,
-            received,
-            lines,
-        }
+        self.run_ping_v6_with_options(topo, src_dev, dst_ip, &opts)
     }
 
     pub fn run_traceroute_v6(
@@ -937,7 +1042,9 @@ impl SimEngine {
         dst_ip: Ipv6Addr,
         max_hops: u8,
     ) -> TracerouteResultV6 {
-        self.run_traceroute_v6_with_source(topo, src_dev, dst_ip, max_hops, None)
+        self.run_traceroute_v6_with_options(
+            topo, src_dev, dst_ip, max_hops, None, None, None, None, false,
+        )
     }
 
     pub fn run_traceroute_v6_with_source(
@@ -948,7 +1055,43 @@ impl SimEngine {
         max_hops: u8,
         source_ip: Option<Ipv6Addr>,
     ) -> TracerouteResultV6 {
+        self.run_traceroute_v6_with_options(
+            topo, src_dev, dst_ip, max_hops, source_ip, None, None, None, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_traceroute_v6_with_options(
+        &mut self,
+        topo: &mut Topology,
+        src_dev: DeviceId,
+        dst_ip: Ipv6Addr,
+        max_hops: u8,
+        source_ip: Option<Ipv6Addr>,
+        routing_instance: Option<&str>,
+        tos: Option<u8>,
+        egress_interface: Option<&str>,
+        bypass_routing: bool,
+    ) -> TracerouteResultV6 {
+        let vrf = match routing_instance {
+            Some("master" | "default" | "inet6.0") => None,
+            other => other,
+        };
+        if let Some(sip) = source_ip {
+            let owns = topo
+                .devices
+                .get(&src_dev)
+                .is_some_and(|d| d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip));
+            if !owns {
+                return TracerouteResultV6 {
+                    target: dst_ip,
+                    hops: Vec::new(),
+                    reached: false,
+                };
+            }
+        }
         let pkt_src = source_ip.unwrap_or(Ipv6Addr::UNSPECIFIED);
+        let dscp = tos.map(|t| t >> 2).unwrap_or(0);
         if self.mode == SimMode::Simulation {
             let pkt = Ipv6Packet::new(
                 pkt_src,
@@ -957,7 +1100,17 @@ impl SimEngine {
                 58,
                 L3Payload::Icmp(IcmpPacket::EchoRequest { id: 0x2600, seq: 1 }),
             );
-            let _ = self.originate_ipv6_packet(topo, src_dev, pkt);
+            let _ = self.originate_ipv6_packet_with_opts(
+                topo,
+                src_dev,
+                vrf,
+                pkt,
+                None,
+                false,
+                dscp,
+                egress_interface,
+                bypass_routing,
+            );
             return TracerouteResultV6 {
                 target: dst_ip,
                 hops: Vec::new(),
@@ -980,7 +1133,20 @@ impl SimEngine {
                     seq: ttl as u16,
                 }),
             );
-            if self.originate_ipv6_packet(topo, src_dev, pkt).is_err() {
+            if self
+                .originate_ipv6_packet_with_opts(
+                    topo,
+                    src_dev,
+                    vrf,
+                    pkt,
+                    None,
+                    false,
+                    dscp,
+                    egress_interface,
+                    bypass_routing,
+                )
+                .is_err()
+            {
                 hops.push(TracerouteHopV6 {
                     ttl,
                     responder: None,
@@ -1004,7 +1170,10 @@ impl SimEngine {
                     reached = true;
                     break;
                 }
-                if matches!(icmp, IcmpPacket::DestUnreachable) {
+                if matches!(
+                    icmp,
+                    IcmpPacket::DestUnreachable | IcmpPacket::PacketTooBig { .. }
+                ) {
                     break;
                 }
             } else {
@@ -1691,6 +1860,88 @@ impl SimEngine {
         }
         Err(format!(
             "Connection timed out to {dst_ip}:{dst_port} ({})",
+            proto.label()
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_service_v6_with_options(
+        &mut self,
+        topo: &mut Topology,
+        src_dev: DeviceId,
+        dst_ip: Ipv6Addr,
+        proto: ServiceProto,
+        dst_port: u16,
+        detail: &str,
+        source_ip: Option<Ipv6Addr>,
+        routing_instance: Option<&str>,
+    ) -> Result<(DeviceId, String), String> {
+        let vrf = match routing_instance {
+            Some("master" | "default" | "inet6.0") => None,
+            other => other,
+        };
+        if let Some(ri) = vrf {
+            let has_vrf = topo.devices.get(&src_dev).is_some_and(|d| {
+                d.routing_instances.contains_key(ri)
+                    || d.interfaces
+                        .values()
+                        .any(|i| i.routing_instance.as_deref() == Some(ri))
+            });
+            if !has_vrf {
+                return Err(format!("routing-instance '{ri}' not found"));
+            }
+        }
+        if let Some(sip) = source_ip {
+            let owns = topo
+                .devices
+                .get(&src_dev)
+                .is_some_and(|d| d.l3_ipv6s_in_vrf(vrf).iter().any(|(_, c)| c.addr == sip));
+            if !owns {
+                return Err(format!("bind: Can't assign requested address ({sip})"));
+            }
+        }
+
+        self.captured_service_replies.clear();
+
+        let next_hdr = if proto.is_udp() { 17 } else { 6 };
+        let pkt = Ipv6Packet::new(
+            source_ip.unwrap_or(Ipv6Addr::UNSPECIFIED),
+            dst_ip,
+            64,
+            next_hdr,
+            L3Payload::ServiceProbe {
+                proto,
+                src_port: 51000,
+                dst_port,
+                is_reply: false,
+                detail: detail.to_string(),
+                ok: false,
+            },
+        );
+        self.originate_ipv6_packet_with_opts(
+            topo, src_dev, vrf, pkt, None, false, 0, None, false,
+        )?;
+        if self.mode == SimMode::Simulation {
+            return Err(format!(
+                "[Simulation Mode] Queued IPv6 {} probe to [{dst_ip}]:{dst_port} — click 'Step Hop' or 'Play' in Packet Inspector to trace, or switch back to Realtime mode.",
+                proto.label()
+            ));
+        }
+        self.drain_queue(topo, 256);
+
+        if let Some((_, responder_id, _, ok, msg)) = self
+            .captured_service_replies
+            .iter()
+            .find(|(d, _, p, _, _)| *d == src_dev && *p == proto)
+            .cloned()
+        {
+            if ok {
+                return Ok((responder_id, msg));
+            }
+            return Err(msg);
+        }
+        Err(format!(
+            "Connection timed out to [{dst_ip}]:{dst_port} ({})",
             proto.label()
         ))
     }
@@ -2583,7 +2834,7 @@ impl SimEngine {
                     egress_if: phys_if.clone(),
                     egress_vlan: route.egress_vlan,
                     mpls_labels,
-                    ip_packet: pkt,
+                    payload: L2Payload::Ipv4(pkt),
                     meta,
                 });
 
@@ -3582,7 +3833,11 @@ impl SimEngine {
             if let L2Payload::Ipv4(ip) = &frame.payload {
                 if !matches!(
                     ip.payload,
-                    L3Payload::Icmp(IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded)
+                    L3Payload::Icmp(
+                        IcmpPacket::DestUnreachable
+                            | IcmpPacket::TimeExceeded
+                            | IcmpPacket::PacketTooBig { .. }
+                    )
                 ) {
                     let ingress_vrf = dev
                         .interfaces
@@ -3630,6 +3885,68 @@ impl SimEngine {
                                 unreach,
                                 err_meta,
                                 compute_flow_hash(ip),
+                                decisions,
+                                outputs,
+                            );
+                        }
+                    }
+                }
+            } else if let L2Payload::Ipv6(ip6) = &frame.payload {
+                if !matches!(
+                    ip6.payload,
+                    L3Payload::Icmp(
+                        IcmpPacket::DestUnreachable
+                            | IcmpPacket::TimeExceeded
+                            | IcmpPacket::PacketTooBig { .. }
+                    )
+                ) {
+                    let ingress_vrf = dev
+                        .interfaces
+                        .get(&effective_if)
+                        .and_then(|i| i.routing_instance.as_deref());
+                    let eff_mtu = dev
+                        .interfaces
+                        .get(&effective_if)
+                        .and_then(|i| i.mtu)
+                        .or_else(|| dev.interfaces.get(base_in_if).and_then(|i| i.mtu))
+                        .unwrap_or(1500);
+                    let src_ip = dev
+                        .interfaces
+                        .get(&effective_if)
+                        .and_then(|i| {
+                            i.ipv6
+                                .iter()
+                                .find(|c| !c.addr.is_unicast_link_local())
+                                .or_else(|| i.ipv6.first())
+                        })
+                        .map(|c| c.addr)
+                        .or_else(|| dev.l3_ipv6s_in_vrf(ingress_vrf).first().map(|(_, c)| c.addr))
+                        .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                    if src_ip != Ipv6Addr::UNSPECIFIED {
+                        let ptb = Ipv6Packet::new(
+                            src_ip,
+                            ip6.src_ip,
+                            64,
+                            58,
+                            L3Payload::Icmp(IcmpPacket::PacketTooBig {
+                                mtu: u32::from(eff_mtu),
+                            }),
+                        );
+                        if self
+                            .evaluate_lo0_output_filter_v6(topo, dev.id, &ptb, None)
+                            .is_none()
+                        {
+                            self.forward_ipv6_from_device_in_vrf_meta_flags(
+                                topo,
+                                dev,
+                                ingress_vrf,
+                                ptb,
+                                None,
+                                Some(embedded_flow_v6(ip6)),
+                                None,
+                                false,
+                                0,
+                                Some(0),
                                 decisions,
                                 outputs,
                             );
@@ -3685,13 +4002,178 @@ impl SimEngine {
             return;
         }
         let top = stack.remove(0);
+        let no_prop = mpls_no_propagate_ttl(dev);
+
+        // RFC 3032 / RFC 4798 (6PE): Label 2 is IPv6 Explicit Null.
+        // Pop Label 2 and deliver/forward the inner IPv6 packet in global `inet6.0`
+        // without requiring an explicit entry in `dev.mpls_lfib`.
+        if top.label == 2 {
+            if let L2Payload::Ipv6(pkt) = &frame.payload {
+                // Check local global IPv6 delivery BEFORE `top.ttl <= 1`
+                let local_v6_if = dev
+                    .l3_ipv6s_in_vrf(None)
+                    .into_iter()
+                    .find(|(_, cidr)| cidr.addr == pkt.dst_ip)
+                    .map(|(ifn, _)| ifn);
+                if let Some(v6_if) = local_v6_if {
+                    decisions.push(format!(
+                        "MPLS Pop IPv6 Explicit Null (Label=2) -> local inet6.0 interface {v6_if} (MPLS TTL={})",
+                        top.ttl
+                    ));
+                    let mut inner_pkt = pkt.clone();
+                    if !no_prop {
+                        inner_pkt.hop_limit = inner_pkt.hop_limit.min(top.ttl);
+                    }
+                    let local_mac = dev
+                        .interfaces
+                        .get(&v6_if)
+                        .map(|i| i.mac)
+                        .unwrap_or(MacAddr::ZERO);
+                    let mut unwrapped = EthernetFrame::new(
+                        frame.id,
+                        frame.src_mac,
+                        local_mac,
+                        None,
+                        ETHERTYPE_IPV6,
+                        L2Payload::Ipv6(inner_pkt),
+                    );
+                    unwrapped.l3_data_bytes = frame.l3_data_bytes;
+                    unwrapped.icmp_embedded_v4 = frame.icmp_embedded_v4;
+                    unwrapped.icmp_embedded_v6 = frame.icmp_embedded_v6;
+                    unwrapped.tcp_flags = frame.tcp_flags;
+                    unwrapped.esp = frame.esp.clone();
+                    unwrapped.inner_esp_payload = frame.inner_esp_payload.clone();
+                    unwrapped.inner_esp_meta = frame.inner_esp_meta.clone();
+                    unwrapped.df = frame.df;
+                    unwrapped.dscp = frame.dscp;
+                    unwrapped.icmp_code = frame.icmp_code;
+                    self.handle_l3_payload(
+                        topo,
+                        dev,
+                        &v6_if,
+                        None,
+                        local_mac,
+                        &unwrapped,
+                        decisions,
+                        outputs,
+                        dropped_reason,
+                    );
+                    return;
+                }
+                if top.ttl <= 1 {
+                    let msg = format!(
+                        "MPLS IPv6 Explicit Null TTL expired at {} (label 2) -> dropped",
+                        dev.name
+                    );
+                    decisions.push(msg.clone());
+                    *dropped_reason = Some(msg);
+                    let v6s = dev.l3_ipv6s_in_vrf(None);
+                    let src_ip = v6s
+                        .iter()
+                        .find(|(_, c)| !c.addr.is_unicast_link_local())
+                        .or_else(|| v6s.first())
+                        .map(|(_, c)| c.addr)
+                        .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                    if src_ip != Ipv6Addr::UNSPECIFIED {
+                        let te = Ipv6Packet::new(
+                            src_ip,
+                            pkt.src_ip,
+                            64,
+                            58,
+                            L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                        );
+                        if self
+                            .evaluate_lo0_output_filter_v6(topo, dev.id, &te, None)
+                            .is_none()
+                        {
+                            self.forward_ipv6_from_device_in_vrf_meta(
+                                topo,
+                                dev,
+                                None,
+                                te,
+                                None,
+                                Some(embedded_flow_v6(pkt)),
+                                decisions,
+                                outputs,
+                            );
+                        }
+                    }
+                    return;
+                }
+                let mut inner_pkt = pkt.clone();
+                if !no_prop {
+                    inner_pkt.hop_limit = inner_pkt.hop_limit.min(top.ttl);
+                }
+                if inner_pkt.hop_limit <= 1 {
+                    let msg = format!(
+                        "IPv6 Hop Limit expired after MPLS Explicit Null (Label=2) at {} -> sending ICMPv6 Time Exceeded",
+                        dev.name
+                    );
+                    decisions.push(msg);
+                    let v6s = dev.l3_ipv6s_in_vrf(None);
+                    let src_ip = v6s
+                        .iter()
+                        .find(|(_, c)| !c.addr.is_unicast_link_local())
+                        .or_else(|| v6s.first())
+                        .map(|(_, c)| c.addr)
+                        .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                    if src_ip != Ipv6Addr::UNSPECIFIED {
+                        let te = Ipv6Packet::new(
+                            src_ip,
+                            inner_pkt.src_ip,
+                            64,
+                            58,
+                            L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                        );
+                        if self
+                            .evaluate_lo0_output_filter_v6(topo, dev.id, &te, None)
+                            .is_none()
+                        {
+                            self.forward_ipv6_from_device_in_vrf_meta(
+                                topo,
+                                dev,
+                                None,
+                                te,
+                                None,
+                                Some(embedded_flow_v6(&inner_pkt)),
+                                decisions,
+                                outputs,
+                            );
+                        }
+                    }
+                    return;
+                }
+                inner_pkt.hop_limit -= 1;
+                decisions.push(format!(
+                    "MPLS Pop IPv6 Explicit Null (Label=2) -> inet6.0 IPv6 lookup (MPLS TTL={}, HopLimit={})",
+                    top.ttl, inner_pkt.hop_limit
+                ));
+                if !self.forward_ipv6_from_device_in_vrf_meta_flags(
+                    topo,
+                    dev,
+                    None,
+                    inner_pkt,
+                    frame.l3_data_bytes,
+                    frame.icmp_embedded_v6,
+                    frame.tcp_flags,
+                    frame.df,
+                    frame.dscp,
+                    frame.icmp_code,
+                    decisions,
+                    outputs,
+                ) {
+                    *dropped_reason = Some(format!("No IPv6 route in inet6.0 to {}", pkt.dst_ip));
+                }
+                return;
+            }
+        }
+
         let Some(lfib) = dev.mpls_lfib.get(&top.label) else {
             let msg = format!("MPLS label {} not in LFIB -> dropped", top.label);
             decisions.push(msg.clone());
             *dropped_reason = Some(msg);
             return;
         };
-        let no_prop = mpls_no_propagate_ttl(dev);
         match &lfib.action {
             MplsAction::Swap {
                 out_label,
@@ -3737,6 +4219,43 @@ impl SimEngine {
                                 );
                             }
                         }
+                    } else if let L2Payload::Ipv6(pkt) = &frame.payload {
+                        let src_ip = dev
+                            .interfaces
+                            .get(effective_if)
+                            .and_then(|i| {
+                                i.ipv6
+                                    .iter()
+                                    .find(|c| !c.addr.is_unicast_link_local())
+                                    .or_else(|| i.ipv6.first())
+                            })
+                            .map(|c| c.addr)
+                            .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                        if src_ip != Ipv6Addr::UNSPECIFIED {
+                            let te_pkt = Ipv6Packet::new(
+                                src_ip,
+                                pkt.src_ip,
+                                64,
+                                58,
+                                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v6(topo, dev.id, &te_pkt, None)
+                                .is_none()
+                            {
+                                self.forward_ipv6_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    None,
+                                    te_pkt,
+                                    None,
+                                    Some(embedded_flow_v6(pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
                     }
                     return;
                 }
@@ -3768,12 +4287,79 @@ impl SimEngine {
                         decisions,
                         outputs,
                     );
+                } else if let L2Payload::Ipv6(pkt) = &frame.payload {
+                    self.forward_mpls_frame_v6(
+                        topo,
+                        dev,
+                        egress_if,
+                        *next_hop_ip,
+                        out_stack,
+                        pkt.clone(),
+                        FrameMetaV4::from_frame(frame),
+                        decisions,
+                        outputs,
+                    );
                 }
             }
             MplsAction::Pop {
                 next_hop_ip,
                 egress_if,
             } => {
+                // Check local global IPv6 delivery BEFORE `top.ttl <= 1` when popping the last label
+                if stack.is_empty() {
+                    if let L2Payload::Ipv6(pkt) = &frame.payload {
+                        let local_v6_if = dev
+                            .l3_ipv6s_in_vrf(None)
+                            .into_iter()
+                            .find(|(_, cidr)| cidr.addr == pkt.dst_ip)
+                            .map(|(ifn, _)| ifn);
+                        if let Some(v6_if) = local_v6_if {
+                            decisions.push(format!(
+                                "MPLS Pop label {} -> local inet6.0 interface {v6_if} (MPLS TTL={})",
+                                top.label, top.ttl
+                            ));
+                            let mut inner_pkt = pkt.clone();
+                            if !no_prop {
+                                inner_pkt.hop_limit = inner_pkt.hop_limit.min(top.ttl);
+                            }
+                            let local_mac = dev
+                                .interfaces
+                                .get(&v6_if)
+                                .map(|i| i.mac)
+                                .unwrap_or(MacAddr::ZERO);
+                            let mut unwrapped = EthernetFrame::new(
+                                frame.id,
+                                frame.src_mac,
+                                local_mac,
+                                None,
+                                ETHERTYPE_IPV6,
+                                L2Payload::Ipv6(inner_pkt),
+                            );
+                            unwrapped.l3_data_bytes = frame.l3_data_bytes;
+                            unwrapped.icmp_embedded_v4 = frame.icmp_embedded_v4;
+                            unwrapped.icmp_embedded_v6 = frame.icmp_embedded_v6;
+                            unwrapped.tcp_flags = frame.tcp_flags;
+                            unwrapped.esp = frame.esp.clone();
+                            unwrapped.inner_esp_payload = frame.inner_esp_payload.clone();
+                            unwrapped.inner_esp_meta = frame.inner_esp_meta.clone();
+                            unwrapped.df = frame.df;
+                            unwrapped.dscp = frame.dscp;
+                            unwrapped.icmp_code = frame.icmp_code;
+                            self.handle_l3_payload(
+                                topo,
+                                dev,
+                                &v6_if,
+                                None,
+                                local_mac,
+                                &unwrapped,
+                                decisions,
+                                outputs,
+                                dropped_reason,
+                            );
+                            return;
+                        }
+                    }
+                }
                 if top.ttl <= 1 {
                     let msg = format!(
                         "MPLS TTL expired at {} (Pop label {}) -> dropped",
@@ -3813,6 +4399,43 @@ impl SimEngine {
                                 );
                             }
                         }
+                    } else if let L2Payload::Ipv6(pkt) = &frame.payload {
+                        let src_ip = dev
+                            .interfaces
+                            .get(effective_if)
+                            .and_then(|i| {
+                                i.ipv6
+                                    .iter()
+                                    .find(|c| !c.addr.is_unicast_link_local())
+                                    .or_else(|| i.ipv6.first())
+                            })
+                            .map(|c| c.addr)
+                            .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                        if src_ip != Ipv6Addr::UNSPECIFIED {
+                            let te_pkt = Ipv6Packet::new(
+                                src_ip,
+                                pkt.src_ip,
+                                64,
+                                58,
+                                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v6(topo, dev.id, &te_pkt, None)
+                                .is_none()
+                            {
+                                self.forward_ipv6_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    None,
+                                    te_pkt,
+                                    None,
+                                    Some(embedded_flow_v6(pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
                     }
                     return;
                 }
@@ -3834,6 +4457,23 @@ impl SimEngine {
                         out_pkt.ttl = out_pkt.ttl.min(out_ttl);
                     }
                     self.forward_mpls_frame(
+                        topo,
+                        dev,
+                        egress_if,
+                        *next_hop_ip,
+                        stack,
+                        out_pkt,
+                        FrameMetaV4::from_frame(frame),
+                        decisions,
+                        outputs,
+                    );
+                } else if let L2Payload::Ipv6(pkt) = &frame.payload {
+                    let mut out_pkt = pkt.clone();
+                    if stack.is_empty() && !no_prop {
+                        // RFC 3443: never inflate inner IPv6 Hop Limit when `no-propagate-ttl` pushed 255
+                        out_pkt.hop_limit = out_pkt.hop_limit.min(out_ttl);
+                    }
+                    self.forward_mpls_frame_v6(
                         topo,
                         dev,
                         egress_if,
@@ -3912,6 +4552,57 @@ impl SimEngine {
                         );
                         return;
                     }
+                } else if let L2Payload::Ipv6(pkt) = &frame.payload {
+                    let local_vrf_if = dev
+                        .l3_ipv6s_in_vrf(Some(vrf_name.as_str()))
+                        .into_iter()
+                        .find(|(_, cidr)| cidr.addr == pkt.dst_ip)
+                        .map(|(ifn, _)| ifn);
+                    if let Some(vrf_if) = local_vrf_if {
+                        decisions.push(format!(
+                            "MPLS PopVrf VPN label {} -> local VRF '{vrf_name}' IPv6 interface {vrf_if} (MPLS TTL={})",
+                            top.label, top.ttl
+                        ));
+                        let mut inner_pkt = pkt.clone();
+                        if !no_prop {
+                            inner_pkt.hop_limit = inner_pkt.hop_limit.min(top.ttl);
+                        }
+                        let local_mac = dev
+                            .interfaces
+                            .get(&vrf_if)
+                            .map(|i| i.mac)
+                            .unwrap_or(MacAddr::ZERO);
+                        let mut unwrapped = EthernetFrame::new(
+                            frame.id,
+                            frame.src_mac,
+                            local_mac,
+                            None,
+                            ETHERTYPE_IPV6,
+                            L2Payload::Ipv6(inner_pkt),
+                        );
+                        unwrapped.l3_data_bytes = frame.l3_data_bytes;
+                        unwrapped.icmp_embedded_v4 = frame.icmp_embedded_v4;
+                        unwrapped.icmp_embedded_v6 = frame.icmp_embedded_v6;
+                        unwrapped.tcp_flags = frame.tcp_flags;
+                        unwrapped.esp = frame.esp.clone();
+                        unwrapped.inner_esp_payload = frame.inner_esp_payload.clone();
+                        unwrapped.inner_esp_meta = frame.inner_esp_meta.clone();
+                        unwrapped.df = frame.df;
+                        unwrapped.dscp = frame.dscp;
+                        unwrapped.icmp_code = frame.icmp_code;
+                        self.handle_l3_payload(
+                            topo,
+                            dev,
+                            &vrf_if,
+                            None,
+                            local_mac,
+                            &unwrapped,
+                            decisions,
+                            outputs,
+                            dropped_reason,
+                        );
+                        return;
+                    }
                 }
                 if top.ttl <= 1 {
                     let msg = format!(
@@ -3951,14 +4642,47 @@ impl SimEngine {
                                 );
                             }
                         }
+                    } else if let L2Payload::Ipv6(pkt) = &frame.payload {
+                        let v6s = dev.l3_ipv6s_in_vrf(Some(vrf_name.as_str()));
+                        let src_ip = v6s
+                            .iter()
+                            .find(|(_, c)| !c.addr.is_unicast_link_local())
+                            .or_else(|| v6s.first())
+                            .map(|(_, c)| c.addr)
+                            .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                        if src_ip != Ipv6Addr::UNSPECIFIED {
+                            let te_pkt = Ipv6Packet::new(
+                                src_ip,
+                                pkt.src_ip,
+                                64,
+                                58,
+                                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v6(topo, dev.id, &te_pkt, None)
+                                .is_none()
+                            {
+                                self.forward_ipv6_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    Some(vrf_name.as_str()),
+                                    te_pkt,
+                                    None,
+                                    Some(embedded_flow_v6(pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
                     }
                     return;
                 }
-                decisions.push(format!(
-                    "MPLS Pop VPN label {} -> VRF '{vrf_name}' IPv4 lookup (MPLS TTL={})",
-                    top.label, top.ttl
-                ));
                 if let L2Payload::Ipv4(pkt) = &frame.payload {
+                    decisions.push(format!(
+                        "MPLS Pop VPN label {} -> VRF '{vrf_name}' IPv4 lookup (MPLS TTL={})",
+                        top.label, top.ttl
+                    ));
                     let mut inner_pkt = pkt.clone();
                     if !no_prop {
                         // RFC 3443: use min(inner_ip_ttl, mpls_ttl) so `no-propagate-ttl` never inflates IP TTL
@@ -4014,6 +4738,75 @@ impl SimEngine {
                         outputs,
                     ) {
                         *dropped_reason = Some(err);
+                    }
+                } else if let L2Payload::Ipv6(pkt) = &frame.payload {
+                    decisions.push(format!(
+                        "MPLS PopVrf VPN label {} -> VRF '{vrf_name}' IPv6 lookup (MPLS TTL={})",
+                        top.label, top.ttl
+                    ));
+                    let mut inner_pkt = pkt.clone();
+                    if !no_prop {
+                        inner_pkt.hop_limit = inner_pkt.hop_limit.min(top.ttl);
+                    }
+                    if inner_pkt.hop_limit <= 1 {
+                        let msg = format!(
+                            "IPv6 Hop Limit expired after MPLS PopVrf at {} -> sending ICMPv6 Time Exceeded",
+                            dev.name
+                        );
+                        decisions.push(msg);
+                        let v6s = dev.l3_ipv6s_in_vrf(Some(vrf_name.as_str()));
+                        let src_ip = v6s
+                            .iter()
+                            .find(|(_, c)| !c.addr.is_unicast_link_local())
+                            .or_else(|| v6s.first())
+                            .map(|(_, c)| c.addr)
+                            .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                        if src_ip != Ipv6Addr::UNSPECIFIED {
+                            let te_pkt = Ipv6Packet::new(
+                                src_ip,
+                                inner_pkt.src_ip,
+                                64,
+                                58,
+                                L3Payload::Icmp(IcmpPacket::TimeExceeded),
+                            );
+                            if self
+                                .evaluate_lo0_output_filter_v6(topo, dev.id, &te_pkt, None)
+                                .is_none()
+                            {
+                                self.forward_ipv6_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    Some(vrf_name.as_str()),
+                                    te_pkt,
+                                    None,
+                                    Some(embedded_flow_v6(&inner_pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    inner_pkt.hop_limit -= 1;
+                    if !self.forward_ipv6_from_device_in_vrf_meta_flags(
+                        topo,
+                        dev,
+                        Some(vrf_name.as_str()),
+                        inner_pkt,
+                        frame.l3_data_bytes,
+                        frame.icmp_embedded_v6,
+                        frame.tcp_flags,
+                        frame.df,
+                        frame.dscp,
+                        frame.icmp_code,
+                        decisions,
+                        outputs,
+                    ) {
+                        *dropped_reason = Some(format!(
+                            "No IPv6 route in VRF '{vrf_name}' to {}",
+                            pkt.dst_ip
+                        ));
                     }
                 }
             }
@@ -4168,10 +4961,12 @@ impl SimEngine {
                         }
                         for p in pending {
                             let fid = self.alloc_frame_id();
-                            let ethertype = if p.mpls_labels.is_empty() {
-                                ETHERTYPE_IPV4
-                            } else {
+                            let ethertype = if !p.mpls_labels.is_empty() {
                                 ETHERTYPE_MPLS
+                            } else if matches!(p.payload, L2Payload::Ipv6(_)) {
+                                ETHERTYPE_IPV6
+                            } else {
+                                ETHERTYPE_IPV4
                             };
                             let mut base = EthernetFrame::new(
                                 fid,
@@ -4179,7 +4974,7 @@ impl SimEngine {
                                 arp.sender_mac,
                                 None,
                                 ethertype,
-                                L2Payload::Ipv4(p.ip_packet),
+                                p.payload,
                             );
                             base.mpls_labels = p.mpls_labels;
                             p.meta.apply_to(&mut base);
@@ -6725,6 +7520,7 @@ impl SimEngine {
                     frame.l3_data_bytes,
                     frame.icmp_embedded_v6,
                     frame.tcp_flags,
+                    frame.df,
                     frame.dscp,
                     frame.icmp_code,
                     filter_packet_mode_v6,
@@ -7191,7 +7987,7 @@ impl SimEngine {
                     egress_if: phys.clone(),
                     egress_vlan: route.egress_vlan,
                     mpls_labels,
-                    ip_packet: pkt,
+                    payload: L2Payload::Ipv4(pkt),
                     meta,
                 });
             let arp_fid = self.alloc_frame_id();
@@ -7883,7 +8679,7 @@ impl SimEngine {
                     egress_if: phys.clone(),
                     egress_vlan,
                     mpls_labels,
-                    ip_packet: pkt,
+                    payload: L2Payload::Ipv4(pkt),
                     meta,
                 });
             let arp_f = EthernetFrame::new(
@@ -7903,6 +8699,146 @@ impl SimEngine {
             outputs.push((phys, arp_f));
             decisions.push(format!(
                 "MPLS ARP miss for next-hop {next_hop_ip} on {egress_if} -> sending ARP Request"
+            ));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_mpls_frame_v6(
+        &mut self,
+        topo: &Topology,
+        dev: &Device,
+        egress_if: &str,
+        next_hop_ip: Ipv4Addr,
+        mpls_labels: Vec<MplsLabel>,
+        pkt: Ipv6Packet,
+        meta: FrameMetaV4,
+        decisions: &mut Vec<String>,
+        outputs: &mut Vec<(String, EthernetFrame)>,
+    ) {
+        if let Some((_, mtu_err)) = check_interface_mtu_v6_with_df(
+            dev,
+            egress_if,
+            meta.l3_data_bytes,
+            mpls_labels.len(),
+            meta.df,
+        ) {
+            decisions.push(mtu_err);
+            return;
+        }
+        let egress_iface_opt = dev.interfaces.get(egress_if);
+        let egress_vlan = egress_iface_opt.and_then(|i| iface_egress_vlan(dev, i));
+        let egress_vrf = egress_iface_opt.and_then(|i| i.routing_instance.as_deref());
+        let src_ip = egress_iface_opt
+            .and_then(|i| i.ipv4.first())
+            .map(|c| c.addr)
+            .or_else(|| {
+                dev.interfaces
+                    .get(physical_if_name(egress_if))
+                    .and_then(|i| i.ipv4.first())
+                    .map(|c| c.addr)
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let ethertype = if mpls_labels.is_empty() {
+            ETHERTYPE_IPV6
+        } else {
+            ETHERTYPE_MPLS
+        };
+
+        if is_svi_if(egress_if) {
+            let vid = egress_vlan.unwrap_or(1);
+            let svi_mac = egress_iface_opt.map(|i| i.mac).unwrap_or(MacAddr::ZERO);
+            if let Some(arp_mac) =
+                lookup_arp_for_egress(dev, egress_if, egress_vrf, next_hop_ip)
+            {
+                let mut base = EthernetFrame::new(
+                    self.alloc_frame_id(),
+                    svi_mac,
+                    arp_mac,
+                    None,
+                    ethertype,
+                    L2Payload::Ipv6(pkt),
+                );
+                base.mpls_labels = mpls_labels;
+                meta.apply_to(&mut base);
+                self.svi_switch_egress(topo, dev.id, vid, base, decisions, outputs);
+            } else {
+                let arp_base = EthernetFrame::new(
+                    self.alloc_frame_id(),
+                    svi_mac,
+                    MacAddr::BROADCAST,
+                    None,
+                    ETHERTYPE_ARP,
+                    L2Payload::Arp(ArpPacket {
+                        op: ArpOp::Request,
+                        sender_mac: svi_mac,
+                        sender_ip: src_ip,
+                        target_mac: MacAddr::ZERO,
+                        target_ip: next_hop_ip,
+                    }),
+                );
+                self.svi_switch_egress_with_pending_payload(
+                    topo,
+                    dev.id,
+                    egress_if,
+                    vid,
+                    arp_base,
+                    next_hop_ip,
+                    mpls_labels,
+                    L2Payload::Ipv6(pkt),
+                    meta,
+                    decisions,
+                    outputs,
+                );
+            }
+            return;
+        }
+
+        let phys = physical_if_name(egress_if).to_string();
+        let Some(iface) = dev.interfaces.get(&phys) else {
+            return;
+        };
+        let src_mac = iface.mac;
+        if let Some(arp_mac) = lookup_arp_for_egress(dev, egress_if, egress_vrf, next_hop_ip) {
+            let mut f = EthernetFrame::new(
+                self.alloc_frame_id(),
+                src_mac,
+                arp_mac,
+                egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+                ethertype,
+                L2Payload::Ipv6(pkt),
+            );
+            f.mpls_labels = mpls_labels;
+            meta.apply_to(&mut f);
+            outputs.push((phys, f));
+        } else {
+            self.pending_arp
+                .entry((dev.id, egress_if.to_string(), next_hop_ip))
+                .or_default()
+                .push(PendingIpPacket {
+                    egress_if: phys.clone(),
+                    egress_vlan,
+                    mpls_labels,
+                    payload: L2Payload::Ipv6(pkt),
+                    meta,
+                });
+            let arp_f = EthernetFrame::new(
+                self.alloc_frame_id(),
+                src_mac,
+                MacAddr::BROADCAST,
+                egress_vlan.map(|vid| Dot1QTag { vid, pcp: 0 }),
+                ETHERTYPE_ARP,
+                L2Payload::Arp(ArpPacket {
+                    op: ArpOp::Request,
+                    sender_mac: src_mac,
+                    sender_ip: src_ip,
+                    target_mac: MacAddr::ZERO,
+                    target_ip: next_hop_ip,
+                }),
+            );
+            outputs.push((phys, arp_f));
+            decisions.push(format!(
+                "MPLS IPv6 ARP miss for next-hop {next_hop_ip} on {egress_if} -> sending IPv4 ARP Request"
             ));
         }
     }
@@ -7984,6 +8920,36 @@ impl SimEngine {
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
     ) {
+        self.svi_switch_egress_with_pending_payload(
+            topo,
+            dev_id,
+            svi_name,
+            vid,
+            arp_base,
+            next_hop_ip,
+            mpls_labels,
+            L2Payload::Ipv4(pkt),
+            meta,
+            decisions,
+            outputs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn svi_switch_egress_with_pending_payload(
+        &mut self,
+        topo: &Topology,
+        dev_id: DeviceId,
+        svi_name: &str,
+        vid: u16,
+        arp_base: EthernetFrame,
+        next_hop_ip: Ipv4Addr,
+        mpls_labels: Vec<MplsLabel>,
+        payload: L2Payload,
+        meta: FrameMetaV4,
+        decisions: &mut Vec<String>,
+        outputs: &mut Vec<(String, EthernetFrame)>,
+    ) {
         let Some(dev) = topo.devices.get(&dev_id) else {
             return;
         };
@@ -8020,7 +8986,7 @@ impl SimEngine {
                     egress_if: svi_name.to_string(),
                     egress_vlan: Some(vid),
                     mpls_labels,
-                    ip_packet: pkt,
+                    payload,
                     meta,
                 });
             decisions.push(format!("Queued packet awaiting ARP for {next_hop_ip}"));
@@ -8040,6 +9006,9 @@ impl SimEngine {
         data_bytes: Option<u16>,
         icmp_embedded: Option<EmbeddedFlowV6>,
         tcp_flags: Option<TcpFlags>,
+        df: bool,
+        dscp: u8,
+        icmp_code: Option<u8>,
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
     ) {
@@ -8082,8 +9051,9 @@ impl SimEngine {
                     l3_data_bytes: data_bytes,
                     icmp_embedded,
                     tcp_flags,
-                    dscp: 0,
-                    icmp_code: None,
+                    df,
+                    dscp,
+                    icmp_code,
                 });
             decisions.push(format!("Queued IPv6 packet awaiting NDP NA for {next_hop_ip}"));
         }
@@ -8760,7 +9730,12 @@ fn format_routing_table_inner(
 
     let tname = match table {
         Some(t) => t,
-        None if v6_cidr_filter.is_some() || v6_ip_filter.is_some() => "inet6.0",
+        None if v6_cidr_filter.is_some()
+            || v6_ip_filter.is_some()
+            || protocol_filter.is_some_and(|pf| pf.eq_ignore_ascii_case("ospf3")) =>
+        {
+            "inet6.0"
+        }
         None => "inet.0",
     };
 
@@ -8923,16 +9898,38 @@ fn format_routing_table_inner(
                         .is_some_and(|i| i.is_up() && i.routing_instance.as_deref() == eff_vrf);
                     (ok, vec![format!("> via {}", dr.egress_if)])
                 } else {
+                    let is_mpls_route = !dr.mpls_push_labels.is_empty();
+                    let mapped_v4 = dr.next_hop_ip.to_ipv4_mapped();
                     let ok = dev.interfaces.values().any(|i| {
                         i.is_up()
-                            && i.routing_instance.as_deref() == eff_vrf
-                            && (i.name == dr.egress_if
-                                || i.ipv6.iter().any(|c| c.contains(dr.next_hop_ip)))
+                            && (i.routing_instance.as_deref() == eff_vrf || is_mpls_route)
+                            && (iface_unit0_alias_matches(&i.name, &dr.egress_if)
+                                || i.ipv6.iter().any(|c| c.contains(dr.next_hop_ip))
+                                || mapped_v4.is_some_and(|v4| i.ipv4.iter().any(|c| c.contains(v4))))
                     });
-                    let mut hls = vec![format!("> to {} via {}", dr.next_hop_ip, dr.egress_if)];
+                    let as_note = if dr.as_path.is_empty() {
+                        String::new()
+                    } else {
+                        let asns: Vec<String> = dr.as_path.iter().map(|a| a.to_string()).collect();
+                        format!(", AS path: {} I", asns.join(" "))
+                    };
+                    let push_note = if dr.mpls_push_labels.is_empty() {
+                        String::new()
+                    } else {
+                        let ls: Vec<String> =
+                            dr.mpls_push_labels.iter().map(|l| l.to_string()).collect();
+                        format!(", Push {}", ls.join(" "))
+                    };
+                    let mut hls = vec![format!(
+                        "> to {} via {}{push_note}{as_note}",
+                        dr.next_hop_ip, dr.egress_if
+                    )];
                     for (enh, eif) in &dr.ecmp_next_hops {
                         let mark = if dev.ecmp_load_balance { ">" } else { " " };
-                        hls.push(format!("{mark} to {enh} via {eif}"));
+                        let line = format!("{mark} to {enh} via {eif}{push_note}{as_note}");
+                        if !hls.contains(&line) {
+                            hls.push(line);
+                        }
                     }
                     (ok, hls)
                 }
@@ -9018,6 +10015,13 @@ fn format_routing_table_inner(
                 if protocol_filter.is_none_or(|pf| {
                     if pf.eq_ignore_ascii_case("generate") {
                         c.dyn_proto == Some(RoutingProtocol::Generate)
+                    } else if pf.eq_ignore_ascii_case("ospf3") {
+                        c.dyn_proto == Some(RoutingProtocol::Ospf)
+                    } else if pf.eq_ignore_ascii_case("bgp") {
+                        matches!(
+                            c.dyn_proto,
+                            Some(RoutingProtocol::Bgp | RoutingProtocol::L3Vpn)
+                        )
                     } else {
                         c.proto.eq_ignore_ascii_case(pf)
                     }
@@ -9084,7 +10088,13 @@ fn format_routing_table_inner(
                 MplsAction::Pop {
                     next_hop_ip,
                     egress_if,
-                } => format!("to {next_hop_ip} via {egress_if}, Pop"),
+                } => {
+                    if entry.in_label == 2 && egress_if.is_empty() {
+                        "Pop (IPv6 Explicit Null)".to_string()
+                    } else {
+                        format!("to {next_hop_ip} via {egress_if}, Pop")
+                    }
+                }
                 MplsAction::PopVrf {
                     vrf_name,
                     dst_prefix,
@@ -9824,22 +10834,31 @@ impl SimEngine {
         }
     }
 
-    fn originate_ipv6_packet(
+    fn originate_ipv6_packet_in_vrf_with_size(
         &mut self,
         topo: &mut Topology,
         src_dev: DeviceId,
+        vrf: Option<&str>,
         pkt: Ipv6Packet,
+        data_bytes: Option<u16>,
     ) -> Result<(), String> {
-        self.originate_ipv6_packet_in_vrf_with_size(topo, src_dev, None, pkt, None)
+        self.originate_ipv6_packet_with_opts(
+            topo, src_dev, vrf, pkt, data_bytes, false, 0, None, false,
+        )
     }
 
-    fn originate_ipv6_packet_in_vrf_with_size(
+    #[allow(clippy::too_many_arguments)]
+    fn originate_ipv6_packet_with_opts(
         &mut self,
         topo: &mut Topology,
         src_dev: DeviceId,
         vrf: Option<&str>,
         mut pkt: Ipv6Packet,
         data_bytes: Option<u16>,
+        df: bool,
+        dscp: u8,
+        egress_interface: Option<&str>,
+        bypass_routing: bool,
     ) -> Result<(), String> {
         let dev = topo
             .devices
@@ -9887,7 +10906,7 @@ impl SimEngine {
                     pkt_tcp_flags,
                     pkt_bytes,
                     FirewallPacketMeta {
-                        dscp: Some(0),
+                        dscp: Some(dscp),
                         icmp_code: effective_icmp_code(&pkt.payload, None),
                     },
                 );
@@ -9915,26 +10934,105 @@ impl SimEngine {
             return Err("Destination IPv6 address is local on this host".into());
         }
 
-        let route = match resolve_route_v6_in_vrf(&dev, vrf, pkt.dst_ip) {
-            Some(RouteResolutionV6::Forward(r)) => r,
-            Some(RouteResolutionV6::Discard) => {
-                return Err("IPv6 packet discarded by static discard route".into());
+        let route = if let Some(req_if) = egress_interface {
+            let norm = req_if.strip_suffix(".0").unwrap_or(req_if);
+            let Some(iface) = dev
+                .interfaces
+                .get(req_if)
+                .or_else(|| dev.interfaces.get(norm))
+                .or_else(|| dev.interfaces.get(&format!("{req_if}.0")))
+            else {
+                return Err(format!("Interface {req_if} not found"));
+            };
+            if !iface.is_up() {
+                return Err(format!("Interface {} is down", iface.name));
             }
-            Some(RouteResolutionV6::Reject) => {
-                return Err(format!(
-                    "IPv6 destination {} unreachable (static reject route)",
+            let default_src = iface
+                .ipv6
+                .iter()
+                .find(|c| !c.addr.is_unicast_link_local())
+                .or_else(|| iface.ipv6.first())
+                .map(|c| c.addr)
+                .or_else(|| {
+                    let v6s = dev.l3_ipv6s_in_vrf(vrf);
+                    v6s.iter()
+                        .find(|(_, c)| !c.addr.is_unicast_link_local())
+                        .or_else(|| v6s.first())
+                        .map(|(_, c)| c.addr)
+                })
+                .unwrap_or(Ipv6Addr::UNSPECIFIED);
+            if bypass_routing || iface.ipv6.iter().any(|c| c.contains(pkt.dst_ip)) {
+                RouteMatchV6 {
+                    egress_if: iface.name.clone(),
+                    next_hop_ip: if iface.name.starts_with("st0.") {
+                        Ipv6Addr::UNSPECIFIED
+                    } else {
+                        pkt.dst_ip
+                    },
+                    egress_vlan: iface_egress_vlan(&dev, iface),
+                    src_ip: default_src,
+                    mpls_push_labels: Vec::new(),
+                }
+            } else {
+                match resolve_route_v6_with_hash(&dev, vrf, pkt.dst_ip, compute_flow_hash_v6(&pkt))
+                {
+                    Some(RouteResolutionV6::Forward(r))
+                        if iface_unit0_alias_matches(&r.egress_if, &iface.name) =>
+                    {
+                        r
+                    }
+                    _ => RouteMatchV6 {
+                        egress_if: iface.name.clone(),
+                        next_hop_ip: if iface.name.starts_with("st0.") {
+                            Ipv6Addr::UNSPECIFIED
+                        } else {
+                            pkt.dst_ip
+                        },
+                        egress_vlan: iface_egress_vlan(&dev, iface),
+                        src_ip: default_src,
+                        mpls_push_labels: Vec::new(),
+                    },
+                }
+            }
+        } else if bypass_routing {
+            resolve_direct_only_v6(&dev, vrf, pkt.dst_ip).ok_or_else(|| {
+                format!(
+                    "No direct IPv6 route to host {} (bypass-routing)",
                     pkt.dst_ip
-                ));
+                )
+            })?
+        } else {
+            match resolve_route_v6_with_hash(&dev, vrf, pkt.dst_ip, compute_flow_hash_v6(&pkt)) {
+                Some(RouteResolutionV6::Forward(r)) => r,
+                Some(RouteResolutionV6::Discard) => {
+                    return Err("IPv6 packet discarded by static discard route".into());
+                }
+                Some(RouteResolutionV6::Reject) => {
+                    return Err(format!(
+                        "IPv6 destination {} unreachable (static reject route)",
+                        pkt.dst_ip
+                    ));
+                }
+                None => return Err(format!("No IPv6 route to host {}", pkt.dst_ip)),
             }
-            None => return Err(format!("No IPv6 route to host {}", pkt.dst_ip)),
         };
         if pkt.src_ip == Ipv6Addr::UNSPECIFIED {
             pkt.src_ip = route.src_ip;
         }
 
-        // Enforce explicit egress interface MTU for IPv6
-        if let Some(mtu_err) = check_interface_mtu_v6(&dev, &route.egress_if, data_bytes) {
-            return Err(mtu_err);
+        // Enforce egress interface MTU for IPv6 (explicit MTU always, or default 1500 when DF is set)
+        if let Some((_, mtu_err)) = check_interface_mtu_v6_with_df(
+            &dev,
+            &route.egress_if,
+            data_bytes,
+            route.mpls_push_labels.len(),
+            df,
+        ) {
+            return Err(if df {
+                format!("Message too long ({mtu_err})")
+            } else {
+                mtu_err
+            });
         }
 
         // Evaluate Junos lo0 IPv6 RE output filter on locally originated IPv6 packets
@@ -9973,7 +11071,7 @@ impl SimEngine {
                 pkt_tcp_flags,
                 pkt_bytes,
                 FirewallPacketMeta {
-                    dscp: Some(0),
+                    dscp: Some(dscp),
                     icmp_code: effective_icmp_code(&pkt.payload, None),
                 },
             );
@@ -9981,7 +11079,11 @@ impl SimEngine {
                 if eval.action == FirewallActionKind::Reject
                     && !matches!(
                         pkt.payload,
-                        L3Payload::Icmp(IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded)
+                        L3Payload::Icmp(
+                            IcmpPacket::DestUnreachable
+                                | IcmpPacket::TimeExceeded
+                                | IcmpPacket::PacketTooBig { .. }
+                        )
                     )
                 {
                     self.captured_icmpv6_replies.push((
@@ -10001,6 +11103,41 @@ impl SimEngine {
         let Some(dev) = topo.devices.get(&src_dev).cloned() else {
             return Err("Source device not found".to_string());
         };
+
+        // 6PE / 6VPE: If the winning IPv6 route carries MPLS push labels, push them and forward
+        // over the IPv4 MPLS core using IPv4 ARP for `next_hop_ip.to_ipv4_mapped()`.
+        if !route.mpls_push_labels.is_empty() {
+            if let Some(v4_nh) = route.next_hop_ip.to_ipv4_mapped() {
+                let no_prop = mpls_no_propagate_ttl(&dev);
+                let mpls_labels =
+                    make_mpls_stack(&route.mpls_push_labels, pkt.hop_limit, no_prop);
+                let meta = FrameMetaV4 {
+                    l3_data_bytes: data_bytes,
+                    tcp_flags: default_tcp_flags_for(pkt.next_header, &pkt.payload),
+                    df,
+                    dscp,
+                    ..FrameMetaV4::default()
+                };
+                let mut mpls_decs = Vec::new();
+                let mut mpls_outs = Vec::new();
+                self.forward_mpls_frame_v6(
+                    topo,
+                    &dev,
+                    &route.egress_if,
+                    v4_nh,
+                    mpls_labels,
+                    pkt,
+                    meta,
+                    &mut mpls_decs,
+                    &mut mpls_outs,
+                );
+                for (out_if, out_frame) in mpls_outs {
+                    self.enqueue_egress(topo, src_dev, &out_if, out_frame);
+                }
+                return Ok(());
+            }
+        }
+
         if is_svi_if(&route.egress_if) {
             let vid = route.egress_vlan.unwrap_or(1);
             let svi_mac = dev
@@ -10022,6 +11159,8 @@ impl SimEngine {
                     L2Payload::Ipv6(pkt),
                 );
                 base.l3_data_bytes = data_bytes;
+                base.df = df;
+                base.dscp = dscp;
                 self.svi_switch_egress(topo, src_dev, vid, base, &mut svi_decs, &mut svi_outs);
             } else {
                 let ns_base = self.build_ndp_ns_frame(
@@ -10030,6 +11169,7 @@ impl SimEngine {
                     route.src_ip,
                     route.next_hop_ip,
                 );
+                let tcp_flags = default_tcp_flags_for(pkt.next_header, &pkt.payload);
                 self.svi_switch_egress_with_pending_v6(
                     topo,
                     src_dev,
@@ -10040,6 +11180,9 @@ impl SimEngine {
                     pkt,
                     data_bytes,
                     None,
+                    tcp_flags,
+                    df,
+                    dscp,
                     None,
                     &mut svi_decs,
                     &mut svi_outs,
@@ -10060,6 +11203,8 @@ impl SimEngine {
         if phys.starts_with("st0.") {
             let meta = FrameMetaV4 {
                 l3_data_bytes: data_bytes,
+                df,
+                dscp,
                 ..FrameMetaV4::default()
             };
             let mut decisions = Vec::new();
@@ -10091,6 +11236,8 @@ impl SimEngine {
                 L2Payload::Ipv6(pkt),
             );
             frame.l3_data_bytes = data_bytes;
+            frame.df = df;
+            frame.dscp = dscp;
             self.enqueue_egress(topo, src_dev, &phys, frame);
         } else {
             let tcp_flags = default_tcp_flags_for(pkt.next_header, &pkt.payload);
@@ -10104,7 +11251,8 @@ impl SimEngine {
                     l3_data_bytes: data_bytes,
                     icmp_embedded: None,
                     tcp_flags,
-                    dscp: 0,
+                    df,
+                    dscp,
                     icmp_code: None,
                 });
             let ns_frame = self.build_ndp_ns_frame(
@@ -10166,6 +11314,7 @@ impl SimEngine {
         data_bytes: Option<u16>,
         icmp_embedded_v6: Option<EmbeddedFlowV6>,
         tcp_flags: Option<TcpFlags>,
+        df: bool,
         dscp: u8,
         icmp_code: Option<u8>,
         filter_packet_mode: bool,
@@ -10314,7 +11463,9 @@ impl SimEngine {
                 }
                 let owns_target = dev.interfaces.get(logical_if).is_some_and(|iface| {
                     iface.ipv6.iter().any(|c| c.addr == *target)
-                        || (!iface.ipv6.is_empty() && link_local_from_mac(local_mac) == *target)
+                        || (link_local_from_mac(local_mac) == *target
+                            && (!iface.ipv6.is_empty()
+                                || (dev.kind.can_forward_ip() && iface.is_up())))
                 });
                 if owns_target {
                     decisions.push(format!(
@@ -10403,6 +11554,7 @@ impl SimEngine {
                     if let Some(tf) = p.tcp_flags {
                         base.tcp_flags = Some(tf);
                     }
+                    base.df = p.df;
                     base.dscp = p.dscp;
                     base.icmp_code = p.icmp_code;
                     if is_svi_if(&p.egress_if) {
@@ -10694,6 +11846,87 @@ impl SimEngine {
                     self.captured_icmpv6_replies
                         .push((dev.id, ip6.src_ip, ip6.hop_limit, icmp.clone()));
                 }
+                L3Payload::ServiceProbe {
+                    proto,
+                    src_port,
+                    dst_port,
+                    is_reply,
+                    detail,
+                    ok,
+                } => {
+                    if *is_reply {
+                        decisions.push(format!(
+                            "Received IPv6 {} reply from {}: {detail}",
+                            proto.label(),
+                            ip6.src_ip
+                        ));
+                        let responder_id = topo
+                            .devices
+                            .values()
+                            .find(|d| {
+                                d.interfaces.values().any(|i| i.mac == src_mac)
+                                    && d.interfaces
+                                        .values()
+                                        .any(|i| i.ipv6.iter().any(|c| c.addr == ip6.src_ip))
+                            })
+                            .or_else(|| {
+                                topo.devices.values().find(|d| {
+                                    d.interfaces
+                                        .values()
+                                        .any(|i| i.ipv6.iter().any(|c| c.addr == ip6.src_ip))
+                                })
+                            })
+                            .map(|d| d.id)
+                            .unwrap_or(dev.id);
+                        self.captured_service_replies.push((
+                            dev.id,
+                            responder_id,
+                            *proto,
+                            *ok,
+                            detail.clone(),
+                        ));
+                    } else {
+                        let (srv_ok, srv_msg) = evaluate_service_port(dev, *proto, *dst_port);
+                        decisions.push(format!(
+                            "IPv6 {} port {} on {}: {}",
+                            proto.label(),
+                            dst_port,
+                            dev.name,
+                            srv_msg
+                        ));
+                        let reply_pkt = Ipv6Packet::new(
+                            ip6.dst_ip,
+                            ip6.src_ip,
+                            64,
+                            if proto.is_udp() { 17 } else { 6 },
+                            L3Payload::ServiceProbe {
+                                proto: *proto,
+                                src_port: *dst_port,
+                                dst_port: *src_port,
+                                is_reply: true,
+                                detail: srv_msg,
+                                ok: srv_ok,
+                            },
+                        );
+                        if let Some(reason) =
+                            self.evaluate_lo0_output_filter_v6(topo, dev.id, &reply_pkt, None)
+                        {
+                            decisions.push(reason.clone());
+                            *dropped_reason = Some(reason);
+                            return;
+                        }
+                        self.forward_ipv6_from_device_in_vrf_meta(
+                            topo,
+                            dev,
+                            ingress_vrf,
+                            reply_pkt,
+                            None,
+                            None,
+                            decisions,
+                            outputs,
+                        );
+                    }
+                }
                 _ => {}
             }
             return;
@@ -10708,7 +11941,11 @@ impl SimEngine {
         let mut fwd = ip6.clone();
         let is_icmp_err = matches!(
             fwd.payload,
-            L3Payload::Icmp(IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable)
+            L3Payload::Icmp(
+                IcmpPacket::TimeExceeded
+                    | IcmpPacket::DestUnreachable
+                    | IcmpPacket::PacketTooBig { .. }
+            )
         );
         let in_zone = dev
             .security
@@ -11016,6 +12253,7 @@ impl SimEngine {
             data_bytes,
             icmp_embedded_v6,
             tcp_flags,
+            df,
             dscp,
             icmp_code,
             decisions,
@@ -11046,6 +12284,7 @@ impl SimEngine {
             data_bytes,
             icmp_embedded,
             tcp_flags,
+            false,
             0,
             None,
             decisions,
@@ -11063,70 +12302,140 @@ impl SimEngine {
         data_bytes: Option<u16>,
         icmp_embedded: Option<EmbeddedFlowV6>,
         tcp_flags: Option<TcpFlags>,
+        df: bool,
         dscp: u8,
         icmp_code: Option<u8>,
         decisions: &mut Vec<String>,
         outputs: &mut Vec<(String, EthernetFrame)>,
     ) -> bool {
-        let route = match resolve_route_v6_in_vrf(dev, vrf, pkt.dst_ip) {
-            Some(RouteResolutionV6::Forward(r)) => r,
-            Some(RouteResolutionV6::Discard) => {
-                decisions.push(format!(
-                    "IPv6 static discard route matched for {}",
-                    pkt.dst_ip
-                ));
-                return false;
-            }
-            Some(RouteResolutionV6::Reject) => {
-                decisions.push(format!(
-                    "IPv6 static reject route matched for {} -> sending ICMPv6 Dest Unreachable",
-                    pkt.dst_ip
-                ));
-                if !matches!(
-                    pkt.payload,
-                    L3Payload::Icmp(IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded)
-                ) {
-                    let src_ip = dev
-                        .l3_ipv6s_in_vrf(vrf)
-                        .first()
-                        .map(|(_, c)| c.addr)
-                        .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
-                        .unwrap_or(Ipv6Addr::UNSPECIFIED);
-                    if src_ip != Ipv6Addr::UNSPECIFIED {
-                        let unreach = Ipv6Packet::new(
-                            src_ip,
-                            pkt.src_ip,
-                            64,
-                            58,
-                            L3Payload::Icmp(IcmpPacket::DestUnreachable),
-                        );
-                        if self
-                            .evaluate_lo0_output_filter_v6(topo, dev.id, &unreach, None)
-                            .is_none()
-                        {
-                            self.forward_ipv6_from_device_in_vrf_meta(
-                                topo,
-                                dev,
-                                vrf,
-                                unreach,
-                                None,
-                                Some(embedded_flow_v6(&pkt)),
-                                decisions,
-                                outputs,
+        let route =
+            match resolve_route_v6_with_hash(dev, vrf, pkt.dst_ip, compute_flow_hash_v6(&pkt)) {
+                Some(RouteResolutionV6::Forward(r)) => r,
+                Some(RouteResolutionV6::Discard) => {
+                    decisions.push(format!(
+                        "IPv6 static discard route matched for {}",
+                        pkt.dst_ip
+                    ));
+                    return false;
+                }
+                Some(RouteResolutionV6::Reject) => {
+                    decisions.push(format!(
+                        "IPv6 static reject route matched for {} -> sending ICMPv6 Dest Unreachable",
+                        pkt.dst_ip
+                    ));
+                    if !matches!(
+                        pkt.payload,
+                        L3Payload::Icmp(
+                            IcmpPacket::DestUnreachable
+                                | IcmpPacket::TimeExceeded
+                                | IcmpPacket::PacketTooBig { .. }
+                        )
+                    ) {
+                        let src_ip = dev
+                            .l3_ipv6s_in_vrf(vrf)
+                            .first()
+                            .map(|(_, c)| c.addr)
+                            .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                            .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                        if src_ip != Ipv6Addr::UNSPECIFIED {
+                            let unreach = Ipv6Packet::new(
+                                src_ip,
+                                pkt.src_ip,
+                                64,
+                                58,
+                                L3Payload::Icmp(IcmpPacket::DestUnreachable),
                             );
+                            if self
+                                .evaluate_lo0_output_filter_v6(topo, dev.id, &unreach, None)
+                                .is_none()
+                            {
+                                self.forward_ipv6_from_device_in_vrf_meta(
+                                    topo,
+                                    dev,
+                                    vrf,
+                                    unreach,
+                                    None,
+                                    Some(embedded_flow_v6(&pkt)),
+                                    decisions,
+                                    outputs,
+                                );
+                            }
                         }
                     }
+                    return false;
                 }
-                return false;
-            }
-            None => {
-                decisions.push(format!("IPv6 route lookup miss for {}", pkt.dst_ip));
-                return false;
-            }
-        };
+                None => {
+                    decisions.push(format!("IPv6 route lookup miss for {}", pkt.dst_ip));
+                    return false;
+                }
+            };
 
-        if let Some(mtu_err) = check_interface_mtu_v6(dev, &route.egress_if, data_bytes) {
+        if let Some((eff_mtu, mtu_err)) = check_interface_mtu_v6_with_df(
+            dev,
+            &route.egress_if,
+            data_bytes,
+            route.mpls_push_labels.len(),
+            df,
+        ) {
             decisions.push(mtu_err);
+            if !matches!(
+                pkt.payload,
+                L3Payload::Icmp(
+                    IcmpPacket::DestUnreachable
+                        | IcmpPacket::TimeExceeded
+                        | IcmpPacket::PacketTooBig { .. }
+                )
+            ) {
+                let src_ip = dev
+                    .interfaces
+                    .get(&route.egress_if)
+                    .and_then(|i| {
+                        i.ipv6
+                            .iter()
+                            .find(|c| !c.addr.is_unicast_link_local())
+                            .or_else(|| i.ipv6.first())
+                    })
+                    .map(|c| c.addr)
+                    .or_else(|| {
+                        let v6s = dev.l3_ipv6s_in_vrf(vrf);
+                        v6s.iter()
+                            .find(|(_, c)| !c.addr.is_unicast_link_local())
+                            .or_else(|| v6s.first())
+                            .map(|(_, c)| c.addr)
+                    })
+                    .or_else(|| dev.primary_l3_ipv6s().first().map(|(_, c)| c.addr))
+                    .unwrap_or(Ipv6Addr::UNSPECIFIED);
+                if src_ip != Ipv6Addr::UNSPECIFIED {
+                    let ptb = Ipv6Packet::new(
+                        src_ip,
+                        pkt.src_ip,
+                        64,
+                        58,
+                        L3Payload::Icmp(IcmpPacket::PacketTooBig {
+                            mtu: u32::from(eff_mtu),
+                        }),
+                    );
+                    if self
+                        .evaluate_lo0_output_filter_v6(topo, dev.id, &ptb, None)
+                        .is_none()
+                    {
+                        self.forward_ipv6_from_device_in_vrf_meta_flags(
+                            topo,
+                            dev,
+                            vrf,
+                            ptb,
+                            None,
+                            Some(embedded_flow_v6(&pkt)),
+                            None,
+                            false,
+                            0,
+                            Some(0),
+                            decisions,
+                            outputs,
+                        );
+                    }
+                }
+            }
             return false;
         }
 
@@ -11171,7 +12480,9 @@ impl SimEngine {
                         && !matches!(
                             pkt.payload,
                             L3Payload::Icmp(
-                                IcmpPacket::DestUnreachable | IcmpPacket::TimeExceeded
+                                IcmpPacket::DestUnreachable
+                                    | IcmpPacket::TimeExceeded
+                                    | IcmpPacket::PacketTooBig { .. }
                             )
                         )
                     {
@@ -11211,6 +12522,46 @@ impl SimEngine {
                 }
             }
         }
+
+        // 6PE / 6VPE: Push MPLS labels and transmit over IPv4 MPLS core via IPv4 ARP!
+        if !route.mpls_push_labels.is_empty() {
+            if let Some(v4_nh) = route.next_hop_ip.to_ipv4_mapped() {
+                let no_prop = mpls_no_propagate_ttl(dev);
+                let mpls_labels =
+                    make_mpls_stack(&route.mpls_push_labels, pkt.hop_limit, no_prop);
+                decisions.push(format!(
+                    "MPLS Push labels {:?} for IPv6 {} -> {} via {} ({}) (TTL={})",
+                    route.mpls_push_labels,
+                    pkt.src_ip,
+                    pkt.dst_ip,
+                    route.egress_if,
+                    v4_nh,
+                    mpls_labels.first().map(|l| l.ttl).unwrap_or(64)
+                ));
+                let meta = FrameMetaV4 {
+                    l3_data_bytes: data_bytes,
+                    icmp_embedded_v6: icmp_embedded,
+                    tcp_flags,
+                    df,
+                    dscp,
+                    icmp_code,
+                    ..FrameMetaV4::default()
+                };
+                self.forward_mpls_frame_v6(
+                    topo,
+                    dev,
+                    &route.egress_if,
+                    v4_nh,
+                    mpls_labels,
+                    pkt,
+                    meta,
+                    decisions,
+                    outputs,
+                );
+                return true;
+            }
+        }
+
         if is_svi_if(&route.egress_if) {
             let vid = route.egress_vlan.unwrap_or(1);
             let svi_mac = dev
@@ -11234,6 +12585,7 @@ impl SimEngine {
                 if let Some(tf) = tcp_flags {
                     base.tcp_flags = Some(tf);
                 }
+                base.df = df;
                 base.dscp = dscp;
                 base.icmp_code = icmp_code;
                 self.svi_switch_egress(topo, dev.id, vid, base, decisions, outputs);
@@ -11255,6 +12607,9 @@ impl SimEngine {
                     data_bytes,
                     icmp_embedded,
                     tcp_flags,
+                    df,
+                    dscp,
+                    icmp_code,
                     decisions,
                     outputs,
                 );
@@ -11270,6 +12625,7 @@ impl SimEngine {
                 l3_data_bytes: data_bytes,
                 icmp_embedded_v6: icmp_embedded,
                 tcp_flags,
+                df,
                 dscp,
                 icmp_code,
                 ..FrameMetaV4::default()
@@ -11302,6 +12658,7 @@ impl SimEngine {
             if let Some(tf) = tcp_flags {
                 frame.tcp_flags = Some(tf);
             }
+            frame.df = df;
             frame.dscp = dscp;
             frame.icmp_code = icmp_code;
             outputs.push((phys, frame));
@@ -11320,6 +12677,7 @@ impl SimEngine {
                     l3_data_bytes: data_bytes,
                     icmp_embedded,
                     tcp_flags,
+                    df,
                     dscp,
                     icmp_code,
                 });
@@ -12052,13 +13410,70 @@ fn evaluate_service_port(dev: &Device, proto: ServiceProto, port: u16) -> (bool,
     }
 }
 
+fn compute_flow_hash_v6(pkt: &Ipv6Packet) -> u64 {
+    let (proto, sp, dp) = extract_l3_ports_v6(&pkt.payload);
+    let mut h: u64 = 0x517cc1b727220a95;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v.wrapping_mul(0x9e3779b97f4a7c15);
+        *acc = acc.rotate_left(27).wrapping_mul(0xbf58476d1ce4e5b9);
+    };
+    let s_u128 = u128::from(pkt.src_ip);
+    let d_u128 = u128::from(pkt.dst_ip);
+    mix(&mut h, (s_u128 >> 64) as u64);
+    mix(&mut h, s_u128 as u64);
+    mix(&mut h, (d_u128 >> 64) as u64);
+    mix(&mut h, d_u128 as u64);
+    mix(&mut h, u64::from(proto));
+    mix(&mut h, (u64::from(sp) << 16) | u64::from(dp));
+    h ^ (h >> 31)
+}
+
+fn resolve_direct_only_v6(
+    dev: &Device,
+    vrf: Option<&str>,
+    target_ip: Ipv6Addr,
+) -> Option<RouteMatchV6> {
+    let mut best: Option<(u8, RouteMatchV6)> = None;
+    for iface in dev.interfaces.values() {
+        if !iface.is_up() || iface.routing_instance.as_deref() != vrf {
+            continue;
+        }
+        for cidr in &iface.ipv6 {
+            if cidr.contains(target_ip)
+                && best.as_ref().is_none_or(|(p, _)| cidr.prefix_len > *p)
+            {
+                best = Some((
+                    cidr.prefix_len,
+                    RouteMatchV6 {
+                        egress_if: iface.name.clone(),
+                        next_hop_ip: target_ip,
+                        egress_vlan: iface_egress_vlan(dev, iface),
+                        src_ip: cidr.addr,
+                        mpls_push_labels: Vec::new(),
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, rm)| rm)
+}
+
 fn resolve_route_v6_in_vrf(
     dev: &Device,
     vrf: Option<&str>,
     dst_ip: Ipv6Addr,
 ) -> Option<RouteResolutionV6> {
+    resolve_route_v6_with_hash(dev, vrf, dst_ip, 0)
+}
+
+fn resolve_route_v6_with_hash(
+    dev: &Device,
+    vrf: Option<&str>,
+    dst_ip: Ipv6Addr,
+    flow_hash: u64,
+) -> Option<RouteResolutionV6> {
     let init_tables = vec![vrf.map(str::to_string)];
-    resolve_route_v6_in_vrf_inner(dev, vrf, dst_ip, 0, 0, &init_tables, &[])
+    resolve_route_v6_with_hash_inner(dev, vrf, dst_ip, flow_hash, 0, 0, &init_tables, &[])
 }
 
 fn resolve_route_v6_in_vrf_inner(
@@ -12070,10 +13485,34 @@ fn resolve_route_v6_in_vrf_inner(
     visited_tables: &[Option<String>],
     visited_static_prefixes: &[(Option<String>, Ipv6Cidr)],
 ) -> Option<RouteResolutionV6> {
+    resolve_route_v6_with_hash_inner(
+        dev,
+        vrf,
+        dst_ip,
+        0,
+        resolve_depth,
+        next_table_hops,
+        visited_tables,
+        visited_static_prefixes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_route_v6_with_hash_inner(
+    dev: &Device,
+    vrf: Option<&str>,
+    dst_ip: Ipv6Addr,
+    flow_hash: u64,
+    resolve_depth: u8,
+    next_table_hops: u8,
+    visited_tables: &[Option<String>],
+    visited_static_prefixes: &[(Option<String>, Ipv6Cidr)],
+) -> Option<RouteResolutionV6> {
     if resolve_depth > 8 || next_table_hops > 4 {
         return None;
     }
     let mut best: Option<(u8, u32, u32, RouteResolutionV6)> = None;
+    let mut best_dyn_ecmp: Option<(u8, u32, u32, RoutingProtocol, Vec<RouteMatchV6>)> = None;
     let is_better = |cur: &Option<(u8, u32, u32, RouteResolutionV6)>,
                      plen: u8,
                      pref: u32,
@@ -12099,6 +13538,7 @@ fn resolve_route_v6_in_vrf_inner(
                         next_hop_ip: dst_ip,
                         egress_vlan: iface_egress_vlan(dev, iface),
                         src_ip: cidr.addr,
+                        mpls_push_labels: Vec::new(),
                     }),
                 ));
             }
@@ -12141,6 +13581,7 @@ fn resolve_route_v6_in_vrf_inner(
                             next_hop_ip: *nh_ip,
                             egress_vlan: iface_egress_vlan(dev, iface),
                             src_ip: cidr.addr,
+                            mpls_push_labels: Vec::new(),
                         });
                         break;
                     }
@@ -12150,10 +13591,11 @@ fn resolve_route_v6_in_vrf_inner(
                 } else if r.resolve && resolve_depth < 8 {
                     let mut next_vis = visited_static_prefixes.to_vec();
                     next_vis.push((vrf.map(str::to_string), r.prefix));
-                    match resolve_route_v6_in_vrf_inner(
+                    match resolve_route_v6_with_hash_inner(
                         dev,
                         vrf,
                         *nh_ip,
+                        flow_hash,
                         resolve_depth + 1,
                         next_table_hops,
                         visited_tables,
@@ -12181,10 +13623,11 @@ fn resolve_route_v6_in_vrf_inner(
                 } else {
                     let mut next_tables = visited_tables.to_vec();
                     next_tables.push(target_vrf.map(str::to_string));
-                    match resolve_route_v6_in_vrf_inner(
+                    match resolve_route_v6_with_hash_inner(
                         dev,
                         target_vrf,
                         dst_ip,
+                        flow_hash,
                         resolve_depth,
                         next_table_hops + 1,
                         &next_tables,
@@ -12198,8 +13641,79 @@ fn resolve_route_v6_in_vrf_inner(
         };
         if is_better(&best, r.prefix.prefix_len, r.preference, 0) {
             best = Some((r.prefix.prefix_len, r.preference, 0, cand));
+            best_dyn_ecmp = None;
         }
     }
+
+    let find_iface_for_v6_hop = |eff_vrf: Option<&str>,
+                                 eif: &str,
+                                 nh_ip: Ipv6Addr,
+                                 is_mpls_route: bool|
+     -> Option<&crate::model::Interface> {
+        if !eif.is_empty() {
+            let norm = eif.strip_suffix(".0").unwrap_or(eif);
+            if let Some(iface) = dev
+                .interfaces
+                .get(eif)
+                .or_else(|| dev.interfaces.get(norm))
+                .or_else(|| dev.interfaces.get(&format!("{eif}.0")))
+                .filter(|i| {
+                    i.is_up() && (i.routing_instance.as_deref() == eff_vrf || is_mpls_route)
+                })
+            {
+                return Some(iface);
+            }
+        }
+        if is_mpls_route {
+            if let Some(v4_nh) = nh_ip.to_ipv4_mapped() {
+                if let Some(rm4) = resolve_direct_only(dev, None, v4_nh) {
+                    if let Some(iface) = dev.interfaces.get(&rm4.egress_if).filter(|i| i.is_up()) {
+                        return Some(iface);
+                    }
+                }
+            }
+        }
+        dev.interfaces.values().find(|iface| {
+            iface.is_up()
+                && (iface.routing_instance.as_deref() == eff_vrf || is_mpls_route)
+                && (iface.ipv6.iter().any(|c| c.contains(nh_ip))
+                    || (is_mpls_route
+                        && nh_ip
+                            .to_ipv4_mapped()
+                            .is_some_and(|v4| iface.ipv4.iter().any(|c| c.contains(v4)))))
+        })
+    };
+
+    let pick_v6_src = |iface: &crate::model::Interface,
+                       vrf_scope: Option<&str>,
+                       is_mpls_route: bool|
+     -> Ipv6Addr {
+        if !is_mpls_route {
+            if let Some(c) = iface
+                .ipv6
+                .iter()
+                .find(|c| !c.addr.is_unicast_link_local())
+                .or_else(|| iface.ipv6.first())
+            {
+                return c.addr;
+            }
+        }
+        let vrf_ips = dev.l3_ipv6s_in_vrf(vrf_scope);
+        vrf_ips
+            .iter()
+            .find(|(_, c)| !c.addr.is_unicast_link_local())
+            .or_else(|| vrf_ips.first())
+            .map(|(_, c)| c.addr)
+            .or_else(|| {
+                let all_ips = dev.primary_l3_ipv6s();
+                all_ips
+                    .iter()
+                    .find(|(_, c)| !c.addr.is_unicast_link_local())
+                    .or_else(|| all_ips.first())
+                    .map(|(_, c)| c.addr)
+            })
+            .unwrap_or(Ipv6Addr::UNSPECIFIED)
+    };
 
     for dr in &dev.dynamic_routes_v6 {
         if dr.vrf.as_deref() != vrf || !dr.prefix.contains(dst_ip) {
@@ -12217,6 +13731,7 @@ fn resolve_route_v6_in_vrf_inner(
                         dr.metric,
                         RouteResolutionV6::Discard,
                     ));
+                    best_dyn_ecmp = None;
                 }
                 continue;
             }
@@ -12228,6 +13743,7 @@ fn resolve_route_v6_in_vrf_inner(
                         dr.metric,
                         RouteResolutionV6::Reject,
                     ));
+                    best_dyn_ecmp = None;
                 }
                 continue;
             }
@@ -12255,69 +13771,137 @@ fn resolve_route_v6_in_vrf_inner(
             Some(orig) => orig.as_deref(),
             None => vrf,
         };
-        let resolved = if dr.next_hop_ip.is_unspecified() && !dr.egress_if.is_empty() {
-            dev.interfaces
-                .get(&dr.egress_if)
-                .filter(|i| i.is_up() && i.routing_instance.as_deref() == eff_vrf)
-                .map(|iface| {
-                    let vrf_ips = dev.l3_ipv6s_in_vrf(vrf);
-                    let src_ip = vrf_ips
-                        .iter()
-                        .find(|(_, c)| !c.addr.is_unicast_link_local())
-                        .or_else(|| vrf_ips.first())
-                        .map(|(_, c)| c.addr)
-                        .or_else(|| iface.ipv6.first().map(|c| c.addr))
-                        .unwrap_or(Ipv6Addr::UNSPECIFIED);
-                    RouteMatchV6 {
+
+        let mut raw_hops: Vec<(Ipv6Addr, &str)> = vec![(dr.next_hop_ip, dr.egress_if.as_str())];
+        if dev.ecmp_load_balance && !dr.ecmp_next_hops.is_empty() {
+            for (enh, eif) in &dr.ecmp_next_hops {
+                raw_hops.push((*enh, eif.as_str()));
+            }
+        }
+
+        let mut resolved_matches: Vec<RouteMatchV6> = Vec::new();
+        for (nh_ip, eif) in raw_hops {
+            if nh_ip.is_unspecified() && !eif.is_empty() {
+                if let Some(iface) = dev
+                    .interfaces
+                    .get(eif)
+                    .filter(|i| i.is_up() && i.routing_instance.as_deref() == eff_vrf)
+                {
+                    let rm = RouteMatchV6 {
                         egress_if: iface.name.clone(),
                         next_hop_ip: dst_ip,
                         egress_vlan: iface_egress_vlan(dev, iface),
-                        src_ip,
+                        src_ip: pick_v6_src(iface, vrf, false),
+                        mpls_push_labels: Vec::new(),
+                    };
+                    if !resolved_matches.iter().any(|ex| {
+                        ex.egress_if == rm.egress_if && ex.next_hop_ip == rm.next_hop_ip
+                    }) {
+                        resolved_matches.push(rm);
                     }
-                })
-        } else {
-            dev.interfaces
-                .get(&dr.egress_if)
-                .filter(|i| i.is_up() && i.routing_instance.as_deref() == eff_vrf)
-                .map(|iface| RouteMatchV6 {
-                    egress_if: iface.name.clone(),
-                    next_hop_ip: dr.next_hop_ip,
-                    egress_vlan: iface_egress_vlan(dev, iface),
-                    src_ip: iface
-                        .ipv6
-                        .iter()
-                        .find(|c| !c.addr.is_unicast_link_local())
-                        .or_else(|| iface.ipv6.first())
-                        .map(|c| c.addr)
-                        .unwrap_or(Ipv6Addr::UNSPECIFIED),
-                })
-                .or_else(|| {
-                    dev.interfaces.values().find_map(|iface| {
-                        if !iface.is_up() || iface.routing_instance.as_deref() != eff_vrf {
-                            return None;
-                        }
-                        iface
-                            .ipv6
-                            .iter()
-                            .find(|c| c.contains(dr.next_hop_ip))
-                            .map(|c| RouteMatchV6 {
-                                egress_if: iface.name.clone(),
-                                next_hop_ip: dr.next_hop_ip,
-                                egress_vlan: iface_egress_vlan(dev, iface),
-                                src_ip: c.addr,
-                            })
-                    })
-                })
-        };
-        if let Some(m) = resolved {
-            if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
-                best = Some((
-                    dr.prefix.prefix_len,
-                    dr.preference,
-                    dr.metric,
-                    RouteResolutionV6::Forward(m),
-                ));
+                }
+                continue;
             }
+
+            // 6PE fallback: if a global BGPv6 route has an IPv4-mapped next-hop without explicit
+            // push labels, resolve it against `inet.3` LDP LSPs and push Label 2 (IPv6 Explicit Null).
+            let (eff_nh, eff_if, eff_labels): (Ipv6Addr, &str, Vec<u32>) = if dr
+                .mpls_push_labels
+                .is_empty()
+                && vrf.is_none()
+                && dr.protocol == RoutingProtocol::Bgp
+            {
+                if let Some(v4_nh) = nh_ip.to_ipv4_mapped() {
+                    if let Some(lsp) = dev
+                        .dynamic_routes
+                        .iter()
+                        .filter(|r| {
+                            (r.vrf.as_deref() == Some("inet.3")
+                                || (r.vrf.is_none() && r.protocol == RoutingProtocol::Ldp))
+                                && r.prefix.contains(v4_nh)
+                        })
+                        .max_by_key(|r| r.prefix.prefix_len)
+                    {
+                        let mut labels = lsp.mpls_push_labels.clone();
+                        labels.push(2);
+                        (
+                            lsp.next_hop_ip.to_ipv6_mapped(),
+                            lsp.egress_if.as_str(),
+                            labels,
+                        )
+                    } else {
+                        (nh_ip, eif, Vec::new())
+                    }
+                } else {
+                    (nh_ip, eif, Vec::new())
+                }
+            } else {
+                (nh_ip, eif, dr.mpls_push_labels.clone())
+            };
+
+            let is_mpls_route = !eff_labels.is_empty();
+            if let Some(iface) = find_iface_for_v6_hop(eff_vrf, eff_if, eff_nh, is_mpls_route) {
+                let rm = RouteMatchV6 {
+                    egress_if: iface.name.clone(),
+                    next_hop_ip: eff_nh,
+                    egress_vlan: iface_egress_vlan(dev, iface),
+                    src_ip: pick_v6_src(iface, vrf, is_mpls_route),
+                    mpls_push_labels: eff_labels,
+                };
+                if !resolved_matches.iter().any(|ex| {
+                    ex.egress_if == rm.egress_if
+                        && ex.next_hop_ip == rm.next_hop_ip
+                        && ex.mpls_push_labels == rm.mpls_push_labels
+                }) {
+                    resolved_matches.push(rm);
+                }
+            }
+        }
+
+        if resolved_matches.is_empty() {
+            continue;
+        }
+
+        if is_better(&best, dr.prefix.prefix_len, dr.preference, dr.metric) {
+            let first = resolved_matches[0].clone();
+            best = Some((
+                dr.prefix.prefix_len,
+                dr.preference,
+                dr.metric,
+                RouteResolutionV6::Forward(first),
+            ));
+            best_dyn_ecmp = Some((
+                dr.prefix.prefix_len,
+                dr.preference,
+                dr.metric,
+                dr.protocol,
+                resolved_matches,
+            ));
+        } else if dev.ecmp_load_balance {
+            if let Some((bp, bpr, bm, bproto, ref mut ecmp_vec)) = best_dyn_ecmp {
+                if bp == dr.prefix.prefix_len
+                    && bpr == dr.preference
+                    && bm == dr.metric
+                    && bproto == dr.protocol
+                {
+                    for rm in resolved_matches {
+                        if !ecmp_vec.iter().any(|ex| {
+                            ex.egress_if == rm.egress_if
+                                && ex.next_hop_ip == rm.next_hop_ip
+                                && ex.mpls_push_labels == rm.mpls_push_labels
+                        }) {
+                            ecmp_vec.push(rm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((_, _, _, _, ecmp)) = best_dyn_ecmp {
+        if ecmp.len() > 1 && dev.ecmp_load_balance {
+            let idx = (flow_hash as usize) % ecmp.len();
+            return Some(RouteResolutionV6::Forward(ecmp[idx].clone()));
         }
     }
 
@@ -12347,6 +13931,7 @@ fn resolve_route_v6_in_vrf_inner(
                                     .or_else(|| iface.ipv6.first())
                                     .map(|c| c.addr)
                                     .unwrap_or(cidr.addr),
+                                mpls_push_labels: Vec::new(),
                             }));
                         }
                     }
@@ -12472,7 +14057,8 @@ fn effective_icmp_code(payload: &L3Payload, explicit: Option<u8>) -> Option<u8> 
         L3Payload::Icmp(
             IcmpPacket::EchoRequest { .. }
             | IcmpPacket::EchoReply { .. }
-            | IcmpPacket::TimeExceeded,
+            | IcmpPacket::TimeExceeded
+            | IcmpPacket::PacketTooBig { .. },
         ) => Some(0),
         _ => None,
     })
@@ -12595,21 +14181,31 @@ fn check_interface_mtu_v4_with_df(
     }
 }
 
-fn check_interface_mtu_v6(
+fn check_interface_mtu_v6_with_df(
     dev: &Device,
     if_name: &str,
     data_bytes: Option<u16>,
-) -> Option<String> {
-    let mtu = dev
+    mpls_depth: usize,
+    df: bool,
+) -> Option<(u16, String)> {
+    let explicit_mtu = dev
         .interfaces
         .get(if_name)
         .and_then(|i| i.mtu)
-        .or_else(|| dev.interfaces.get(physical_if_name(if_name)).and_then(|i| i.mtu))?;
+        .or_else(|| dev.interfaces.get(physical_if_name(if_name)).and_then(|i| i.mtu));
+    let mtu = match explicit_mtu {
+        Some(m) => m,
+        None if df => 1500,
+        None => return None,
+    };
     let payload_len = u32::from(data_bytes.unwrap_or(32));
-    let total_l3 = 40u32 + 8 + payload_len;
+    let total_l3 = 40u32 + 8 + payload_len + (mpls_depth as u32) * 4;
     if total_l3 > u32::from(mtu) {
-        Some(format!(
-            "IPv6 packet size ({total_l3} bytes) exceeds MTU ({mtu}) on {if_name} -> dropped"
+        Some((
+            mtu,
+            format!(
+                "IPv6 packet size ({total_l3} bytes) exceeds MTU ({mtu}) on {if_name} -> Packet Too Big (ICMPv6 type 2, code 0)"
+            ),
         ))
     } else {
         None
@@ -12629,7 +14225,14 @@ fn check_frame_ingress_mtu(dev: &Device, if_name: &str, frame: &EthernetFrame) -
             if matches!(ip6.payload, L3Payload::Ndp { .. }) {
                 None
             } else {
-                check_interface_mtu_v6(dev, if_name, frame.l3_data_bytes)
+                check_interface_mtu_v6_with_df(
+                    dev,
+                    if_name,
+                    frame.l3_data_bytes,
+                    frame.mpls_labels.len(),
+                    frame.df,
+                )
+                .map(|(_, err)| err)
             }
         }
         _ => None,
@@ -12839,6 +14442,7 @@ fn icmp_type_for_payload(payload: &L3Payload, is_v6: bool) -> Option<u8> {
         L3Payload::Icmp(IcmpPacket::EchoReply { .. }) => Some(if is_v6 { 129 } else { 0 }),
         L3Payload::Icmp(IcmpPacket::DestUnreachable) => Some(if is_v6 { 1 } else { 3 }),
         L3Payload::Icmp(IcmpPacket::TimeExceeded) => Some(if is_v6 { 3 } else { 11 }),
+        L3Payload::Icmp(IcmpPacket::PacketTooBig { .. }) => Some(if is_v6 { 2 } else { 3 }),
         L3Payload::Ndp {
             is_rs,
             is_ra,

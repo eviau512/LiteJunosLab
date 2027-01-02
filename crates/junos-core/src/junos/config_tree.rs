@@ -772,12 +772,12 @@ impl ConfigNode {
                 }
             }
         }
-        // OSPF stub compound:
-        // `protocols ospf area <id> stub no-summaries default-metric <n>` (both orders)
-        // `routing-instances <ri> protocols ospf area <id> stub ...`
+        // OSPF / OSPFv3 stub compound:
+        // `protocols (ospf|ospf3) area <id> stub no-summaries default-metric <n>` (both orders)
+        // `routing-instances <ri> protocols (ospf|ospf3) area <id> stub ...`
         let ospf_stub_prefix_end = if tokens.len() > 5
             && tokens[0] == "protocols"
-            && tokens[1] == "ospf"
+            && matches!(tokens[1].as_str(), "ospf" | "ospf3")
             && tokens[2] == "area"
             && tokens[4] == "stub"
         {
@@ -785,7 +785,7 @@ impl ConfigNode {
         } else if tokens.len() > 7
             && tokens[0] == "routing-instances"
             && tokens[2] == "protocols"
-            && tokens[3] == "ospf"
+            && matches!(tokens[3].as_str(), "ospf" | "ospf3")
             && tokens[4] == "area"
             && tokens[6] == "stub"
         {
@@ -2336,7 +2336,7 @@ impl JunosConfigState {
                 }
             }
             if let Some(protos) = effective.children.get("protocols").filter(|n| n.active) {
-                for p in ["bgp", "ospf", "isis", "rip", "ldp", "mpls"] {
+                for p in ["bgp", "ospf", "ospf3", "isis", "rip", "ldp", "mpls"] {
                     if protos.children.get(p).is_some_and(|n| n.active) {
                         return Err(format!(
                             "error: 'protocols {p}' is not supported on L2Switch"
@@ -2949,11 +2949,21 @@ pub fn forwarding_table_allows_ecmp_for_route(
 
 fn protocol_active_in_config(dev: &Device, active: &ConfigNode, proto: RoutingProtocol) -> bool {
     match proto {
-        RoutingProtocol::Direct => dev.interfaces.values().any(|i| !i.ipv4.is_empty()),
-        RoutingProtocol::Static => !dev.static_routes.is_empty(),
-        RoutingProtocol::Ospf => active
-            .get_path(&["protocols".into(), "ospf".into()])
-            .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active)),
+        RoutingProtocol::Direct => dev
+            .interfaces
+            .values()
+            .any(|i| !i.ipv4.is_empty() || !i.ipv6.is_empty()),
+        RoutingProtocol::Static => !dev.static_routes.is_empty() || !dev.static_routes_v6.is_empty(),
+        RoutingProtocol::Ospf => {
+            active
+                .get_path(&["protocols".into(), "ospf".into()])
+                .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))
+                || active
+                    .get_path(&["protocols".into(), "ospf3".into()])
+                    .is_some_and(|n| {
+                        n.active && !n.children.get("disable").is_some_and(|d| d.active)
+                    })
+        }
         RoutingProtocol::Isis => active
             .get_path(&["protocols".into(), "isis".into()])
             .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active)),
@@ -3011,7 +3021,36 @@ fn compute_forwarding_table_ecmp(dev: &Device, active: &ConfigNode) -> bool {
                 continue;
             }
             // Term requests `load-balance per-packet`: verify its `from` constraints can match
-            if !term.from_protocols.is_empty() {
+            if !term.from_protocol_names.is_empty() {
+                let any_active = term.from_protocol_names.iter().any(|name| match name.as_str() {
+                    "direct" => protocol_active_in_config(dev, active, RoutingProtocol::Direct),
+                    "static" => protocol_active_in_config(dev, active, RoutingProtocol::Static),
+                    "ospf" => active
+                        .get_path(&["protocols".into(), "ospf".into()])
+                        .is_some_and(|n| {
+                            n.active && !n.children.get("disable").is_some_and(|d| d.active)
+                        }),
+                    "ospf3" => active
+                        .get_path(&["protocols".into(), "ospf3".into()])
+                        .is_some_and(|n| {
+                            n.active && !n.children.get("disable").is_some_and(|d| d.active)
+                        }),
+                    "isis" => protocol_active_in_config(dev, active, RoutingProtocol::Isis),
+                    "rip" => protocol_active_in_config(dev, active, RoutingProtocol::Rip),
+                    "bgp" => protocol_active_in_config(dev, active, RoutingProtocol::Bgp),
+                    "ldp" => protocol_active_in_config(dev, active, RoutingProtocol::Ldp),
+                    "aggregate" => {
+                        protocol_active_in_config(dev, active, RoutingProtocol::Aggregate)
+                    }
+                    "generate" => {
+                        protocol_active_in_config(dev, active, RoutingProtocol::Generate)
+                    }
+                    _ => false,
+                });
+                if !any_active {
+                    continue;
+                }
+            } else if !term.from_protocols.is_empty() {
                 if !term
                     .from_protocols
                     .iter()
@@ -5660,6 +5699,17 @@ fn validate_active_semantics(
                 .filter(|n| n.active)
             {
                 validate_static_routes_v4(st, root, &format!(" in routing-instance '{rname}'"))?;
+            }
+            if let Some(st6) = rnode
+                .get_path(&[
+                    "routing-options".into(),
+                    "rib".into(),
+                    format!("{rname}.inet6.0"),
+                    "static".into(),
+                ])
+                .filter(|n| n.active)
+            {
+                validate_static_routes_v6(st6, root, &format!(" in routing-instance '{rname}'"))?;
             }
         }
     }

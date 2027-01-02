@@ -120,6 +120,18 @@ pub fn allows_host_inbound_protocol_for_dev(dev: &Device, iface: &str, proto: &s
         .allows_host_inbound_protocol_for_kind(dev.kind, iface, proto)
 }
 
+/// Device-aware IPv6 host-inbound protocol check honoring explicit SRX
+/// `family inet6 mode packet-based`.
+/// Returns `true` for `DeviceKind::Srx` when `is_explicit_packet_mode_v6(dev)` is active;
+/// otherwise delegates to `dev.security.allows_host_inbound_protocol_for_kind(dev.kind, iface, proto)`.
+pub fn allows_host_inbound_protocol_v6_for_dev(dev: &Device, iface: &str, proto: &str) -> bool {
+    if dev.kind == DeviceKind::Srx && is_explicit_packet_mode_v6(dev) {
+        return true;
+    }
+    dev.security
+        .allows_host_inbound_protocol_for_kind(dev.kind, iface, proto)
+}
+
 /// Device-aware host-inbound system-service check honoring explicit SRX `family inet mode packet-based`.
 pub fn allows_host_inbound_service_for_dev(dev: &Device, iface: &str, svc: &str) -> bool {
     if dev.kind == DeviceKind::Srx && is_explicit_packet_mode_v4(dev) {

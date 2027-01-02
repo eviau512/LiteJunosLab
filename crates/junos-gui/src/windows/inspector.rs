@@ -678,9 +678,15 @@ fn format_mpls_layer(frame: &EthernetFrame) -> String {
         .mpls_labels
         .iter()
         .map(|l| {
+            let tag = match l.label {
+                0 => " (IPv4 Explicit Null)",
+                2 => " (Explicit Null)",
+                _ => "",
+            };
             format!(
-                "Label={} EXP={} TTL={} S={}",
+                "Label={}{} EXP={} TTL={} S={}",
                 l.label,
+                tag,
                 l.exp,
                 l.ttl,
                 if l.bos { 1 } else { 0 }
@@ -701,7 +707,16 @@ fn diff_mpls_layers(
         return None;
     }
     if in_s.is_empty() && !out_s.is_empty() {
-        let ls: Vec<String> = out_s.iter().map(|l| l.label.to_string()).collect();
+        let ls: Vec<String> = out_s
+            .iter()
+            .map(|l| {
+                if l.label == 2 {
+                    "2 (Explicit Null)".to_string()
+                } else {
+                    l.label.to_string()
+                }
+            })
+            .collect();
         return Some(format!("MPLS Push [{}]", ls.join(" -> ")));
     }
     if !in_s.is_empty() && out_s.is_empty() {
@@ -710,7 +725,9 @@ fn diff_mpls_layers(
             .iter()
             .any(|d| d.contains("PopVrf") || d.to_ascii_lowercase().contains("vrf"));
         let has_php = decisions.iter().any(|d| d.contains("PHP"));
-        return Some(if has_pop_vrf {
+        return Some(if popped == 2 {
+            "MPLS Pop Explicit Null (2)".to_string()
+        } else if has_pop_vrf {
             format!("MPLS PopVrf (Label={popped})")
         } else if has_php {
             format!("MPLS PHP (Label={popped})")
@@ -775,6 +792,9 @@ fn format_icmp_v4_detail(icmp: &IcmpPacket, icmp_code: Option<u8>) -> String {
             };
             format!("ICMPv4 Type=3 Code={code} ({label})")
         }
+        IcmpPacket::PacketTooBig { mtu } => {
+            format!("ICMPv4 Type=3 Code=4 (Fragmentation Needed, MTU={mtu})")
+        }
     }
 }
 
@@ -799,6 +819,9 @@ fn format_icmp_v6_detail(icmp: &IcmpPacket, icmp_code: Option<u8>) -> String {
                 _ => "Dest Unreachable",
             };
             format!("ICMPv6 Type=1 Code={code} ({label})")
+        }
+        IcmpPacket::PacketTooBig { mtu } => {
+            format!("ICMPv6 Type=2 Code=0 (Packet Too Big, MTU={mtu})")
         }
     }
 }
@@ -948,11 +971,19 @@ fn is_icmp_error_frame(frame: &EthernetFrame) -> bool {
     match &frame.payload {
         L2Payload::Ipv4(ip) => matches!(
             ip.payload,
-            L3Payload::Icmp(IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable)
+            L3Payload::Icmp(
+                IcmpPacket::TimeExceeded
+                    | IcmpPacket::DestUnreachable
+                    | IcmpPacket::PacketTooBig { .. }
+            )
         ),
         L2Payload::Ipv6(ip6) => matches!(
             ip6.payload,
-            L3Payload::Icmp(IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable)
+            L3Payload::Icmp(
+                IcmpPacket::TimeExceeded
+                    | IcmpPacket::DestUnreachable
+                    | IcmpPacket::PacketTooBig { .. }
+            )
         ),
         _ => false,
     }
@@ -1602,7 +1633,9 @@ fn encode_l3_payload_v4(
         L3Payload::Icmp(icmp) => {
             let is_error = matches!(
                 icmp,
-                IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable
+                IcmpPacket::TimeExceeded
+                    | IcmpPacket::DestUnreachable
+                    | IcmpPacket::PacketTooBig { .. }
             );
             let (icmp_type, icmp_code, rest_hdr) = match icmp {
                 IcmpPacket::EchoRequest { id, seq } => {
@@ -1619,6 +1652,11 @@ fn encode_l3_payload_v4(
                 }
                 IcmpPacket::TimeExceeded => (11u8, frame.icmp_code.unwrap_or(0), [0u8; 4]),
                 IcmpPacket::DestUnreachable => (3u8, frame.icmp_code.unwrap_or(3), [0u8; 4]),
+                IcmpPacket::PacketTooBig { mtu } => {
+                    let m = (*mtu).min(u32::from(u16::MAX)) as u16;
+                    let mb = m.to_be_bytes();
+                    (3u8, 4u8, [0, 0, mb[0], mb[1]])
+                }
             };
             let mut body = Vec::with_capacity(36);
             body.push(icmp_type);
@@ -1829,7 +1867,9 @@ fn encode_l3_payload_v6(
         L3Payload::Icmp(icmp) => {
             let is_error = matches!(
                 icmp,
-                IcmpPacket::TimeExceeded | IcmpPacket::DestUnreachable
+                IcmpPacket::TimeExceeded
+                    | IcmpPacket::DestUnreachable
+                    | IcmpPacket::PacketTooBig { .. }
             );
             let (t, c, rest) = match icmp {
                 IcmpPacket::EchoRequest { id, seq } => {
@@ -1846,6 +1886,7 @@ fn encode_l3_payload_v6(
                 }
                 IcmpPacket::TimeExceeded => (3u8, frame.icmp_code.unwrap_or(0), [0u8; 4]),
                 IcmpPacket::DestUnreachable => (1u8, frame.icmp_code.unwrap_or(0), [0u8; 4]),
+                IcmpPacket::PacketTooBig { mtu } => (2u8, 0u8, mtu.to_be_bytes()),
             };
             let mut body = Vec::with_capacity(56);
             body.push(t);
@@ -2894,7 +2935,14 @@ fn format_frame_details_styled(frame: &EthernetFrame) -> Vec<(String, Option<Col
         let ls: Vec<String> = frame
             .mpls_labels
             .iter()
-            .map(|l| format!("{} (EXP={} TTL={} BoS={})", l.label, l.exp, l.ttl, l.bos))
+            .map(|l| {
+                let tag = if l.label == 2 {
+                    " Explicit Null"
+                } else {
+                    ""
+                };
+                format!("{}{tag} (EXP={} TTL={} BoS={})", l.label, l.exp, l.ttl, l.bos)
+            })
             .collect();
         lines.push((
             format!("    MPLS Label Stack: [{}]", ls.join(" -> ")),

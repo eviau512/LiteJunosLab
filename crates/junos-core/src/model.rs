@@ -10,8 +10,8 @@ use crate::protocols::security::SecurityState;
 use crate::protocols::types::{
     BgpPeerState, DhcpRelayConfig, Dot1xPortState, DynamicRoute, DynamicRouteV6, FirewallFilter,
     IsisAdjacency, JunosDhcpLease, JunosDhcpPool, LldpNeighbor, MplsLfibEntry, NatRule,
-    OspfNeighbor, PolicyOptions, PortSecurityConfig, RipNeighbor, RoutingInstance, RoutingProtocol,
-    StaticRouteV6, StpPortState, VrrpGroupState,
+    Ospf3Neighbor, OspfNeighbor, PolicyOptions, PortSecurityConfig, RipNeighbor, RoutingInstance,
+    RoutingProtocol, StaticRouteV6, StpPortState, VrrpGroupState,
 };
 use crate::wireless::{AcControllerState, AcStyle, ApState, WirelessSecurity, WlanProfile};
 
@@ -708,6 +708,8 @@ pub struct Device {
     #[serde(skip)]
     pub ospf_neighbors: Vec<OspfNeighbor>,
     #[serde(skip)]
+    pub ospf3_neighbors: Vec<Ospf3Neighbor>,
+    #[serde(skip)]
     pub bgp_peers: Vec<BgpPeerState>,
     #[serde(skip)]
     pub isis_adjacencies: Vec<IsisAdjacency>,
@@ -883,6 +885,7 @@ impl Device {
             routing_instances: BTreeMap::new(),
             mpls_lfib: BTreeMap::new(),
             ospf_neighbors: Vec::new(),
+            ospf3_neighbors: Vec::new(),
             bgp_peers: Vec::new(),
             isis_adjacencies: Vec::new(),
             rip_neighbors: Vec::new(),

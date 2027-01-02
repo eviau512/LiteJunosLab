@@ -15,7 +15,7 @@ use crate::packet::{
 };
 use crate::protocols::firewall_policy::FirewallEvalResult;
 use crate::protocols::security::SecurityPolicyAction;
-use crate::protocols::types::{FirewallActionKind, RouteNextHopV6};
+use crate::protocols::types::FirewallActionKind;
 
 #[derive(Debug, Clone)]
 pub enum BrowserFetchResult {
@@ -135,115 +135,38 @@ fn physical_base_if(if_name: &str) -> &str {
     if_name.split('.').next().unwrap_or(if_name)
 }
 
-fn egress_vlan_for_if(dev: &Device, if_name: &str) -> Option<u16> {
-    if let Some(vid) = dev.svi_vlan_id(if_name) {
-        return Some(vid);
-    }
-    if !if_name.starts_with("lo0") && !if_name.starts_with("st0.") {
-        if let Some((_, unit)) = if_name.split_once('.') {
-            if let Ok(vid) = unit.parse::<u16>() {
-                if vid > 0 {
-                    return Some(vid);
-                }
-            }
-        }
-    }
-    None
+fn link_local_from_mac_v6(mac: MacAddr) -> Ipv6Addr {
+    let m = mac.0;
+    Ipv6Addr::new(
+        0xfe80,
+        0,
+        0,
+        0,
+        u16::from_be_bytes([m[0] ^ 0x02, m[1]]),
+        u16::from_be_bytes([m[2], 0xff]),
+        u16::from_be_bytes([0xfe, m[3]]),
+        u16::from_be_bytes([m[4], m[5]]),
+    )
+}
+
+fn iface_owns_v6_nh(dev: &Device, iface: &crate::model::Interface, expected_ip: Ipv6Addr) -> bool {
+    iface.ipv6.iter().any(|c| c.addr == expected_ip)
+        || (link_local_from_mac_v6(iface.mac) == expected_ip
+            && (!iface.ipv6.is_empty() || (dev.kind.can_forward_ip() && iface.is_up())))
 }
 
 fn resolve_v6_route_for_probe(dev: &Device, dst_ip: Ipv6Addr) -> Option<V6RouteResolution> {
-    let mut best: Option<(u8, u32, V6RouteResolution)> = None;
-    for iface in dev.interfaces.values() {
-        if !iface.is_up() {
-            continue;
-        }
-        for cidr in &iface.ipv6 {
-            if cidr.contains(dst_ip)
-                && best
-                    .as_ref()
-                    .is_none_or(|(p, pref, _)| cidr.prefix_len > *p || (cidr.prefix_len == *p && 0 < *pref))
-            {
-                best = Some((
-                    cidr.prefix_len,
-                    0,
-                    V6RouteResolution::Forward(V6RouteMatch {
-                        egress_if: iface.name.clone(),
-                        next_hop_ip: dst_ip,
-                        egress_vlan: egress_vlan_for_if(dev, &iface.name),
-                        src_ip: cidr.addr,
-                    }),
-                ));
-            }
-        }
+    match SimEngine::resolve_v6_route_for_host_in_vrf(dev, None, dst_ip) {
+        Some(Ok(r)) => Some(V6RouteResolution::Forward(V6RouteMatch {
+            egress_if: r.egress_if,
+            next_hop_ip: r.next_hop_ip,
+            egress_vlan: r.egress_vlan,
+            src_ip: r.src_ip,
+        })),
+        Some(Err("discard")) => Some(V6RouteResolution::Discard),
+        Some(Err(_)) => Some(V6RouteResolution::Reject),
+        None => None,
     }
-
-    for r in &dev.static_routes_v6 {
-        if !r.prefix.contains(dst_ip) {
-            continue;
-        }
-        let cand = match &r.next_hop {
-            RouteNextHopV6::Ip(nh_ip) => {
-                let mut found = None;
-                for iface in dev.interfaces.values() {
-                    if !iface.is_up() {
-                        continue;
-                    }
-                    if let Some(cidr) = iface.ipv6.iter().find(|c| c.contains(*nh_ip)) {
-                        found = Some(V6RouteMatch {
-                            egress_if: iface.name.clone(),
-                            next_hop_ip: *nh_ip,
-                            egress_vlan: egress_vlan_for_if(dev, &iface.name),
-                            src_ip: cidr.addr,
-                        });
-                        break;
-                    }
-                }
-                let Some(m) = found else {
-                    continue;
-                };
-                V6RouteResolution::Forward(m)
-            }
-            RouteNextHopV6::Discard => V6RouteResolution::Discard,
-            RouteNextHopV6::Reject => V6RouteResolution::Reject,
-            RouteNextHopV6::NextTable(_) => continue,
-        };
-        if best.as_ref().is_none_or(|(p, pref, _)| {
-            r.prefix.prefix_len > *p || (r.prefix.prefix_len == *p && r.preference < *pref)
-        }) {
-            best = Some((r.prefix.prefix_len, r.preference, cand));
-        }
-    }
-
-    if let Some((_, _, res)) = best {
-        return Some(res);
-    }
-
-    if let Some(gw) = dev.default_ipv6_gateway() {
-        if gw != dst_ip {
-            for iface in dev.interfaces.values() {
-                if !iface.is_up() {
-                    continue;
-                }
-                for cidr in &iface.ipv6 {
-                    if cidr.contains(gw) || (gw.is_unicast_link_local() && !iface.ipv6.is_empty()) {
-                        return Some(V6RouteResolution::Forward(V6RouteMatch {
-                            egress_if: iface.name.clone(),
-                            next_hop_ip: gw,
-                            egress_vlan: None,
-                            src_ip: iface
-                                .ipv6
-                                .iter()
-                                .find(|c| !c.addr.is_unicast_link_local())
-                                .or_else(|| iface.ipv6.first())
-                                .map(|c| c.addr)
-                                .unwrap_or(cidr.addr),
-                        }));
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 fn port_accepts_vlan(mode: &SwitchPortMode, tag: Option<u16>) -> Option<u16> {
@@ -343,7 +266,7 @@ fn resolve_l3_ingress_if_v6(
                 if dev
                     .interfaces
                     .get(svi_name)
-                    .is_some_and(|i| i.is_up() && i.ipv6.iter().any(|c| c.addr == expected_ip))
+                    .is_some_and(|i| i.is_up() && iface_owns_v6_nh(dev, i, expected_ip))
                 {
                     return Some(svi_name.to_string());
                 }
@@ -353,7 +276,7 @@ fn resolve_l3_ingress_if_v6(
                 if dev
                     .interfaces
                     .get(&cand)
-                    .is_some_and(|i| i.is_up() && i.ipv6.iter().any(|c| c.addr == expected_ip))
+                    .is_some_and(|i| i.is_up() && iface_owns_v6_nh(dev, i, expected_ip))
                 {
                     return Some(cand);
                 }
@@ -365,7 +288,7 @@ fn resolve_l3_ingress_if_v6(
         if dev
             .interfaces
             .get(ae)
-            .is_some_and(|i| i.is_up() && i.ipv6.iter().any(|c| c.addr == expected_ip))
+            .is_some_and(|i| i.is_up() && iface_owns_v6_nh(dev, i, expected_ip))
         {
             return Some(ae.clone());
         }
@@ -374,7 +297,7 @@ fn resolve_l3_ingress_if_v6(
     if dev
         .interfaces
         .get(phys_if)
-        .is_some_and(|i| i.is_up() && i.ipv6.iter().any(|c| c.addr == expected_ip))
+        .is_some_and(|i| i.is_up() && iface_owns_v6_nh(dev, i, expected_ip))
     {
         return Some(phys_if.to_string());
     }

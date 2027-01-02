@@ -255,6 +255,7 @@ fn payload_summary(payload: &L3Payload) -> String {
             IcmpPacket::EchoReply { seq, .. } => format!("ICMP Echo Reply seq={seq}"),
             IcmpPacket::TimeExceeded => "ICMP Time Exceeded".to_string(),
             IcmpPacket::DestUnreachable => "ICMP Dest Unreachable".to_string(),
+            IcmpPacket::PacketTooBig { mtu } => format!("ICMPv6 Packet Too Big (MTU={mtu})"),
         },
         L3Payload::HttpProbe {
             is_reply,
@@ -674,4 +675,5 @@ pub enum IcmpPacket {
     EchoReply { id: u16, seq: u16 },
     TimeExceeded,
     DestUnreachable,
+    PacketTooBig { mtu: u32 },
 }

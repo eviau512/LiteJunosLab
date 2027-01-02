@@ -1879,8 +1879,8 @@ fn test_r3_p0_prefix_expansion_never_rewrites_short_user_names() {
             "set security zones security-zone untrust interfaces ge-0/0/1.0",
             "set security policies from-zone trust to-zone untrust policy p1 match source-address a destination-address any application a",
             "set security policies from-zone trust to-zone untrust policy p1 then permit",
-            // Genuine abbreviated OSPF path still expands cleanly
-            "set prot os ar 0 int ge-0/0/0.0",
+            // Genuine abbreviated OSPF path still expands cleanly (`os` is now ambiguous with `ospf3`)
+            "set prot ospf ar 0 int ge-0/0/0.0",
         ],
     );
     let (_, srx_set) = op(&mut topo, &mut engine, srx, "show configuration | display set");
@@ -3328,5 +3328,517 @@ fn test_t0_05_e2e_cli_ssh_and_telnet_vrf_routing_instance_and_source() {
     assert!(
         syn_err && syn_out.contains("syntax error"),
         "`ssh <dst> source not-an-ip` must return a syntax error:\n{syn_out}"
+    );
+}
+
+#[test]
+fn test_track1a_ospfv3_cli_schema_commit_and_show_commands() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let srx = topo.add_device(DeviceKind::Srx, [100.0, 0.0]);
+    let sw = topo.add_device(DeviceKind::L2Switch, [200.0, 0.0]);
+
+    // 1. Global + routing-instance OSPFv3 full schema (including both stub option orders, nssa, area-range, export/import, ref-bw)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set system host-name R1-OSPF3",
+            "set routing-options router-id 10.0.0.1",
+            "set interfaces lo0 unit 0 family inet6 address 2001:db8:ff::1/128",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+            "set interfaces ge-0/0/2 unit 0 family inet6 address 2001:db8:99::1/64",
+            "set policy-options policy-statement EXP1 term t1 from protocol ospf3",
+            "set policy-options policy-statement EXP1 term t1 then accept",
+            "set policy-options policy-statement IMP1 term t1 from protocol ospf3",
+            "set policy-options policy-statement IMP1 term t1 then accept",
+            "set protocols ospf3 reference-bandwidth 10g",
+            "set protocols ospf3 export [ EXP1 ]",
+            "set protocols ospf3 import [ IMP1 ]",
+            "set protocols ospf3 area 0.0.0.0 interface lo0.0 passive",
+            "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 interface-type p2p",
+            "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 metric 20",
+            "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 priority 200",
+            "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 hello-interval 5",
+            "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 dead-interval 20",
+            "set protocols ospf3 area 0.0.0.1 stub no-summaries default-metric 5",
+            "set protocols ospf3 area 0.0.0.1 area-range 2001:db8:10::/48 restrict",
+            "set protocols ospf3 area 0.0.0.1 interface ge-0/0/1.0 disable",
+            "set protocols ospf3 area 0.0.0.2 stub default-metric 15 no-summaries",
+            "set protocols ospf3 area 0.0.0.3 nssa",
+            "set routing-instances VRF-6 instance-type virtual-router",
+            "set routing-instances VRF-6 interface ge-0/0/2.0",
+            "set routing-instances VRF-6 protocols ospf3 area 0.0.0.0 interface ge-0/0/2.0 interface-type p2p",
+            "set routing-instances VRF-6 protocols ospf3 area 0.0.0.4 stub default-metric 7 no-summaries",
+        ],
+    );
+
+    // 2. SRX host-inbound-traffic protocols ospf3 (both zone-level and interface-level)
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        srx,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::2/64",
+            "set security zones security-zone trust host-inbound-traffic protocols ospf3",
+            "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic protocols ospf3",
+            "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0",
+        ],
+    );
+
+    // 3. Operational `?` help for `show ospf3`
+    let op_sess = CliSession::default();
+    let show_top: Vec<String> = junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "show ")
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert!(show_top.contains(&"ospf3".into()), "show ? must include ospf3: {show_top:?}");
+
+    let ospf3_subs: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "show ospf3 ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    for expected in ["database", "interface", "neighbor", "overview", "route"] {
+        assert!(
+            ospf3_subs.contains(&expected.into()),
+            "show ospf3 ? missing '{expected}': {ospf3_subs:?}"
+        );
+    }
+    let ospf3_inst: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "show ospf3 interface instance ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        ospf3_inst.contains(&"VRF-6".into()) && ospf3_inst.contains(&"master".into()),
+        "show ospf3 interface instance ? must list VRF-6 and master: {ospf3_inst:?}"
+    );
+
+    // 4. `show ospf3` operational commands (global, VRF, and invalid instance rejection)
+    let (if_err, if_out) = op(&mut topo, &mut engine, r1, "show ospf3 interface");
+    assert!(
+        !if_err && if_out.contains("ge-0/0/0.0") && if_out.contains("VRF-6") && if_out.contains("ge-0/0/2.0"),
+        "show ospf3 interface must render configured master + VRF-6 interfaces:\n{if_out}"
+    );
+    let (vrf_if_err, vrf_if_out) = op(&mut topo, &mut engine, r1, "show ospf3 interface instance VRF-6");
+    assert!(
+        !vrf_if_err && vrf_if_out.contains("ge-0/0/2.0") && !vrf_if_out.contains("ge-0/0/0.0"),
+        "show ospf3 interface instance VRF-6 must isolate VRF-6:\n{vrf_if_out}"
+    );
+    let (db_err, db_out) = op(&mut topo, &mut engine, r1, "show ospf3 database");
+    assert!(
+        !db_err && db_out.contains("OSPF3 link state database") && db_out.contains("10.0.0.1"),
+        "show ospf3 database must display OSPFv3 LSDB header:\n{db_out}"
+    );
+    let (ov_err, ov_out) = op(&mut topo, &mut engine, r1, "show ospf3 overview");
+    assert!(
+        !ov_err && ov_out.contains("Router ID: 10.0.0.1") && ov_out.contains("OSPF3 routes:"),
+        "show ospf3 overview failed:\n{ov_out}"
+    );
+    let (nbr_err, nbr_out) = op(&mut topo, &mut engine, r1, "show ospf3 neighbor");
+    assert!(!nbr_err && nbr_out.contains("Interface"), "show ospf3 neighbor failed:\n{nbr_out}");
+    let (rt_err, rt_out) = op(&mut topo, &mut engine, r1, "show ospf3 route");
+    assert!(!rt_err && rt_out.contains("Route Table"), "show ospf3 route failed:\n{rt_out}");
+    let (bad_ri_err, bad_ri_out) = op(&mut topo, &mut engine, r1, "show ospf3 neighbor instance NO-SUCH");
+    assert!(
+        bad_ri_err && bad_ri_out.contains("not found"),
+        "unknown instance must error:\n{bad_ri_out}"
+    );
+
+    // 5. L2Switch must reject `protocols ospf3` at commit and `show ospf3` at op mode
+    let mut sw_sess = CliSession::default();
+    let _ = execute_cli_line(&mut topo, &mut engine, sw, &mut sw_sess, "configure");
+    let _ = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        sw,
+        &mut sw_sess,
+        "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0",
+    );
+    let sw_commit = execute_cli_line(&mut topo, &mut engine, sw, &mut sw_sess, "commit");
+    assert!(
+        sw_commit.is_error && sw_commit.text.contains("ospf3"),
+        "L2Switch must reject committing protocols ospf3, got: {}",
+        sw_commit.text
+    );
+    let (sw_show_err, _) = op(&mut topo, &mut engine, sw, "show ospf3 neighbor");
+    assert!(sw_show_err, "L2Switch must reject `show ospf3 neighbor`");
+}
+
+#[test]
+fn test_track1a_bgp_ipv6_6pe_6vpe_mpls_isis_cli_schema() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set system host-name PE1-V6",
+            "set routing-options autonomous-system 65001",
+            "set routing-options router-id 10.255.0.1",
+            "set interfaces lo0 unit 0 family inet address 10.255.0.1/32",
+            "set interfaces lo0 unit 0 family inet6 address 2001:db8:ff::1/128",
+            "set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0001.00",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+            "set interfaces ge-0/0/0 unit 0 family inet6 family iso",
+            "set interfaces ge-0/0/0 unit 0 family mpls",
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:100::1/64",
+            // IS-IS IPv6 multi-topology knob
+            "set protocols isis topologies ipv6-unicast",
+            "set protocols isis interface ge-0/0/0.0 point-to-point",
+            "set protocols isis interface lo0.0 passive",
+            // MPLS IPv6 tunneling (6PE/6VPE)
+            "set protocols mpls ipv6-tunneling",
+            "set protocols mpls interface ge-0/0/0.0",
+            "set protocols ldp interface ge-0/0/0.0",
+            // MP-BGP IPv6 top-level, group-level, and neighbor-level families
+            "set protocols bgp family inet6 unicast",
+            "set protocols bgp family inet6 labeled-unicast explicit-null",
+            "set protocols bgp family inet6-vpn unicast",
+            "set protocols bgp group IBGP-V6 type internal",
+            "set protocols bgp group IBGP-V6 local-address 2001:db8:ff::1",
+            "set protocols bgp group IBGP-V6 family inet6 unicast",
+            "set protocols bgp group IBGP-V6 family inet6 labeled-unicast explicit-null",
+            "set protocols bgp group IBGP-V6 family inet6-vpn unicast",
+            "set protocols bgp group IBGP-V6 neighbor 2001:db8:ff::2 family inet6 unicast",
+            "set protocols bgp group IBGP-V6 neighbor 2001:db8:ff::2 family inet6 labeled-unicast explicit-null",
+            "set protocols bgp group IBGP-V6 neighbor 2001:db8:ff::2 family inet6-vpn unicast",
+            "set protocols bgp group IBGP-6PE type internal",
+            "set protocols bgp group IBGP-6PE local-address 10.255.0.1",
+            "set protocols bgp group IBGP-6PE family inet6 labeled-unicast explicit-null",
+            "set protocols bgp group IBGP-6PE family inet6-vpn unicast",
+            "set protocols bgp group IBGP-6PE neighbor 10.255.0.2",
+            // VRF PE-CE IPv6 BGP
+            "set routing-instances CUST-V6 instance-type vrf",
+            "set routing-instances CUST-V6 interface ge-0/0/1.0",
+            "set routing-instances CUST-V6 route-distinguisher 65001:6",
+            "set routing-instances CUST-V6 vrf-target target:65001:6",
+            "set routing-instances CUST-V6 protocols bgp group CE-V6 type external",
+            "set routing-instances CUST-V6 protocols bgp group CE-V6 peer-as 65100",
+            "set routing-instances CUST-V6 protocols bgp group CE-V6 local-address 2001:db8:100::1",
+            "set routing-instances CUST-V6 protocols bgp group CE-V6 family inet6 unicast",
+            "set routing-instances CUST-V6 protocols bgp group CE-V6 neighbor 2001:db8:100::2",
+        ],
+    );
+
+    // `protocols mpls ipv6-tunneling` is a FlagLeaf (rejected by `edit`)
+    let mut cfg_sess = CliSession::default();
+    let _ = execute_cli_line(&mut topo, &mut engine, r1, &mut cfg_sess, "configure");
+    let edit_leaf = execute_cli_line(
+        &mut topo,
+        &mut engine,
+        r1,
+        &mut cfg_sess,
+        "edit protocols mpls ipv6-tunneling",
+    );
+    assert!(
+        edit_leaf.is_error && edit_leaf.text.contains("leaf"),
+        "`edit protocols mpls ipv6-tunneling` must be rejected as a leaf: {}",
+        edit_leaf.text
+    );
+
+    // `show route table ?` lists `CUST-V6.inet6.0` and `show route protocol ?` lists `ospf3`
+    let op_sess = CliSession::default();
+    let tbl_opts: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "show route table ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        tbl_opts.contains(&"CUST-V6.inet6.0".into()),
+        "show route table ? missing CUST-V6.inet6.0: {tbl_opts:?}"
+    );
+    let proto_opts: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "show route protocol ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        proto_opts.contains(&"ospf3".into()),
+        "show route protocol ? missing ospf3: {proto_opts:?}"
+    );
+
+    // `show bgp neighbor <ipv6>` matches configured IPv6 peer, returns not found for unknown valid IPv6, and rejects garbage IP with syntax error
+    let (v6_nbr_err, v6_nbr_out) = op(&mut topo, &mut engine, r1, "show bgp neighbor 2001:db8:ff::2");
+    assert!(
+        !v6_nbr_err
+            && v6_nbr_out.contains("Peer: 2001:db8:ff::2")
+            && v6_nbr_out.contains("inet6-labeled-unicast")
+            && v6_nbr_out.contains("inet6-vpn"),
+        "show bgp neighbor <configured-ipv6> must display IPv6 peer details, got:\n{v6_nbr_out}"
+    );
+    let (v6_miss_err, v6_miss_out) =
+        op(&mut topo, &mut engine, r1, "show bgp neighbor 2001:db8:dead::9");
+    assert!(
+        v6_miss_err && !v6_miss_out.contains("syntax error") && v6_miss_out.contains("not found"),
+        "show bgp neighbor <unknown-ipv6> must parse as valid IPv6 peer filter and report not found, got:\n{v6_miss_out}"
+    );
+    let (bad_nbr_err, bad_nbr_out) = op(&mut topo, &mut engine, r1, "show bgp neighbor not-an-ip");
+    assert!(
+        bad_nbr_err && bad_nbr_out.contains("syntax error"),
+        "show bgp neighbor <bad-ip> must return syntax error:\n{bad_nbr_out}"
+    );
+}
+
+#[test]
+fn test_track1a_ipv6_neighbors_no_resolve_and_ping_traceroute_ssh_telnet_parity() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [100.0, 0.0]);
+    topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set system host-name R1-V6",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:99::1/64",
+            "set routing-instances VRF-6 instance-type virtual-router",
+            "set routing-instances VRF-6 interface ge-0/0/1.0",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set system host-name R2-V6",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::2/64",
+            "set system services ssh",
+            "set system services telnet",
+            "set system login user admin class super-user",
+            "set system login user lab class super-user",
+        ],
+    );
+
+    // 1. Operational `?` help for `show ipv6 neighbors no-resolve`, `ping`, `traceroute`, `ssh`, `telnet`
+    let op_sess = CliSession::default();
+    let v6_nbr_help: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "show ipv6 neighbors ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        v6_nbr_help.contains(&"no-resolve".into()) && v6_nbr_help.contains(&"[Enter]".into()),
+        "show ipv6 neighbors ? must offer no-resolve and [Enter]: {v6_nbr_help:?}"
+    );
+    let ping6_help: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "ping 2001:db8:1::2 ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    for flag in [
+        "tos",
+        "bypass-routing",
+        "do-not-fragment",
+        "interface",
+        "source",
+        "routing-instance",
+        "size",
+        "count",
+        "ttl",
+        "rapid",
+        "wait",
+    ] {
+        assert!(
+            ping6_help.contains(&flag.into()),
+            "ping <ipv6> ? missing '{flag}': {ping6_help:?}"
+        );
+    }
+    let trace6_help: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "traceroute 2001:db8:1::2 ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    for flag in [
+        "tos",
+        "bypass-routing",
+        "interface",
+        "source",
+        "routing-instance",
+        "as-number-lookup",
+        "no-resolve",
+        "ttl",
+        "wait",
+    ] {
+        assert!(
+            trace6_help.contains(&flag.into()),
+            "traceroute <ipv6> ? missing '{flag}': {trace6_help:?}"
+        );
+    }
+    let ssh6_help: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "ssh admin@2001:db8:1::2 ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        ssh6_help.contains(&"source".into()) && ssh6_help.contains(&"routing-instance".into()),
+        "ssh <user@ipv6> ? missing source/routing-instance: {ssh6_help:?}"
+    );
+    let tel6_help: Vec<String> =
+        junos_core::junos::cli::help_cli(&topo.devices[&r1], &op_sess, "telnet 2001:db8:1::2 ")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert!(
+        tel6_help.contains(&"source".into()) && tel6_help.contains(&"routing-instance".into()),
+        "telnet <ipv6> ? missing source/routing-instance: {tel6_help:?}"
+    );
+
+    // 2. IPv6 `ping` with full advanced flags + `show ipv6 neighbors no-resolve`
+    let (p_err, p_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ping 2001:db8:1::2 count 2 rapid size 120 ttl 10 tos 40 wait 1 bypass-routing do-not-fragment interface ge-0/0/0.0 source 2001:db8:1::1",
+    );
+    assert!(
+        !p_err && p_out.contains("!!"),
+        "IPv6 ping with all advanced flags must succeed:\n{p_out}"
+    );
+
+    let (nr_err, nr_out) = op(&mut topo, &mut engine, r1, "show ipv6 neighbors no-resolve");
+    assert!(
+        !nr_err && nr_out.contains("2001:db8:1::2") && nr_out.contains("ge-0/0/0"),
+        "show ipv6 neighbors no-resolve must render learned NDP entry from ndp_cache_by_if:\n{nr_out}"
+    );
+    let (bad_nr_err, bad_nr_out) = op(&mut topo, &mut engine, r1, "show ipv6 neighbors bogus");
+    assert!(
+        bad_nr_err && bad_nr_out.contains("syntax error"),
+        "show ipv6 neighbors bogus must return syntax error:\n{bad_nr_out}"
+    );
+
+    // 3. IPv6 `ping` negative syntax & validation checks
+    for bad_cmd in [
+        "ping 2001:db8:1::2 tos 300",
+        "ping 2001:db8:1::2 count 0",
+        "ping 2001:db8:1::2 ttl 0",
+        "ping 2001:db8:1::2 wait 0",
+        "ping 2001:db8:1::2 size 65500",
+        "ping 2001:db8:1::2 source not-an-ip",
+        "ping 2001:db8:1::2 bogus-flag",
+    ] {
+        let (err, out) = op(&mut topo, &mut engine, r1, bad_cmd);
+        assert!(
+            err && out.contains("syntax error"),
+            "`{bad_cmd}` must fail with syntax_caret error, got:\n{out}"
+        );
+    }
+    let (vrf_err, vrf_out) = op(&mut topo, &mut engine, r1, "ping 2001:db8:1::2 routing-instance NO-VRF");
+    assert!(
+        vrf_err && vrf_out.contains("not found"),
+        "ping6 with unknown routing-instance must fail:\n{vrf_out}"
+    );
+    let (fam_err, fam_out) = op(&mut topo, &mut engine, r1, "ping 2001:db8:1::2 source 10.0.0.1");
+    assert!(
+        fam_err && fam_out.contains("IPv4 source"),
+        "ping6 with IPv4 source must fail:\n{fam_out}"
+    );
+
+    // 4. IPv6 `traceroute` full flags & negative checks
+    let (tr_err, tr_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "traceroute 2001:db8:1::2 ttl 8 tos 32 wait 1 bypass-routing no-resolve as-number-lookup interface ge-0/0/0.0 source 2001:db8:1::1",
+    );
+    assert!(
+        !tr_err && tr_out.contains("traceroute6 to 2001:db8:1::2") && tr_out.contains("2001:db8:1::2"),
+        "IPv6 traceroute with all flags must succeed:\n{tr_out}"
+    );
+    for bad_cmd in [
+        "traceroute 2001:db8:1::2 tos 999",
+        "traceroute 2001:db8:1::2 ttl 0",
+        "traceroute 2001:db8:1::2 wait 0",
+        "traceroute 2001:db8:1::2 source not-an-ip",
+        "traceroute 2001:db8:1::2 bogus-flag",
+    ] {
+        let (err, out) = op(&mut topo, &mut engine, r1, bad_cmd);
+        assert!(
+            err && out.contains("syntax error"),
+            "`{bad_cmd}` must fail with syntax_caret error, got:\n{out}"
+        );
+    }
+    let (tr_vrf_err, tr_vrf_out) =
+        op(&mut topo, &mut engine, r1, "traceroute 2001:db8:1::2 routing-instance NO-VRF");
+    assert!(
+        tr_vrf_err && tr_vrf_out.contains("not found"),
+        "traceroute6 with unknown routing-instance must fail:\n{tr_vrf_out}"
+    );
+
+    // 5. IPv6 `ssh` & `telnet` parity (positive + negative validation)
+    let (ssh6_err, ssh6_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ssh admin@2001:db8:1::2 source 2001:db8:1::1",
+    );
+    assert!(
+        !ssh6_err && ssh6_out.contains("Connected to R2-V6 (2001:db8:1::2)"),
+        "IPv6 ssh with source must succeed:\n{ssh6_out}"
+    );
+    let (ssh6_cmd_err, ssh6_cmd_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ssh admin@2001:db8:1::2 \"show version\"",
+    );
+    assert!(
+        !ssh6_cmd_err && ssh6_cmd_out.contains("R2-V6"),
+        "IPv6 ssh remote command must execute on R2-V6:\n{ssh6_cmd_out}"
+    );
+    let (tel6_err, tel6_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "telnet 2001:db8:1::2 source 2001:db8:1::1",
+    );
+    assert!(
+        !tel6_err && tel6_out.contains("Connected to R2-V6"),
+        "IPv6 telnet with source must succeed:\n{tel6_out}"
+    );
+
+    for bad_cmd in [
+        "ssh admin@2001:db8:1::2 source 10.0.0.1",
+        "ssh admin@2001:db8:1::2 source not-an-ip",
+        "telnet 2001:db8:1::2 source 10.0.0.1",
+        "telnet 2001:db8:1::2 source not-an-ip",
+        "telnet 2001:db8:1::2 port 0",
+    ] {
+        let (err, out) = op(&mut topo, &mut engine, r1, bad_cmd);
+        assert!(
+            err && out.contains("syntax error"),
+            "`{bad_cmd}` must fail with syntax_caret error, got:\n{out}"
+        );
+    }
+    let (ssh_bind_err, ssh_bind_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "ssh admin@2001:db8:1::2 routing-instance VRF-6 source 2001:db8:1::1",
+    );
+    assert!(
+        ssh_bind_err && ssh_bind_out.contains("Can't assign requested address"),
+        "global IPv6 source inside VRF-6 must fail bind validation:\n{ssh_bind_out}"
+    );
+    let (tel_ri_err, tel_ri_out) = op(
+        &mut topo,
+        &mut engine,
+        r1,
+        "telnet 2001:db8:1::2 routing-instance NO-VRF",
+    );
+    assert!(
+        tel_ri_err && tel_ri_out.contains("not found"),
+        "telnet6 with unknown routing-instance must fail:\n{tel_ri_out}"
     );
 }

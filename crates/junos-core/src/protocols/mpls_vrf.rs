@@ -1,13 +1,16 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::junos::config_tree::ConfigNode;
-use crate::model::{Device, DeviceId, Ipv4Cidr, MacAddr, RouteNextHop, Topology};
+use crate::model::{Device, DeviceId, Ipv4Cidr, Ipv6Cidr, MacAddr, RouteNextHop, Topology};
 use crate::protocols::expanded_active;
-use crate::protocols::ospf::discover_l2_peers_v4;
+use crate::protocols::ospf::{
+    discover_l2_peers_v4, ipv6_network_cidr, is_ipv6_link_local, static_routes_v6_in_vrf,
+};
 use crate::protocols::types::{
-    DynamicRoute, InstanceType, MplsAction, MplsLfibEntry, RoutingProtocol, VrrpGroupState,
+    DynamicRoute, DynamicRouteV6, InstanceType, MplsAction, MplsLfibEntry, RoutingProtocol,
+    VrrpGroupState,
 };
 
 fn first_active_key(node: &ConfigNode) -> Option<&String> {
@@ -430,6 +433,22 @@ pub(crate) fn interface_has_family(active: &ConfigNode, if_name: &str, family: &
         .is_some_and(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))
 }
 
+/// Returns true iff `protocols mpls ipv6-tunneling` is active (and `protocols mpls` is not disabled).
+pub(crate) fn has_mpls_ipv6_tunneling(dev: &Device) -> bool {
+    let Some(active) = expanded_active(dev) else {
+        return false;
+    };
+    let Some(mpls) = active
+        .get_path(&["protocols".into(), "mpls".into()])
+        .filter(|n| n.active && !n.children.get("disable").is_some_and(|d| d.active))
+    else {
+        return false;
+    };
+    mpls.children
+        .get("ipv6-tunneling")
+        .is_some_and(|n| n.active)
+}
+
 fn mpls_ldp_interfaces(dev: &Device) -> Option<(bool, BTreeSet<String>)> {
     let active = expanded_active(dev)?;
     let mpls = active
@@ -641,15 +660,32 @@ fn resolve_igp_for_fec(dev: &Device, target_ip: Ipv4Addr) -> Option<(String, Ipv
     best.map(|(_, _, ifn, nh)| (ifn, nh))
 }
 
-/// Checks whether a bidirectionally established MP-BGP `family inet-vpn` signaling path
-/// exists from `eg_pe` to `in_pe` (either directly peered or reflected through one or
-/// more MP-BGP Route Reflectors with `cluster` configured).
-fn can_exchange_vpnv4(topo: &Topology, eg_pe: DeviceId, in_pe: DeviceId) -> bool {
+/// Checks whether a bidirectionally established MP-BGP signaling path for `family`
+/// (`"inet-vpn"` or `"inet6-vpn"`) exists from `eg_pe` to `in_pe` (either directly peered
+/// or reflected through one or more MP-BGP Route Reflectors with `cluster` configured).
+fn can_exchange_vpn_family(topo: &Topology, eg_pe: DeviceId, in_pe: DeviceId, family: &str) -> bool {
     let ip_owner: BTreeMap<Ipv4Addr, DeviceId> = topo
         .devices
         .iter()
         .flat_map(|(&id, d)| d.global_l3_ips().into_iter().map(move |(_, c)| (c.addr, id)))
         .collect();
+    let ip6_owner: BTreeMap<Ipv6Addr, DeviceId> = topo
+        .devices
+        .iter()
+        .flat_map(|(&id, d)| {
+            d.global_l3_ipv6s()
+                .into_iter()
+                .map(move |(_, c)| (c.addr, id))
+        })
+        .collect();
+
+    let peer_owner = |peer: &crate::protocols::types::BgpPeerState| -> Option<DeviceId> {
+        if let Some(v6) = peer.peer_ip_v6 {
+            ip6_owner.get(&v6).copied()
+        } else {
+            ip_owner.get(&peer.peer_ip).copied()
+        }
+    };
 
     // BFS state: (current_dev, arrived_via_ibgp, arrived_from_rr_client)
     let mut visited: BTreeSet<(DeviceId, bool, bool)> = BTreeSet::new();
@@ -665,10 +701,10 @@ fn can_exchange_vpnv4(topo: &Topology, eg_pe: DeviceId, in_pe: DeviceId) -> bool
             continue;
         };
         for peer in &udev.bgp_peers {
-            if !peer.established || !peer.families.iter().any(|f| f == "inet-vpn") {
+            if !peer.established || !peer.families.iter().any(|f| f == family) {
                 continue;
             }
-            let Some(&v) = ip_owner.get(&peer.peer_ip) else {
+            let Some(v) = peer_owner(peer) else {
                 continue;
             };
             if v == u {
@@ -677,8 +713,8 @@ fn can_exchange_vpnv4(topo: &Topology, eg_pe: DeviceId, in_pe: DeviceId) -> bool
             let rev_established = topo.devices.get(&v).is_some_and(|vdev| {
                 vdev.bgp_peers.iter().any(|vp| {
                     vp.established
-                        && vp.families.iter().any(|f| f == "inet-vpn")
-                        && ip_owner.get(&vp.peer_ip) == Some(&u)
+                        && vp.families.iter().any(|f| f == family)
+                        && peer_owner(vp) == Some(u)
                 })
             });
             if !rev_established {
@@ -690,14 +726,15 @@ fn can_exchange_vpnv4(topo: &Topology, eg_pe: DeviceId, in_pe: DeviceId) -> bool
             if from_ibgp && peer.is_ibgp && !from_client && !to_client {
                 continue;
             }
-            let next_from_client = peer.is_ibgp && topo.devices.get(&v).is_some_and(|vdev| {
-                vdev.bgp_peers.iter().any(|vp| {
-                    vp.established
-                        && vp.families.iter().any(|f| f == "inet-vpn")
-                        && vp.cluster_id.is_some()
-                        && ip_owner.get(&vp.peer_ip) == Some(&u)
-                })
-            });
+            let next_from_client = peer.is_ibgp
+                && topo.devices.get(&v).is_some_and(|vdev| {
+                    vdev.bgp_peers.iter().any(|vp| {
+                        vp.established
+                            && vp.families.iter().any(|f| f == family)
+                            && vp.cluster_id.is_some()
+                            && peer_owner(vp) == Some(u)
+                    })
+                });
             let state = (v, peer.is_ibgp, next_from_client);
             if visited.insert(state) {
                 q.push_back(state);
@@ -711,6 +748,8 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
     // Clear only LDP & L3VPN routes + LFIB so multi-round convergence preserves OSPF/IS-IS/RIP/BGP
     for dev in topo.devices.values_mut() {
         dev.dynamic_routes
+            .retain(|r| !matches!(r.protocol, RoutingProtocol::Ldp | RoutingProtocol::L3Vpn));
+        dev.dynamic_routes_v6
             .retain(|r| !matches!(r.protocol, RoutingProtocol::Ldp | RoutingProtocol::L3Vpn));
         dev.mpls_lfib.clear();
     }
@@ -987,7 +1026,7 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
                         continue;
                     }
                     let in_dev = &topo.devices[&in_pe];
-                    if !can_exchange_vpnv4(topo, eg_pe, in_pe) {
+                    if !can_exchange_vpn_family(topo, eg_pe, in_pe, "inet-vpn") {
                         continue;
                     }
 
@@ -1054,6 +1093,163 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
         }
     }
 
+    // 6PE: install MPLS LFIB entry for label 2 (IPv6 Explicit Null -> Pop) on egress PEs
+    // with `protocols mpls ipv6-tunneling` configured.
+    for &u in &ldp_nodes {
+        if has_mpls_ipv6_tunneling(&topo.devices[&u]) {
+            lfib_map.entry(u).or_default().insert(
+                2,
+                MplsLfibEntry {
+                    in_label: 2,
+                    prefix: Ipv4Cidr {
+                        addr: Ipv4Addr::UNSPECIFIED,
+                        prefix_len: 0,
+                    },
+                    action: MplsAction::Pop {
+                        next_hop_ip: Ipv4Addr::UNSPECIFIED,
+                        egress_if: String::new(),
+                    },
+                },
+            );
+        }
+    }
+
+    // 6VPE (RFC 4659): exchange VRF IPv6 routes between PEs with RD + matching vrf-target (RT)
+    // + bidirectionally established MP-BGP (`family inet6-vpn unicast`) + IPv4 LDP LSP in `inet.3`.
+    let mut vpn_routes_v6: BTreeMap<DeviceId, Vec<DynamicRouteV6>> = BTreeMap::new();
+    for &eg_pe in &pe_ids {
+        let eg_dev = &topo.devices[&eg_pe];
+        let Some(eg_lo) = loopback_of(eg_dev) else {
+            continue;
+        };
+
+        for (eg_vrf_name, eg_ri) in &eg_dev.routing_instances {
+            if eg_ri.instance_type != InstanceType::Vrf
+                || eg_ri.route_distinguisher.is_none()
+                || eg_ri.vrf_export_targets.is_empty()
+            {
+                continue;
+            }
+            let mut exported_nets_v6: BTreeMap<Ipv6Cidr, (Vec<u32>, u32, u32)> = BTreeMap::new();
+            for ifn in &eg_ri.interfaces {
+                if let Some(iface) = eg_dev.interfaces.get(ifn) {
+                    if iface.is_up() {
+                        for c in &iface.ipv6 {
+                            if !is_ipv6_link_local(c.addr) {
+                                exported_nets_v6
+                                    .entry(ipv6_network_cidr(*c))
+                                    .or_insert_with(|| (Vec::new(), 100, 0));
+                            }
+                        }
+                    }
+                }
+            }
+            for sr in static_routes_v6_in_vrf(eg_dev, Some(eg_vrf_name)) {
+                exported_nets_v6
+                    .entry(ipv6_network_cidr(sr.prefix))
+                    .or_insert_with(|| (Vec::new(), 100, 0));
+            }
+            for dr in &eg_dev.dynamic_routes_v6 {
+                if dr.vrf.as_deref() == Some(eg_vrf_name.as_str())
+                    && !matches!(dr.protocol, RoutingProtocol::L3Vpn | RoutingProtocol::Ldp)
+                {
+                    exported_nets_v6
+                        .entry(ipv6_network_cidr(dr.prefix))
+                        .or_insert_with(|| (dr.as_path.clone(), dr.local_pref, dr.med));
+                }
+            }
+
+            for (prefix_v6, (orig_as_path, orig_lp, orig_med)) in exported_nets_v6 {
+                let idx = svc_counter.entry(eg_pe).or_insert(0);
+                let svc_label = 500_000 + *idx;
+                *idx += 1;
+
+                lfib_map.entry(eg_pe).or_default().insert(
+                    svc_label,
+                    MplsLfibEntry {
+                        in_label: svc_label,
+                        prefix: Ipv4Cidr {
+                            addr: Ipv4Addr::UNSPECIFIED,
+                            prefix_len: 0,
+                        },
+                        action: MplsAction::PopVrf {
+                            vrf_name: eg_vrf_name.clone(),
+                            dst_prefix: Ipv4Cidr {
+                                addr: Ipv4Addr::UNSPECIFIED,
+                                prefix_len: 0,
+                            },
+                        },
+                    },
+                );
+
+                for &in_pe in &pe_ids {
+                    if in_pe == eg_pe {
+                        continue;
+                    }
+                    let in_dev = &topo.devices[&in_pe];
+                    if !can_exchange_vpn_family(topo, eg_pe, in_pe, "inet6-vpn") {
+                        continue;
+                    }
+                    if resolve_igp_for_fec(in_dev, eg_lo).is_none() {
+                        continue;
+                    }
+                    let Some((out_if, out_nh_v4, mut stack)) = ldp_routes
+                        .get(&in_pe)
+                        .and_then(|rs| rs.iter().find(|r| r.prefix.addr == eg_lo))
+                        .map(|r| {
+                            (
+                                r.egress_if.clone(),
+                                r.next_hop_ip,
+                                r.mpls_push_labels.clone(),
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    stack.push(svc_label);
+
+                    for (in_vrf_name, in_ri) in &in_dev.routing_instances {
+                        if in_ri.instance_type != InstanceType::Vrf
+                            || in_ri.route_distinguisher.is_none()
+                        {
+                            continue;
+                        }
+                        let rt_match = eg_ri
+                            .vrf_export_targets
+                            .iter()
+                            .any(|t| in_ri.vrf_import_targets.contains(t));
+                        if rt_match {
+                            let beaten_by_local_vrf_bgp = in_dev.dynamic_routes_v6.iter().any(|r| {
+                                r.protocol == RoutingProtocol::Bgp
+                                    && r.vrf.as_deref() == Some(in_vrf_name.as_str())
+                                    && r.prefix == prefix_v6
+                                    && (r.local_pref, Reverse(r.as_path.len()))
+                                        >= (orig_lp, Reverse(orig_as_path.len()))
+                            });
+                            if beaten_by_local_vrf_bgp {
+                                continue;
+                            }
+                            vpn_routes_v6.entry(in_pe).or_default().push(DynamicRouteV6 {
+                                protocol: RoutingProtocol::L3Vpn,
+                                prefix: prefix_v6,
+                                next_hop_ip: out_nh_v4.to_ipv6_mapped(),
+                                egress_if: out_if.clone(),
+                                preference: 170,
+                                metric: 1,
+                                vrf: Some(in_vrf_name.clone()),
+                                mpls_push_labels: stack.clone(),
+                                as_path: orig_as_path.clone(),
+                                local_pref: orig_lp,
+                                med: orig_med,
+                                ecmp_next_hops: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for (did, lfib) in lfib_map {
         if let Some(mdev) = topo.devices.get_mut(&did) {
             mdev.mpls_lfib = lfib;
@@ -1067,6 +1263,11 @@ pub fn recompute_ldp_mpls_and_l3vpn(topo: &mut Topology) {
     for (did, rs) in vpn_routes {
         if let Some(mdev) = topo.devices.get_mut(&did) {
             mdev.dynamic_routes.extend(rs);
+        }
+    }
+    for (did, rs) in vpn_routes_v6 {
+        if let Some(mdev) = topo.devices.get_mut(&did) {
+            mdev.dynamic_routes_v6.extend(rs);
         }
     }
 }

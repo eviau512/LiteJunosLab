@@ -4,13 +4,14 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+use junos_core::engine::PingOptionsV6;
 use junos_core::labs::{all_labs, build_lab, verify_lab};
 use junos_core::{
     execute_cli_line, recompute_control_plane, CliSession, DeviceId, DeviceKind, DhcpOp,
-    DhcpPacket, DnsOp, DnsPacket, EmbeddedFlowV4, EmbeddedFlowV6, EspHeader, EthernetFrame,
-    HostState, IcmpPacket, InFlightPacket, Ipv4Cidr, Ipv4Packet, Ipv6Cidr, Ipv6Packet, L2Payload,
-    L3Payload, MacAddr, PacketTraceRecord, ServiceProto, SimEngine, SimMode, SwitchOsMode,
-    Topology,
+    DhcpPacket, DnsOp, DnsPacket, DynamicRouteV6, EmbeddedFlowV4, EmbeddedFlowV6, EspHeader,
+    EthernetFrame, HostState, IcmpPacket, InFlightPacket, Ipv4Cidr, Ipv4Packet, Ipv6Cidr,
+    Ipv6Packet, L2Payload, L3Payload, MacAddr, MplsAction, MplsLfibEntry, PacketTraceRecord,
+    RoutingProtocol, ServiceProto, SimEngine, SimMode, SwitchOsMode, Topology,
 };
 use junos_gui::app_state::{sim_auto_step_interval, LabApp, PendingDiscardAction};
 use junos_gui::canvas::{
@@ -3113,4 +3114,488 @@ fn t0_12_pc_ssh_and_serial_pager_swallows_non_pager_keys() {
     );
     assert!(!pc_win.serial_session.is_paging());
     assert!(pc_win.serial_input.is_empty());
+}
+
+fn verify_ipv6_l4_checksum_bytes(src_ip: &[u8], dst_ip: &[u8], next_hdr: u8, l4: &[u8]) -> bool {
+    let mut pseudo = Vec::with_capacity(40 + l4.len() + 1);
+    pseudo.extend_from_slice(src_ip);
+    pseudo.extend_from_slice(dst_ip);
+    pseudo.extend_from_slice(&(l4.len() as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, next_hdr]);
+    pseudo.extend_from_slice(l4);
+    if pseudo.len() % 2 == 1 {
+        pseudo.push(0);
+    }
+    let mut sum: u32 = 0;
+    for c in pseudo.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    (sum as u16) == 0xffff
+}
+
+#[test]
+fn e2e_ipv6_over_mpls_6pe_6vpe_inspector_osi_and_pcap_wire_verification() {
+    let mut all_traces: Vec<PacketTraceRecord> = Vec::new();
+
+    // 1. Real SimEngine 6PE (Push [100, 2] -> P1 PHP [2] -> PE2 Pop Explicit Null Label 2)
+    {
+        let mut topo = Topology::new();
+        let ce1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let pe1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+        let p1 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
+        let ce2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
+        topo.connect(ce1, "ge-0/0/0", pe1, "ge-0/0/0").unwrap();
+        topo.connect(pe1, "ge-0/0/1", p1, "ge-0/0/0").unwrap();
+        topo.connect(p1, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
+        topo.connect(pe2, "ge-0/0/1", ce2, "ge-0/0/0").unwrap();
+
+        configure_junos_cli(
+            &mut topo,
+            ce1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::2/64",
+                "set routing-options rib inet6.0 static route 2001:db8:2::/64 next-hop 2001:db8:1::1",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            pe1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.12.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            p1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            pe2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.23.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            ce2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:2::2/64",
+                "set routing-options rib inet6.0 static route 2001:db8:1::/64 next-hop 2001:db8:2::1",
+            ],
+        );
+
+        topo.devices.get_mut(&pe1).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::Bgp,
+            prefix: "2001:db8:2::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: Ipv4Addr::new(10, 0, 12, 2).to_ipv6_mapped(),
+            egress_if: "ge-0/0/1".into(),
+            preference: 170,
+            metric: 0,
+            vrf: None,
+            mpls_push_labels: vec![100, 2],
+            as_path: vec![65002],
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
+            100,
+            MplsLfibEntry {
+                in_label: 100,
+                prefix: "10.0.23.2/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Pop {
+                    next_hop_ip: Ipv4Addr::new(10, 0, 23, 2),
+                    egress_if: "ge-0/0/1".into(),
+                },
+            },
+        );
+        topo.devices.get_mut(&pe2).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::Bgp,
+            prefix: "2001:db8:1::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: Ipv4Addr::new(10, 0, 23, 1).to_ipv6_mapped(),
+            egress_if: "ge-0/0/0".into(),
+            preference: 170,
+            metric: 0,
+            vrf: None,
+            mpls_push_labels: vec![200, 2],
+            as_path: vec![65001],
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
+            200,
+            MplsLfibEntry {
+                in_label: 200,
+                prefix: "10.0.12.1/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Pop {
+                    next_hop_ip: Ipv4Addr::new(10, 0, 12, 1),
+                    egress_if: "ge-0/0/0".into(),
+                },
+            },
+        );
+
+        let mut eng = SimEngine::new();
+        eng.mode = SimMode::Realtime;
+        // Warm ARP/NDP caches cleanly with first ping, then capture clean Simulation Mode trace
+        let warm = eng.run_ping_v6(&mut topo, ce1, "2001:db8:2::2".parse().unwrap(), 1);
+        assert_eq!(warm.received, 1);
+
+        eng.trace_log.clear();
+        eng.mode = SimMode::Simulation;
+        let _ = eng.run_ping_v6(&mut topo, ce1, "2001:db8:2::2".parse().unwrap(), 1);
+        step_sim_to_completion(&mut eng, &mut topo, 48);
+
+        let mut saw_push_osi = false;
+        let mut saw_php_osi = false;
+        let mut saw_explicit_null_pop_osi = false;
+        let mut saw_ipv6_l3_under_mpls = false;
+
+        for rec in &eng.trace_log {
+            let rows = build_osi_layer_comparison(rec);
+            let l25 = rows.iter().find(|r| r.layer.contains("2.5")).unwrap();
+            let l3 = rows.iter().find(|r| r.layer.contains("Layer 3")).unwrap();
+            if rec.device_id == pe1
+                && l25
+                    .change_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("MPLS Push") && n.contains("100") && n.contains("Explicit Null"))
+            {
+                saw_push_osi = true;
+                assert!(
+                    l25.outbound.contains("Label=100")
+                        && l25.outbound.contains("Label=2 (Explicit Null)")
+                        && l25.outbound.contains("S=0")
+                        && l25.outbound.contains("S=1"),
+                    "PE1 Layer 2.5 outbound must render full 6PE dual-label stack: {}",
+                    l25.outbound
+                );
+                assert!(
+                    l3.outbound.contains("IPv6: 2001:db8:1::2 -> 2001:db8:2::2")
+                        && l3.outbound.contains("HopLimit="),
+                    "PE1 Layer 3 must show inner IPv6 src->dst & HopLimit: {}",
+                    l3.outbound
+                );
+                saw_ipv6_l3_under_mpls = true;
+            }
+            if rec.device_id == p1
+                && l25
+                    .change_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("MPLS PHP") && n.contains("100"))
+            {
+                saw_php_osi = true;
+                assert!(
+                    l25.outbound.contains("Label=2 (Explicit Null)") && l25.outbound.contains("S=1"),
+                    "P1 PHP outbound must preserve Label 2 (Explicit Null): {}",
+                    l25.outbound
+                );
+            }
+            if rec.device_id == pe2
+                && l25
+                    .change_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Explicit Null (2)"))
+            {
+                saw_explicit_null_pop_osi = true;
+            }
+        }
+        assert!(saw_push_osi, "Inspector missed 6PE MPLS Push [100 -> 2 (Explicit Null)]");
+        assert!(saw_php_osi, "Inspector missed 6PE MPLS PHP (Pop Label=100)");
+        assert!(saw_explicit_null_pop_osi, "Inspector missed 6PE MPLS Pop Explicit Null (2)");
+        assert!(saw_ipv6_l3_under_mpls, "Inspector missed inner IPv6 Layer 3 under MPLS");
+        all_traces.extend(eng.trace_log);
+    }
+
+    // 2. Real SimEngine 6VPE (Push [300, 16] -> P1 Swap 300->301 -> P2 PHP [16] -> PE2 PopVrf)
+    //    plus an ICMPv6 Packet Too Big (Type 2 Code 0) trace for .pcap verification!
+    {
+        let mut topo = Topology::new();
+        let ce1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let pe1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+        let p1 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
+        let ce2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
+        topo.connect(ce1, "ge-0/0/0", pe1, "ge-0/0/0").unwrap();
+        topo.connect(pe1, "ge-0/0/1", p1, "ge-0/0/0").unwrap();
+        topo.connect(p1, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
+        topo.connect(pe2, "ge-0/0/1", ce2, "ge-0/0/0").unwrap();
+
+        configure_junos_cli(
+            &mut topo,
+            ce1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:b1::2/64",
+                "set routing-options rib inet6.0 static route 2001:db8:b2::/64 next-hop 2001:db8:b1::1",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            pe1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:b1::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.2.12.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set routing-instances V6VPN instance-type vrf",
+                "set routing-instances V6VPN interface ge-0/0/0.0",
+                "set routing-instances V6VPN route-distinguisher 65000:66",
+                "set routing-instances V6VPN vrf-target target:65000:66",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            p1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.12.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.2.23.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            pe2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.2.23.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 mtu 1400",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:b2::1/64",
+                "set routing-instances V6VPN instance-type vrf",
+                "set routing-instances V6VPN interface ge-0/0/1.0",
+                "set routing-instances V6VPN route-distinguisher 65000:66",
+                "set routing-instances V6VPN vrf-target target:65000:66",
+            ],
+        );
+        configure_junos_cli(
+            &mut topo,
+            ce2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:b2::2/64",
+                "set routing-options rib inet6.0 static route 2001:db8:b1::/64 next-hop 2001:db8:b2::1",
+            ],
+        );
+
+        topo.devices.get_mut(&pe1).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::L3Vpn,
+            prefix: "2001:db8:b2::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: Ipv4Addr::new(10, 2, 12, 2).to_ipv6_mapped(),
+            egress_if: "ge-0/0/1".into(),
+            preference: 170,
+            metric: 0,
+            vrf: Some("V6VPN".into()),
+            mpls_push_labels: vec![300, 16],
+            as_path: Vec::new(),
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
+            300,
+            MplsLfibEntry {
+                in_label: 300,
+                prefix: "10.2.23.2/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Pop {
+                    next_hop_ip: Ipv4Addr::new(10, 2, 23, 2),
+                    egress_if: "ge-0/0/1".into(),
+                },
+            },
+        );
+        topo.devices.get_mut(&pe2).unwrap().mpls_lfib.insert(
+            16,
+            MplsLfibEntry {
+                in_label: 16,
+                prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::PopVrf {
+                    vrf_name: "V6VPN".into(),
+                    dst_prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                },
+            },
+        );
+        topo.devices.get_mut(&pe2).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::L3Vpn,
+            prefix: "2001:db8:b1::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: Ipv4Addr::new(10, 2, 23, 1).to_ipv6_mapped(),
+            egress_if: "ge-0/0/0".into(),
+            preference: 170,
+            metric: 0,
+            vrf: Some("V6VPN".into()),
+            mpls_push_labels: vec![400, 17],
+            as_path: Vec::new(),
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
+            400,
+            MplsLfibEntry {
+                in_label: 400,
+                prefix: "10.2.12.1/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Pop {
+                    next_hop_ip: Ipv4Addr::new(10, 2, 12, 1),
+                    egress_if: "ge-0/0/0".into(),
+                },
+            },
+        );
+        topo.devices.get_mut(&pe1).unwrap().mpls_lfib.insert(
+            17,
+            MplsLfibEntry {
+                in_label: 17,
+                prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::PopVrf {
+                    vrf_name: "V6VPN".into(),
+                    dst_prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                },
+            },
+        );
+
+        let mut eng = SimEngine::new();
+        // Warm ARP/NDP caches, then capture both normal 6VPE PopVrf AND oversized 6VPE PTB!
+        assert_eq!(
+            eng.run_ping_v6(&mut topo, ce1, "2001:db8:b2::2".parse().unwrap(), 1)
+                .received,
+            1
+        );
+        eng.trace_log.clear();
+        assert_eq!(
+            eng.run_ping_v6(&mut topo, ce1, "2001:db8:b2::2".parse().unwrap(), 1)
+                .received,
+            1
+        );
+        let ptb_vrf = eng.run_ping_v6_with_options(
+            &mut topo,
+            ce1,
+            "2001:db8:b2::2".parse().unwrap(),
+            &PingOptionsV6 {
+                count: 1,
+                payload_size: Some(1440),
+                do_not_fragment: true,
+                ..PingOptionsV6::default()
+            },
+        );
+        assert_eq!(ptb_vrf.received, 0);
+        assert!(
+            ptb_vrf
+                .lines
+                .iter()
+                .any(|l| l.contains("Packet too big (ICMPv6 type 2, code 0, MTU=1400)")),
+            "6VPE CE1 must receive ICMPv6 Packet Too Big back across MPLS core: {:?}",
+            ptb_vrf.lines
+        );
+        let saw_popvrf_osi = eng.trace_log.iter().any(|rec| {
+            rec.device_id == pe2
+                && build_osi_layer_comparison(rec)
+                    .iter()
+                    .find(|r| r.layer.contains("2.5"))
+                    .is_some_and(|l25| {
+                        l25.inbound.contains("Label=16")
+                            && l25
+                                .change_note
+                                .as_deref()
+                                .is_some_and(|n| n.contains("MPLS PopVrf (Label=16)"))
+                    })
+        });
+        assert!(saw_popvrf_osi, "Inspector must decode 6VPE MPLS PopVrf (Label=16)");
+        all_traces.extend(eng.trace_log);
+    }
+
+    // 3. Export ALL traces to `.pcap` and verify wire-format Ethernet + 0x8847 MPLS shims
+    //    + 40-byte IPv6 header + valid RFC 1071 IPv6 pseudo-header ICMPv6 checksum!
+    let pcap = export_traces_to_pcap(&all_traces);
+    assert!(pcap.len() > 24);
+    let mut off = 24usize;
+    let mut saw_mpls_6pe_dual = false;
+    let mut saw_mpls_6pe_explicit_null_only = false;
+    let mut saw_mpls_6vpe_dual = false;
+    let mut saw_icmpv6_ptb_type2 = false;
+
+    while off < pcap.len() {
+        let incl_len = u32::from_le_bytes(pcap[off + 8..off + 12].try_into().unwrap()) as usize;
+        off += 16;
+        let frame = &pcap[off..off + incl_len];
+        off += incl_len;
+
+        let mut cursor = 12usize;
+        let mut ethertype = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]);
+        cursor += 2;
+        if ethertype == 0x8100 {
+            cursor += 2;
+            ethertype = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]);
+            cursor += 2;
+        }
+        let mut labels = Vec::new();
+        if ethertype == 0x8847 {
+            let mut bos = false;
+            while !bos {
+                assert!(cursor + 4 <= frame.len(), "truncated MPLS shim");
+                let shim = u32::from_be_bytes(frame[cursor..cursor + 4].try_into().unwrap());
+                let label = (shim >> 12) & 0x000f_ffff;
+                bos = ((shim >> 8) & 1) == 1;
+                labels.push((label, bos));
+                cursor += 4;
+            }
+            // Inner packet MUST be IPv6 (version nibble == 6)
+            assert_eq!(
+                frame[cursor] >> 4,
+                6,
+                "IPv6-over-MPLS frame must have IPv6 version nibble 6 immediately after MPLS stack"
+            );
+            if labels == [(100, false), (2, true)] {
+                saw_mpls_6pe_dual = true;
+            }
+            if labels == [(2, true)] {
+                saw_mpls_6pe_explicit_null_only = true;
+            }
+            if labels == [(300, false), (16, true)] {
+                saw_mpls_6vpe_dual = true;
+            }
+            ethertype = 0x86dd;
+        }
+
+        if ethertype == 0x86dd {
+            assert!(frame.len() - cursor >= 40, "truncated IPv6 header");
+            assert_eq!(frame[cursor] >> 4, 6);
+            let payload_len = u16::from_be_bytes([frame[cursor + 4], frame[cursor + 5]]) as usize;
+            let nh = frame[cursor + 6];
+            let src_ip = &frame[cursor + 8..cursor + 24];
+            let dst_ip = &frame[cursor + 24..cursor + 40];
+            let l4 = &frame[cursor + 40..];
+            assert_eq!(payload_len, l4.len(), "IPv6 payload_len mismatch");
+            if nh == 58 {
+                assert!(
+                    verify_ipv6_l4_checksum_bytes(src_ip, dst_ip, 58, l4),
+                    "Invalid RFC 1071 IPv6 pseudo-header ICMPv6 checksum (labels={labels:?})"
+                );
+                if l4[0] == 2 && l4[1] == 0 {
+                    let mtu = u32::from_be_bytes(l4[4..8].try_into().unwrap());
+                    assert_eq!(mtu, 1400, "ICMPv6 Packet Too Big MTU field must be 1400");
+                    saw_icmpv6_ptb_type2 = true;
+                }
+            }
+        }
+    }
+
+    assert!(saw_mpls_6pe_dual, ".pcap missing 6PE dual-label [100(S=0), 2(S=1)] IPv6 frame");
+    assert!(
+        saw_mpls_6pe_explicit_null_only,
+        ".pcap missing 6PE PHP'd [2(S=1)] Explicit Null IPv6 frame"
+    );
+    assert!(saw_mpls_6vpe_dual, ".pcap missing 6VPE dual-label [300(S=0), 16(S=1)] IPv6 frame");
+    assert!(
+        saw_icmpv6_ptb_type2,
+        ".pcap missing valid ICMPv6 Packet Too Big (Type 2 Code 0, MTU=1400) frame"
+    );
 }

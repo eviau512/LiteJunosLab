@@ -1,8 +1,10 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use junos_core::engine::{
-    format_forwarding_table_with_options, format_routing_table_with_options, MAX_TRACE_LOG_ENTRIES,
+    format_forwarding_table_with_options, format_routing_table_with_options, PingOptionsV6,
+    MAX_TRACE_LOG_ENTRIES,
 };
+use junos_core::host::{browser_fetch, BrowserFetchResult};
 use junos_core::packet::{IcmpPacket, L2Payload, L3Payload, ServiceProto};
 use junos_core::protocols::types::{
     DynamicRoute, DynamicRouteV6, MplsAction, MplsLfibEntry, RoutingProtocol,
@@ -4775,4 +4777,1166 @@ fn test_t0_05_probe_service_with_options_vrf_and_source_ip() {
         )
         .expect("VRF-A Telnet probe with source 10.50.1.1 must succeed");
     assert_eq!(telnet_resp, ce);
+}
+
+#[test]
+fn s41a_ipv6_ping_options_mtu_ptb_tos_bypass_routing_and_traceroute() {
+    let mut topo = Topology::new();
+    let mut engine = SimEngine::new();
+    let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+    let r2 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+    let r3 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+    topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+    topo.connect(r2, "ge-0/0/1", r3, "ge-0/0/0").unwrap();
+
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r1,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::1/64",
+            "set routing-options rib inet6.0 static route 2001:db8:23::/64 next-hop 2001:db8:12::2",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::2/64",
+            "set interfaces ge-0/0/1 mtu 1400",
+            "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:23::1/64",
+        ],
+    );
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r3,
+        &[
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:23::2/64",
+            "set routing-options rib inet6.0 static route 2001:db8:12::/64 next-hop 2001:db8:23::1",
+        ],
+    );
+
+    let r2_ip: Ipv6Addr = "2001:db8:12::2".parse().unwrap();
+    let r3_ip: Ipv6Addr = "2001:db8:23::2".parse().unwrap();
+
+    // 1. Path MTU / Do-Not-Fragment: payload_size=1450 + 48 = 1498 > 1400 on R2 ge-0/0/1
+    //    MUST drop at R2 and return ICMPv6 Packet Too Big Type 2 Code 0 (MTU=1400) to R1!
+    engine.trace_log.clear();
+    let ptb_res = engine.run_ping_v6_with_options(
+        &mut topo,
+        r1,
+        r3_ip,
+        &PingOptionsV6 {
+            count: 1,
+            payload_size: Some(1450),
+            do_not_fragment: true,
+            ..PingOptionsV6::default()
+        },
+    );
+    assert_eq!(ptb_res.received, 0);
+    let ptb_joined = ptb_res.lines.join("\n");
+    assert!(
+        ptb_joined.contains("Packet too big (ICMPv6 type 2, code 0, MTU=1400)"),
+        "Expected ICMPv6 Packet Too Big Type 2 Code 0 (MTU=1400):\n{ptb_joined}"
+    );
+    let saw_ptb_trace = engine.trace_log.iter().any(|r| {
+        r.device_id == r1
+            && matches!(
+                &r.inbound_frame.payload,
+                L2Payload::Ipv6(ip6)
+                    if matches!(ip6.payload, L3Payload::Icmp(IcmpPacket::PacketTooBig { mtu: 1400 }))
+            )
+            && r.inbound_frame.icmp_embedded_v6.is_some()
+    });
+    assert!(
+        saw_ptb_trace,
+        "R1 must receive real ICMPv6 PacketTooBig {{ mtu: 1400 }} frame with embedded original IPv6 flow"
+    );
+
+    // 2. `tos` (DSCP = tos >> 2): stamp DSCP=46 (EF, tos=184) and enforce via Junos family inet6 filter
+    cfg_commit(
+        &mut topo,
+        &mut engine,
+        r2,
+        &[
+            "set firewall family inet6 filter ONLY-EF-V6 term drop-non-ef from dscp ef except",
+            "set firewall family inet6 filter ONLY-EF-V6 term drop-non-ef then discard",
+            "set firewall family inet6 filter ONLY-EF-V6 term allow-ef then accept",
+            "set interfaces ge-0/0/0 unit 0 family inet6 filter input ONLY-EF-V6",
+        ],
+    );
+    let be_drop = engine.run_ping_v6_with_options(
+        &mut topo,
+        r1,
+        r3_ip,
+        &PingOptionsV6 {
+            count: 1,
+            ..PingOptionsV6::default()
+        },
+    );
+    assert_eq!(
+        be_drop.received, 0,
+        "BE IPv6 ping (tos=None) must be dropped by `from dscp ef except`"
+    );
+
+    engine.trace_log.clear();
+    let ef_ok = engine.run_ping_v6_with_options(
+        &mut topo,
+        r1,
+        r3_ip,
+        &PingOptionsV6 {
+            count: 1,
+            tos: Some(184),
+            egress_interface: Some("ge-0/0/0.0".into()),
+            ..PingOptionsV6::default()
+        },
+    );
+    assert_eq!(
+        ef_ok.received, 1,
+        "EF IPv6 ping (tos=184 -> dscp=46) must pass: {:?}",
+        ef_ok.lines
+    );
+    assert!(
+        engine
+            .trace_log
+            .iter()
+            .any(|r| r.device_id == r3 && r.inbound_frame.dscp == 46),
+        "R3 must receive IPv6 frame stamped with dscp=46"
+    );
+
+    // 3. `bypass_routing`: succeeds to directly connected R2, fails to routed R3
+    let bypass_direct = engine.run_ping_v6_with_options(
+        &mut topo,
+        r1,
+        r2_ip,
+        &PingOptionsV6 {
+            count: 1,
+            tos: Some(184),
+            bypass_routing: true,
+            ..PingOptionsV6::default()
+        },
+    );
+    assert_eq!(
+        bypass_direct.received, 1,
+        "bypass_routing to directly connected R2 must succeed: {:?}",
+        bypass_direct.lines
+    );
+    let bypass_routed = engine.run_ping_v6_with_options(
+        &mut topo,
+        r1,
+        r3_ip,
+        &PingOptionsV6 {
+            count: 1,
+            tos: Some(184),
+            bypass_routing: true,
+            ..PingOptionsV6::default()
+        },
+    );
+    assert_eq!(bypass_routed.received, 0);
+    assert!(
+        bypass_routed
+            .lines
+            .iter()
+            .any(|l| l.contains("bypass-routing")),
+        "bypass_routing to non-direct R3 must fail with bypass-routing error: {:?}",
+        bypass_routed.lines
+    );
+
+    // 4. `run_traceroute_v6_with_options`: honors `tos` (passes EF-only filter) & `bypass_routing`
+    let tr_ef = engine.run_traceroute_v6_with_options(
+        &mut topo,
+        r1,
+        r3_ip,
+        8,
+        None,
+        None,
+        Some(184),
+        Some("ge-0/0/0.0"),
+        false,
+    );
+    assert!(tr_ef.reached, "IPv6 traceroute with tos=184 must reach R3: {tr_ef:?}");
+    assert_eq!(tr_ef.hops.len(), 2);
+    assert_eq!(tr_ef.hops[0].responder, Some(r2_ip));
+    assert_eq!(tr_ef.hops[1].responder, Some(r3_ip));
+
+    let tr_bypass = engine.run_traceroute_v6_with_options(
+        &mut topo,
+        r1,
+        r3_ip,
+        8,
+        None,
+        None,
+        Some(184),
+        None,
+        true,
+    );
+    assert!(
+        !tr_bypass.reached,
+        "IPv6 traceroute with bypass_routing=true to non-direct R3 must fail"
+    );
+}
+
+#[test]
+fn s41a_probe_service_v6_with_options_vrf_srx_host_inbound_junos_host_and_lo0() {
+    // Part A: VRF-scoped IPv6 SSH & Telnet with explicit source IPv6 validation
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let pe = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let ce = topo.add_device(DeviceKind::Router, [200.0, 0.0]);
+        topo.connect(pe, "ge-0/0/0", ce, "ge-0/0/0").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe,
+            &[
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:ff::1/128",
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:50::1/64",
+                "set routing-instances VRF-V6 instance-type virtual-router",
+                "set routing-instances VRF-V6 interface ge-0/0/0.0",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            ce,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:50::2/64",
+                "set system services ssh",
+                "set system services telnet",
+            ],
+        );
+
+        let dst: Ipv6Addr = "2001:db8:50::2".parse().unwrap();
+        let global_src: Ipv6Addr = "2001:db8:ff::1".parse().unwrap();
+        let vrf_src: Ipv6Addr = "2001:db8:50::1".parse().unwrap();
+
+        assert!(
+            engine
+                .probe_service_v6_with_options(
+                    &mut topo,
+                    pe,
+                    dst,
+                    ServiceProto::Ssh,
+                    22,
+                    "ssh admin@2001:db8:50::2",
+                    None,
+                    None,
+                )
+                .is_err(),
+            "Global table IPv6 SSH probe to VRF-only target must fail"
+        );
+        assert!(
+            engine
+                .probe_service_v6_with_options(
+                    &mut topo,
+                    pe,
+                    dst,
+                    ServiceProto::Ssh,
+                    22,
+                    "ssh admin@2001:db8:50::2",
+                    None,
+                    Some("NO-SUCH-VRF"),
+                )
+                .is_err_and(|e| e.contains("not found")),
+            "Unknown routing-instance must error"
+        );
+        assert!(
+            engine
+                .probe_service_v6_with_options(
+                    &mut topo,
+                    pe,
+                    dst,
+                    ServiceProto::Ssh,
+                    22,
+                    "ssh admin@2001:db8:50::2",
+                    Some(global_src),
+                    Some("VRF-V6"),
+                )
+                .is_err_and(|e| e.contains("Can't assign requested address")),
+            "Source IPv6 outside VRF must fail bind check"
+        );
+
+        engine.trace_log.clear();
+        let (ssh_resp, _) = engine
+            .probe_service_v6_with_options(
+                &mut topo,
+                pe,
+                dst,
+                ServiceProto::Ssh,
+                22,
+                "ssh admin@2001:db8:50::2",
+                Some(vrf_src),
+                Some("VRF-V6"),
+            )
+            .expect("VRF-V6 IPv6 SSH probe with source must succeed");
+        assert_eq!(ssh_resp, ce);
+        assert!(
+            engine.trace_log.iter().any(|r| {
+                r.device_id == ce
+                    && matches!(
+                        &r.inbound_frame.payload,
+                        L2Payload::Ipv6(ip6) if ip6.src_ip == vrf_src && ip6.dst_ip == dst
+                    )
+            }),
+            "CE must observe explicit VRF source IPv6 2001:db8:50::1"
+        );
+
+        let (telnet_resp, _) = engine
+            .probe_service_v6_with_options(
+                &mut topo,
+                pe,
+                dst,
+                ServiceProto::Telnet,
+                23,
+                "telnet 2001:db8:50::2",
+                Some(vrf_src),
+                Some("VRF-V6"),
+            )
+            .expect("VRF-V6 IPv6 Telnet probe must succeed");
+        assert_eq!(telnet_resp, ce);
+    }
+
+    // Part B: SRX host-inbound-traffic, junos-host policy, and lo0 IPv6 filter enforcement
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let srx = topo.add_device(DeviceKind::Srx, [200.0, 0.0]);
+        topo.connect(r1, "ge-0/0/0", srx, "ge-0/0/0").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &["set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::10/64"],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set system services ssh",
+                "set system services telnet",
+                "set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services ssh",
+            ],
+        );
+
+        let srx_ip: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
+
+        // host-inbound-traffic permits ssh, denies telnet
+        assert!(
+            engine
+                .probe_service_v6_with_options(
+                    &mut topo,
+                    r1,
+                    srx_ip,
+                    ServiceProto::Ssh,
+                    22,
+                    "ssh",
+                    None,
+                    None,
+                )
+                .is_ok(),
+            "SRX host-inbound-traffic allows IPv6 SSH"
+        );
+        assert!(
+            engine
+                .probe_service_v6_with_options(
+                    &mut topo,
+                    r1,
+                    srx_ip,
+                    ServiceProto::Telnet,
+                    23,
+                    "telnet",
+                    None,
+                    None,
+                )
+                .is_err(),
+            "SRX host-inbound-traffic must deny IPv6 Telnet when only ssh is configured"
+        );
+
+        // junos-host policy denies IPv6 SSH
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "set security policies from-zone trust to-zone junos-host policy deny-ssh match source-address any destination-address any application junos-ssh",
+                "set security policies from-zone trust to-zone junos-host policy deny-ssh then deny",
+            ],
+        );
+        assert!(
+            engine
+                .probe_service_v6_with_options(
+                    &mut topo,
+                    r1,
+                    srx_ip,
+                    ServiceProto::Ssh,
+                    22,
+                    "ssh",
+                    None,
+                    None,
+                )
+                .is_err(),
+            "SRX junos-host deny policy must block IPv6 SSH"
+        );
+
+        // Flip junos-host to permit, then block via lo0 IPv6 input filter
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx,
+            &[
+                "delete security policies from-zone trust to-zone junos-host policy deny-ssh then deny",
+                "set security policies from-zone trust to-zone junos-host policy deny-ssh then permit",
+                "set firewall family inet6 filter LO0-V6 term block-ssh from next-header tcp",
+                "set firewall family inet6 filter LO0-V6 term block-ssh from destination-port 22",
+                "set firewall family inet6 filter LO0-V6 term block-ssh then discard",
+                "set firewall family inet6 filter LO0-V6 term allow-rest then accept",
+                "set interfaces lo0 unit 0 family inet6 filter input LO0-V6",
+            ],
+        );
+        assert!(
+            engine
+                .probe_service_v6_with_options(
+                    &mut topo,
+                    r1,
+                    srx_ip,
+                    ServiceProto::Ssh,
+                    22,
+                    "ssh",
+                    None,
+                    None,
+                )
+                .is_err(),
+            "SRX lo0 IPv6 input filter must block IPv6 SSH"
+        );
+
+        // Remove lo0 filter -> IPv6 SSH succeeds again
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            srx,
+            &["delete interfaces lo0 unit 0 family inet6 filter input"],
+        );
+        assert!(
+            engine
+                .probe_service_v6_with_options(
+                    &mut topo,
+                    r1,
+                    srx_ip,
+                    ServiceProto::Ssh,
+                    22,
+                    "ssh",
+                    None,
+                    None,
+                )
+                .is_ok(),
+            "IPv6 SSH must succeed once lo0 filter is removed"
+        );
+    }
+}
+
+#[test]
+fn s41a_ipv6_over_mpls_6pe_and_6vpe_push_swap_php_popvrf_ecmp_and_link_local() {
+    // Part A: 6PE (Global IPv6 over IPv4-only MPLS core: Push [100, 2] -> PHP [2] -> Explicit Null Label 2,
+    // and reverse Push [200, 2] -> Swap 200->201 -> Pop 201 + Label 2)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let ce1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let pe1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+        let p1 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
+        let ce2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
+
+        topo.connect(ce1, "ge-0/0/0", pe1, "ge-0/0/0").unwrap();
+        topo.connect(pe1, "ge-0/0/1", p1, "ge-0/0/0").unwrap();
+        topo.connect(p1, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
+        topo.connect(pe2, "ge-0/0/1", ce2, "ge-0/0/0").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            ce1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::2/64",
+                "set routing-options rib inet6.0 static route 2001:db8:2::/64 next-hop 2001:db8:1::1",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.12.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+            ],
+        );
+        // P1 is IPv4 + MPLS ONLY (zero IPv6 addresses!)
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            p1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.0.23.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.0.23.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            ce2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:2::2/64",
+                "set routing-options rib inet6.0 static route 2001:db8:1::/64 next-hop 2001:db8:2::1",
+            ],
+        );
+
+        // Install 6PE DynamicRouteV6 + MPLS LFIB (forward uses PHP leaving Label 2; return uses Swap + Pop)
+        let nh_pe1_to_p1 = Ipv4Addr::new(10, 0, 12, 2).to_ipv6_mapped();
+        let nh_pe2_to_p1 = Ipv4Addr::new(10, 0, 23, 1).to_ipv6_mapped();
+
+        topo.devices.get_mut(&pe1).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::Bgp,
+            prefix: "2001:db8:2::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: nh_pe1_to_p1,
+            egress_if: "ge-0/0/1".into(),
+            preference: 170,
+            metric: 0,
+            vrf: None,
+            mpls_push_labels: vec![100, 2],
+            as_path: vec![65002],
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        // P1 PHP for label 100 -> leaves Label 2 (IPv6 Explicit Null) for PE2
+        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
+            100,
+            MplsLfibEntry {
+                in_label: 100,
+                prefix: "10.0.23.2/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Pop {
+                    next_hop_ip: Ipv4Addr::new(10, 0, 23, 2),
+                    egress_if: "ge-0/0/1".into(),
+                },
+            },
+        );
+        // Return path: PE2 pushes [200, 2] -> P1 Swaps 200 -> 201 -> PE1 Pops 201 (and then handles Label 2)
+        topo.devices.get_mut(&pe2).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::Bgp,
+            prefix: "2001:db8:1::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: nh_pe2_to_p1,
+            egress_if: "ge-0/0/0".into(),
+            preference: 170,
+            metric: 0,
+            vrf: None,
+            mpls_push_labels: vec![200, 2],
+            as_path: vec![65001],
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
+            200,
+            MplsLfibEntry {
+                in_label: 200,
+                prefix: "10.0.12.1/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Swap {
+                    out_label: 201,
+                    next_hop_ip: Ipv4Addr::new(10, 0, 12, 1),
+                    egress_if: "ge-0/0/0".into(),
+                },
+            },
+        );
+        // PE1 pops 201 (leaving Label 2) via local delivery — wait: on PE1, 201 is swapped at P1, so PE1
+        // receives [201, 2] and pops 201 with PopVrf or let's make P1 PHP 200->Pop for return too, OR test Swap on a 2-hop P1->P2!
+        // Here on PE1, test Pop of 201 only if PE1 forwards, or even better: set P1 Swap 200->201 and PE1 PopVrf? No, 6PE is global!
+        // Let's make PE1 have Swap? No, let's test Swap explicitly in Part B (2-P core) and PHP on both directions here!
+        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
+            200,
+            MplsLfibEntry {
+                in_label: 200,
+                prefix: "10.0.12.1/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Pop {
+                    next_hop_ip: Ipv4Addr::new(10, 0, 12, 1),
+                    egress_if: "ge-0/0/0".into(),
+                },
+            },
+        );
+
+        // Clear all ARP/NDP caches to prove real IPv4 ARP queueing of MPLS-labeled IPv6 frames!
+        for d in topo.devices.values_mut() {
+            d.arp_table.clear();
+            d.arp_cache_by_if.clear();
+            d.ndp_table.clear();
+            d.ndp_cache_by_if.clear();
+        }
+
+        // Verify routing table & forwarding-table formatting on PE1
+        let rt6 = format_routing_table_with_options(&topo.devices[&pe1], Some("inet6.0"), None, Some("bgp"));
+        assert!(
+            rt6.contains("2001:db8:2::/64") && rt6.contains("::ffff:10.0.12.2") && rt6.contains("Push 100 2"),
+            "inet6.0 must show 6PE route with IPv4-mapped next-hop and Push 100 2:\n{rt6}"
+        );
+        let ft6 = format_forwarding_table_with_options(&topo.devices[&pe1], Some("inet6.0"), None, None);
+        assert!(
+            ft6.contains("Push 100 2"),
+            "forwarding-table family inet6 must include active 6PE Push 100 2 route:\n{ft6}"
+        );
+
+        // CE1 -> CE2 IPv6 ping across IPv4-only MPLS core!
+        engine.trace_log.clear();
+        let res = engine.run_ping_v6(&mut topo, ce1, "2001:db8:2::2".parse().unwrap(), 2);
+        assert_eq!(
+            res.received, 2,
+            "6PE CE1 -> CE2 IPv6 ping across IPv4-only MPLS core must succeed: {:?}",
+            res.lines
+        );
+
+        // Verify PE1 triggered IPv4 ARP for 10.0.12.2, pushed [100, 2], P1 PHP'd to [2], and PE2 delivered unwrapped IPv6!
+        assert!(
+            engine.trace_log.iter().any(|r| {
+                r.device_id == p1
+                    && matches!(&r.inbound_frame.payload, L2Payload::Arp(a) if a.target_ip == Ipv4Addr::new(10, 0, 12, 2))
+            }),
+            "PE1 must resolve IPv4-mapped 6PE next-hop via real IPv4 ARP Request"
+        );
+        assert!(
+            engine.trace_log.iter().any(|r| {
+                r.device_id == p1
+                    && r.inbound_frame.ethertype == 0x8847
+                    && r.inbound_frame.mpls_labels.len() == 2
+                    && r.inbound_frame.mpls_labels[0].label == 100
+                    && r.inbound_frame.mpls_labels[1].label == 2
+                    && matches!(&r.inbound_frame.payload, L2Payload::Ipv6(_))
+            }),
+            "P1 must receive IPv6-over-MPLS frame with EtherType 0x8847 and dual stack [100, 2]"
+        );
+        assert!(
+            engine.trace_log.iter().any(|r| {
+                r.device_id == pe2
+                    && r.inbound_frame.ethertype == 0x8847
+                    && r.inbound_frame.mpls_labels.len() == 1
+                    && r.inbound_frame.mpls_labels[0].label == 2
+                    && r.inbound_frame.mpls_labels[0].bos
+                    && matches!(&r.inbound_frame.payload, L2Payload::Ipv6(_))
+            }),
+            "PE2 must receive PHP'd IPv6-over-MPLS frame with Explicit Null Label 2 (BoS=1)"
+        );
+        assert!(
+            engine.trace_log.iter().any(|r| {
+                r.device_id == ce2
+                    && r.inbound_frame.ethertype == 0x86dd
+                    && r.inbound_frame.mpls_labels.is_empty()
+                    && matches!(&r.inbound_frame.payload, L2Payload::Ipv6(_))
+            }),
+            "CE2 must receive clean unwrapped IPv6 frame (EtherType 0x86dd)"
+        );
+
+        // Local PE2 IPv6 delivery via Explicit Null Label 2 BEFORE `top.ttl <= 1`
+        let pe2_local = engine.run_ping_v6_with_options(
+            &mut topo,
+            ce1,
+            "2001:db8:2::1".parse().unwrap(),
+            &PingOptionsV6 {
+                count: 1,
+                ttl: Some(3), // CE1(3) -> PE1 dec->2 (MPLS TTL=2) -> P1 PHP dec->1 -> PE2 receives top.ttl==1!
+                ..PingOptionsV6::default()
+            },
+        );
+        assert_eq!(
+            pe2_local.received, 1,
+            "PE2 local IPv6 delivery via Explicit Null Label 2 must succeed even when top.ttl == 1: {:?}",
+            pe2_local.lines
+        );
+    }
+
+    // Part B: 6VPE (VRF IPv6 over 2-P IPv4 MPLS core: Push [300, 16] -> P1 Swap 300->301 -> P2 PHP [16] -> PE2 PopVrf CUST-V6)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let ce1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let pe1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+        let p1 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+        let p2 = topo.add_device(DeviceKind::Router, [450.0, 0.0]);
+        let pe2 = topo.add_device(DeviceKind::Router, [600.0, 0.0]);
+        let ce2 = topo.add_device(DeviceKind::Router, [750.0, 0.0]);
+
+        topo.connect(ce1, "ge-0/0/0", pe1, "ge-0/0/0").unwrap();
+        topo.connect(pe1, "ge-0/0/1", p1, "ge-0/0/0").unwrap();
+        topo.connect(p1, "ge-0/0/1", p2, "ge-0/0/0").unwrap();
+        topo.connect(p2, "ge-0/0/1", pe2, "ge-0/0/0").unwrap();
+        topo.connect(pe2, "ge-0/0/1", ce2, "ge-0/0/0").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            ce1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:a1::2/64",
+                "set routing-options rib inet6.0 static route 2001:db8:a2::/64 next-hop 2001:db8:a1::1",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:a1::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.1.12.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+                "set routing-instances CUST-V6 instance-type vrf",
+                "set routing-instances CUST-V6 interface ge-0/0/0.0",
+                "set routing-instances CUST-V6 route-distinguisher 65000:6",
+                "set routing-instances CUST-V6 vrf-target target:65000:6",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            p1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.12.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.1.23.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            p2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.23.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet address 10.1.34.1/30",
+                "set interfaces ge-0/0/1 unit 0 family mpls",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            pe2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet address 10.1.34.2/30",
+                "set interfaces ge-0/0/0 unit 0 family mpls",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:a2::1/64",
+                "set routing-instances CUST-V6 instance-type vrf",
+                "set routing-instances CUST-V6 interface ge-0/0/1.0",
+                "set routing-instances CUST-V6 route-distinguisher 65000:6",
+                "set routing-instances CUST-V6 vrf-target target:65000:6",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            ce2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:a2::2/64",
+                "set routing-options rib inet6.0 static route 2001:db8:a1::/64 next-hop 2001:db8:a2::1",
+            ],
+        );
+
+        // Forward 6VPE: PE1 pushes [300, 16] -> P1 Swaps 300->301 -> P2 PHP 301 -> PE2 PopVrf(16, CUST-V6)
+        topo.devices.get_mut(&pe1).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::L3Vpn,
+            prefix: "2001:db8:a2::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: Ipv4Addr::new(10, 1, 12, 2).to_ipv6_mapped(),
+            egress_if: "ge-0/0/1".into(),
+            preference: 170,
+            metric: 0,
+            vrf: Some("CUST-V6".into()),
+            mpls_push_labels: vec![300, 16],
+            as_path: Vec::new(),
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
+            300,
+            MplsLfibEntry {
+                in_label: 300,
+                prefix: "10.1.34.2/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Swap {
+                    out_label: 301,
+                    next_hop_ip: Ipv4Addr::new(10, 1, 23, 2),
+                    egress_if: "ge-0/0/1".into(),
+                },
+            },
+        );
+        topo.devices.get_mut(&p2).unwrap().mpls_lfib.insert(
+            301,
+            MplsLfibEntry {
+                in_label: 301,
+                prefix: "10.1.34.2/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Pop {
+                    next_hop_ip: Ipv4Addr::new(10, 1, 34, 2),
+                    egress_if: "ge-0/0/1".into(),
+                },
+            },
+        );
+        topo.devices.get_mut(&pe2).unwrap().mpls_lfib.insert(
+            16,
+            MplsLfibEntry {
+                in_label: 16,
+                prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::PopVrf {
+                    vrf_name: "CUST-V6".into(),
+                    dst_prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                },
+            },
+        );
+
+        // Return 6VPE: PE2 pushes [400, 17] -> P2 Swaps 400->401 -> P1 PHP 401 -> PE1 PopVrf(17, CUST-V6)
+        topo.devices.get_mut(&pe2).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::L3Vpn,
+            prefix: "2001:db8:a1::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: Ipv4Addr::new(10, 1, 34, 1).to_ipv6_mapped(),
+            egress_if: "ge-0/0/0".into(),
+            preference: 170,
+            metric: 0,
+            vrf: Some("CUST-V6".into()),
+            mpls_push_labels: vec![400, 17],
+            as_path: Vec::new(),
+            local_pref: 100,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        topo.devices.get_mut(&p2).unwrap().mpls_lfib.insert(
+            400,
+            MplsLfibEntry {
+                in_label: 400,
+                prefix: "10.1.12.1/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Swap {
+                    out_label: 401,
+                    next_hop_ip: Ipv4Addr::new(10, 1, 23, 1),
+                    egress_if: "ge-0/0/0".into(),
+                },
+            },
+        );
+        topo.devices.get_mut(&p1).unwrap().mpls_lfib.insert(
+            401,
+            MplsLfibEntry {
+                in_label: 401,
+                prefix: "10.1.12.1/32".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::Pop {
+                    next_hop_ip: Ipv4Addr::new(10, 1, 12, 1),
+                    egress_if: "ge-0/0/0".into(),
+                },
+            },
+        );
+        topo.devices.get_mut(&pe1).unwrap().mpls_lfib.insert(
+            17,
+            MplsLfibEntry {
+                in_label: 17,
+                prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                action: MplsAction::PopVrf {
+                    vrf_name: "CUST-V6".into(),
+                    dst_prefix: "0.0.0.0/0".parse::<Ipv4Cidr>().unwrap(),
+                },
+            },
+        );
+
+        let vrf_rt6 = format_routing_table_with_options(
+            &topo.devices[&pe1],
+            Some("CUST-V6.inet6.0"),
+            None,
+            Some("bgp"),
+        );
+        assert!(
+            vrf_rt6.contains("2001:db8:a2::/64")
+                && vrf_rt6.contains("Push 300 16")
+                && vrf_rt6.contains("::ffff:10.1.12.2"),
+            "CUST-V6.inet6.0 must show active 6VPE L3VPN route:\n{vrf_rt6}"
+        );
+
+        let res = engine.run_ping_v6(&mut topo, ce1, "2001:db8:a2::2".parse().unwrap(), 2);
+        assert_eq!(
+            res.received, 2,
+            "6VPE CE1 -> CE2 IPv6 ping across Swap + PHP + PopVrf core must succeed: {:?}",
+            res.lines
+        );
+
+        // PE2 local VRF IPv6 delivery via PopVrf BEFORE `top.ttl <= 1`
+        let pe2_vrf_local = engine.run_ping_v6_with_options(
+            &mut topo,
+            ce1,
+            "2001:db8:a2::1".parse().unwrap(),
+            &PingOptionsV6 {
+                count: 1,
+                ttl: Some(4), // CE1(4)->PE1(3)->P1(2)->P2(1)->PE2 receives top.ttl==1!
+                ..PingOptionsV6::default()
+            },
+        );
+        assert_eq!(
+            pe2_vrf_local.received, 1,
+            "PE2 local VRF IPv6 delivery via PopVrf must succeed when top.ttl == 1: {:?}",
+            pe2_vrf_local.lines
+        );
+    }
+
+    // Part C: DynamicRouteV6 link-local `fe80::` next-hop + PC IPv6 HTTP over `dynamic_routes_v6`
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let pc = topo.add_device(DeviceKind::Pc, [0.0, 0.0]);
+        let r1 = topo.add_device(DeviceKind::Router, [150.0, 0.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+        let srv = topo.add_device(DeviceKind::Pc, [450.0, 0.0]);
+
+        topo.connect(pc, "eth0", r1, "ge-0/0/0").unwrap();
+        topo.connect(r1, "ge-0/0/1", r2, "ge-0/0/0").unwrap();
+        topo.connect(r2, "ge-0/0/1", srv, "eth0").unwrap();
+
+        setup_pc_v6(&mut topo, pc, "PC-V6", "2001:db8:10::10/64", Some("2001:db8:10::1"));
+        setup_pc_v6(&mut topo, srv, "SRV-V6", "2001:db8:20::10/64", Some("2001:db8:20::1"));
+        if let Some(h) = topo.devices.get_mut(&srv).and_then(|d| d.host.as_mut()) {
+            h.services.http_enabled = true;
+            h.services.http_title = "IPv6 Dynamic OK".into();
+        }
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:10::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:12::1/64",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::2/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:20::1/64",
+            ],
+        );
+
+        let ll_from_mac = |mac: MacAddr| -> Ipv6Addr {
+            let m = mac.0;
+            Ipv6Addr::new(
+                0xfe80,
+                0,
+                0,
+                0,
+                u16::from_be_bytes([m[0] ^ 0x02, m[1]]),
+                u16::from_be_bytes([m[2], 0xff]),
+                u16::from_be_bytes([0xfe, m[3]]),
+                u16::from_be_bytes([m[4], m[5]]),
+            )
+        };
+        let r2_ll = ll_from_mac(topo.devices[&r2].interfaces["ge-0/0/0"].mac);
+        let r1_ll = ll_from_mac(topo.devices[&r1].interfaces["ge-0/0/1"].mac);
+
+        topo.devices.get_mut(&r1).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::Ospf,
+            prefix: "2001:db8:20::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: r2_ll,
+            egress_if: "ge-0/0/1".into(),
+            preference: 10,
+            metric: 1,
+            vrf: None,
+            mpls_push_labels: Vec::new(),
+            as_path: Vec::new(),
+            local_pref: 0,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        topo.devices.get_mut(&r2).unwrap().dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::Ospf,
+            prefix: "2001:db8:10::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: r1_ll,
+            egress_if: "ge-0/0/0".into(),
+            preference: 10,
+            metric: 1,
+            vrf: None,
+            mpls_push_labels: Vec::new(),
+            as_path: Vec::new(),
+            local_pref: 0,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+
+        // 1. Ping over OSPFv3-style link-local fe80:: next-hop
+        let p = engine.run_ping_v6(&mut topo, pc, "2001:db8:20::10".parse().unwrap(), 1);
+        assert_eq!(
+            p.received, 1,
+            "IPv6 ping over link-local fe80:: DynamicRouteV6 next-hop must succeed: {:?}",
+            p.lines
+        );
+
+        // 2. PC IPv6 HTTP `browser_fetch` over `dynamic_routes_v6` with link-local next-hop!
+        let http = browser_fetch(&mut topo, &mut engine, pc, "http://[2001:db8:20::10]/");
+        assert!(
+            matches!(http, BrowserFetchResult::WebPage { status_code: 200, .. }),
+            "PC IPv6 HTTP probe must route via dynamic_routes_v6 with link-local next-hop: {http:?}"
+        );
+    }
+
+    // Part D: ECMP across tied `DynamicRouteV6` entries (both routing-table formatting & flow-hashed data plane)
+    {
+        let mut topo = Topology::new();
+        let mut engine = SimEngine::new();
+        let r1 = topo.add_device(DeviceKind::Router, [0.0, 0.0]);
+        let r2 = topo.add_device(DeviceKind::Router, [150.0, -60.0]);
+        let r3 = topo.add_device(DeviceKind::Router, [150.0, 60.0]);
+        let r4 = topo.add_device(DeviceKind::Router, [300.0, 0.0]);
+
+        topo.connect(r1, "ge-0/0/0", r2, "ge-0/0/0").unwrap();
+        topo.connect(r1, "ge-0/0/1", r3, "ge-0/0/0").unwrap();
+        topo.connect(r2, "ge-0/0/1", r4, "ge-0/0/0").unwrap();
+        topo.connect(r3, "ge-0/0/1", r4, "ge-0/0/1").unwrap();
+
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r1,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::1/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:13::1/64",
+                "set policy-options policy-statement LB then load-balance per-packet",
+                "set routing-options forwarding-table export LB",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r2,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::2/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:24::1/64",
+                "set routing-options rib inet6.0 static route 2001:db8:4::/64 next-hop 2001:db8:24::2",
+                "set routing-options rib inet6.0 static route 2001:db8:13::/64 next-hop 2001:db8:12::1",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r3,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:13::2/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:34::1/64",
+                "set routing-options rib inet6.0 static route 2001:db8:4::/64 next-hop 2001:db8:34::2",
+                "set routing-options rib inet6.0 static route 2001:db8:12::/64 next-hop 2001:db8:13::1",
+            ],
+        );
+        cfg_commit(
+            &mut topo,
+            &mut engine,
+            r4,
+            &[
+                "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:24::2/64",
+                "set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:34::2/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::1/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::2/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::3/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::4/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::5/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::6/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::7/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::8/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::9/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::a/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::b/64",
+                "set interfaces lo0 unit 0 family inet6 address 2001:db8:4::c/64",
+                "set routing-options rib inet6.0 static route 2001:db8:12::/64 next-hop 2001:db8:24::1",
+                "set routing-options rib inet6.0 static route 2001:db8:13::/64 next-hop 2001:db8:34::1",
+            ],
+        );
+
+        let r1_dev = topo.devices.get_mut(&r1).unwrap();
+        r1_dev.dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::Isis,
+            prefix: "2001:db8:4::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: "2001:db8:12::2".parse().unwrap(),
+            egress_if: "ge-0/0/0".into(),
+            preference: 18,
+            metric: 10,
+            vrf: None,
+            mpls_push_labels: Vec::new(),
+            as_path: Vec::new(),
+            local_pref: 0,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+        r1_dev.dynamic_routes_v6.push(DynamicRouteV6 {
+            protocol: RoutingProtocol::Isis,
+            prefix: "2001:db8:4::/64".parse::<Ipv6Cidr>().unwrap(),
+            next_hop_ip: "2001:db8:13::2".parse().unwrap(),
+            egress_if: "ge-0/0/1".into(),
+            preference: 18,
+            metric: 10,
+            vrf: None,
+            mpls_push_labels: Vec::new(),
+            as_path: Vec::new(),
+            local_pref: 0,
+            med: 0,
+            ecmp_next_hops: Vec::new(),
+        });
+
+        let rt6_ecmp = format_routing_table_with_options(
+            &topo.devices[&r1],
+            Some("inet6.0"),
+            None,
+            Some("is-is"),
+        );
+        assert!(
+            rt6_ecmp.contains("> to 2001:db8:12::2 via ge-0/0/0")
+                && rt6_ecmp.contains("> to 2001:db8:13::2 via ge-0/0/1"),
+            "inet6.0 must coalesce both tied IS-ISv6 ECMP next-hops:\n{rt6_ecmp}"
+        );
+
+        let mut hit_r2 = false;
+        let mut hit_r3 = false;
+        for host_idx in 1u16..=12 {
+            let dst: Ipv6Addr = format!("2001:db8:4::{host_idx:x}").parse().unwrap();
+            engine.trace_log.clear();
+            let ping = engine.run_ping_v6(&mut topo, r1, dst, 1);
+            assert_eq!(ping.received, 1, "ECMP IPv6 ping to {dst} must succeed");
+            if engine.trace_log.iter().any(|r| {
+                r.device_id == r2
+                    && matches!(
+                        &r.inbound_frame.payload,
+                        L2Payload::Ipv6(ip6) if ip6.dst_ip == dst
+                    )
+            }) {
+                hit_r2 = true;
+            }
+            if engine.trace_log.iter().any(|r| {
+                r.device_id == r3
+                    && matches!(
+                        &r.inbound_frame.payload,
+                        L2Payload::Ipv6(ip6) if ip6.dst_ip == dst
+                    )
+            }) {
+                hit_r3 = true;
+            }
+        }
+        assert!(
+            hit_r2 && hit_r3,
+            "ECMP across tied DynamicRouteV6 entries must load-balance across both R2 ({hit_r2}) and R3 ({hit_r3})"
+        );
+    }
 }

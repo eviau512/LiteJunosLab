@@ -256,6 +256,10 @@ fn test_show_firewall_security_log_poe_and_alarms() {
         cluster_id: None,
         families: vec![],
         multihop_ttl: None,
+        peer_ip_v6: None,
+        local_ip_v6: None,
+        active_prefixes_v6: 0,
+        received_prefixes_v6: 0,
     });
     let (_, bgp_sum) = op(&mut topo, &mut engine, r, "show bgp summary");
     assert!(bgp_sum.contains("0       0"), "Active peer should have 0/0 pkts:\n{bgp_sum}");

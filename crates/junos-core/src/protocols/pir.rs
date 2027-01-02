@@ -696,6 +696,7 @@ fn collect_rib_group_bindings_from_scope(
     if let Some(pnode) = protos.filter(|n| n.active) {
         for (pname, rproto) in [
             ("ospf", RoutingProtocol::Ospf),
+            ("ospf3", RoutingProtocol::Ospf),
             ("isis", RoutingProtocol::Isis),
             ("rip", RoutingProtocol::Rip),
             ("bgp", RoutingProtocol::Bgp),
